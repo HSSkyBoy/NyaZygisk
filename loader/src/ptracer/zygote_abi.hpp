@@ -36,7 +36,7 @@ public:
 
     /// Live-attach to this ABI's zygote and to system_server if they are already running
     /// and not yet injected. Returns the immediate outcome without blocking the event loop.
-    RearmResult rearm();
+    RearmResult rearm(bool *system_server_running = nullptr);
 
     // Public methods for state modification
     const Status& get_status() const;

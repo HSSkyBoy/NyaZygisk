@@ -3,6 +3,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,6 +21,7 @@
 namespace {
 
 constexpr const char *kDetachedAfterBootReason = "detached after boot";
+constexpr int kHyosSpawnerWaitSeconds = 30;
 
 bool is_detach_init_enabled() {
     const auto cfg_path = zygiskd::GetTmpPath() + "/config.prop";
@@ -49,6 +51,7 @@ AppMonitor::AppMonitor()
     : event_loop_(),
       socket_handler_(*this),
       ptrace_handler_(*this),
+      detach_timer_(*this),
 #if defined(__LP64__)
       zygote_(*this, true),
 #else
@@ -76,23 +79,27 @@ bool AppMonitor::is_intentionally_detached() const {
 
 void AppMonitor::mark_system_server_started() { system_server_started_ = true; }
 
-void AppMonitor::mark_hyos_spawner_ready() { hyos_spawner_ready_ = true; }
+void AppMonitor::mark_hyos_spawner_ready() {
+    hyos_spawner_ready_ = true;
+    detach_timer_.Disarm();
+}
 
-void AppMonitor::reset_boot_milestones() { system_server_started_ = false; }
+void AppMonitor::reset_boot_milestones() {
+    system_server_started_ = false;
+    detach_timer_.Disarm();
+}
 
 void AppMonitor::try_auto_detach_init() {
     if (tracing_state_ != TRACING || !is_detach_init_enabled()) return;
     if (!zygote_.get_status().zygote_injected || !system_server_started_) return;
 #if defined(__LP64__)
     if (hyos_spawner_present_ && !hyos_spawner_ready_) {
-        if (!find_processes_by_exe("/system_ext/bin/hyos_spawner").empty()) {
-            hyos_spawner_ready_ = true;
-        } else {
-            LOGV("detach_init_after_boot: waiting for hyos_spawner before detaching PID 1");
-            return;
-        }
+        LOGI("detach_init_after_boot: waiting for hyos_spawner before detaching PID 1");
+        detach_timer_.Arm(kHyosSpawnerWaitSeconds);
+        return;
     }
 #endif
+    detach_timer_.Disarm();
     LOGI("detach_init_after_boot enabled: detaching ptrace from PID 1");
     request_stop(kDetachedAfterBootReason);
 }
@@ -338,6 +345,9 @@ void AppMonitor::run() {
         return;
     }
     event_loop_.RegisterHandler(socket_handler_, EPOLLIN | EPOLLET);
+    if (detach_timer_.Init()) {
+        event_loop_.RegisterHandler(detach_timer_, EPOLLIN | EPOLLET);
+    }
     event_loop_.Loop();
 }
 
@@ -355,6 +365,7 @@ void AppMonitor::request_start() {
 }
 
 void AppMonitor::request_stop(std::string reason) {
+    detach_timer_.Disarm();
     if (tracing_state_ == TRACING) {
         LOGI("stop tracing requested");
         tracing_state_ = STOPPING;
@@ -366,6 +377,7 @@ void AppMonitor::request_stop(std::string reason) {
 
 void AppMonitor::request_exit() {
     LOGI("prepare for exit ...");
+    detach_timer_.Disarm();
     std::string sock_path = zygiskd::GetTmpPath() + "/" + AppMonitor::SOCKET_NAME;
     unlink(sock_path.c_str());
     tracing_state_ = EXITING;
@@ -385,17 +397,20 @@ RearmResult AppMonitor::request_rearm() {
         request_start();
     }
 
-    auto result = zygote_.rearm();
+    bool system_server_running = false;
+    auto result = zygote_.rearm(&system_server_running);
     if (result == RearmResult::Failed) {
         request_stop("rearm failed");
         return result;
     }
 
-    // Rearm in service/late-load runs after system_server is already up on AlreadyHooked
-    // systems; mark hyos_spawner ready if it is already running or past service stage.
-    if (result == RearmResult::AlreadyHooked && is_detach_init_enabled()) {
+    // Only treat AlreadyHooked as ready for post-boot detach when system_server is
+    // actually running (e.g. hotinstall / late-load on an already-booted system). During
+    // boot, service.sh runs rearm before system_server and hyos_spawner start; detaching
+    // here would release PID 1 before init spawns hyos_spawner on HyperOS.
+    if (result == RearmResult::AlreadyHooked && system_server_running &&
+        is_detach_init_enabled()) {
         system_server_started_ = true;
-        hyos_spawner_ready_ = true;
         try_auto_detach_init();
     }
 
@@ -407,6 +422,54 @@ void AppMonitor::notify_init_detached() {
     tracing_state_ = STOPPED;
     LOGI("stop tracing init");
     update_status();
+}
+
+// --- DetachTimerHandler Method Implementations ---
+
+int AppMonitor::DetachTimerHandler::GetFd() { return timer_fd_; }
+
+AppMonitor::DetachTimerHandler::~DetachTimerHandler() {
+    if (timer_fd_ >= 0) {
+        close(timer_fd_);
+    }
+}
+
+bool AppMonitor::DetachTimerHandler::Init() {
+    timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (timer_fd_ < 0) {
+        PLOGE("create detach timerfd");
+        return false;
+    }
+    return true;
+}
+
+void AppMonitor::DetachTimerHandler::Arm(int seconds) {
+    if (timer_fd_ < 0 || armed_) return;
+    struct itimerspec its{};
+    its.it_value.tv_sec = seconds;
+    if (timerfd_settime(timer_fd_, 0, &its, nullptr) == 0) {
+        armed_ = true;
+    } else {
+        PLOGE("arm detach timerfd");
+    }
+}
+
+void AppMonitor::DetachTimerHandler::Disarm() {
+    if (timer_fd_ < 0 || !armed_) return;
+    struct itimerspec its{};
+    timerfd_settime(timer_fd_, 0, &its, nullptr);
+    armed_ = false;
+}
+
+void AppMonitor::DetachTimerHandler::HandleEvent(EventLoop &, uint32_t) {
+    uint64_t expirations = 0;
+    while (read(timer_fd_, &expirations, sizeof(expirations)) == sizeof(expirations)) {}
+    if (!armed_) return;
+    armed_ = false;
+    LOGW("detach_init_after_boot: hyos_spawner did not start within %ds, detaching PID 1 anyway",
+         kHyosSpawnerWaitSeconds);
+    monitor_.mark_hyos_spawner_ready();
+    monitor_.try_auto_detach_init();
 }
 
 // --- SocketHandler Method Implementations ---

@@ -169,6 +169,22 @@ private:
         std::set<pid_t> stub_processes_;
     };
 
+    class DetachTimerHandler : public EventHandler {
+    public:
+        explicit DetachTimerHandler(AppMonitor &monitor) : monitor_(monitor) {}
+        bool Init();
+        void Arm(int seconds);
+        void Disarm();
+        int GetFd() override;
+        void HandleEvent(EventLoop &, uint32_t) override;
+        ~DetachTimerHandler() override;
+
+    private:
+        AppMonitor &monitor_;
+        int timer_fd_ = -1;
+        bool armed_ = false;
+    };
+
     void set_tracing_state(TracingState state);
     bool is_intentionally_detached() const;
     void try_auto_detach_init();
@@ -181,6 +197,7 @@ private:
     EventLoop event_loop_;
     SocketHandler socket_handler_;
     SigChldHandler ptrace_handler_;
+    DetachTimerHandler detach_timer_;
     ZygoteAbiManager zygote_;
 
     // Private State
