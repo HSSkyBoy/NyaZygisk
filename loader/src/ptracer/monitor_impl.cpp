@@ -17,6 +17,32 @@
 #include "monitor.hpp"
 #include "utils.hpp"
 
+namespace {
+
+constexpr const char *kDetachedAfterBootReason = "detached after boot";
+
+bool is_detach_init_enabled() {
+    const auto cfg_path = zygiskd::GetTmpPath() + "/config.prop";
+    auto cfg_file = xopen_file(cfg_path.c_str(), "r");
+    if (cfg_file == nullptr) return false;
+    bool enabled = false;
+    file_readline(false, cfg_file.get(), [&](std::string_view line_view) -> bool {
+        while (!line_view.empty() &&
+               (line_view.back() == '\r' || line_view.back() == '\n' || line_view.back() == ' ' ||
+                line_view.back() == '\t')) {
+            line_view.remove_suffix(1);
+        }
+        if (line_view == "detach_init_after_boot=1") {
+            enabled = true;
+            return false;
+        }
+        return true;
+    });
+    return enabled;
+}
+
+}  // namespace
+
 // --- AppMonitor Method Implementations ---
 
 AppMonitor::AppMonitor()
@@ -37,13 +63,18 @@ TracingState AppMonitor::get_tracing_state() const { return tracing_state_; }
 
 void AppMonitor::set_tracing_state(TracingState state) { tracing_state_ = state; }
 
+bool AppMonitor::is_intentionally_detached() const {
+    return (tracing_state_ == STOPPING || tracing_state_ == STOPPED) &&
+           monitor_stop_reason_ == kDetachedAfterBootReason;
+}
+
 void AppMonitor::write_abi_status_section(std::string &status_text, const Status &daemon_status) {
     auto abi_name = this->zygote_.abi_name_;
     if (daemon_status.supported) {
         status_text += "zygote_";
         status_text += abi_name;
         status_text += "_status=";
-        if (tracing_state_ != TRACING)
+        if (tracing_state_ != TRACING && !is_intentionally_detached())
             status_text += "unknown";
         else if (daemon_status.zygote_injected)
             status_text += "injected";
@@ -75,7 +106,12 @@ void AppMonitor::write_abi_status_section(std::string &status_text, const Status
 void AppMonitor::update_status() {
     const auto &d_status = zygote_.get_status();
 
-    const char *monitor_icon = (tracing_state_ == TRACING) ? "OK" : "NO";
+    const char *monitor_icon = "NO";
+    if (tracing_state_ == TRACING) {
+        monitor_icon = "OK";
+    } else if (is_intentionally_detached()) {
+        monitor_icon = "Detached";
+    }
     bool abi_ok = d_status.supported && d_status.daemon_running && d_status.zygote_injected;
     const char *abi_icon = abi_ok ? "OK" : "NO";
 
@@ -118,7 +154,7 @@ void AppMonitor::update_status() {
     case STOPPING:
         [[fallthrough]];
     case STOPPED:
-        installed_status += "stopped";
+        installed_status += is_intentionally_detached() ? "detached" : "stopped";
         break;
     case EXITING:
         installed_status += "exited";
@@ -277,12 +313,14 @@ void AppMonitor::run() {
 }
 
 void AppMonitor::request_start() {
-    if (tracing_state_ == STOPPING)
+    if (tracing_state_ == STOPPING) {
         tracing_state_ = TRACING;
-    else if (tracing_state_ == STOPPED) {
+        monitor_stop_reason_.clear();
+    } else if (tracing_state_ == STOPPED) {
         ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
         LOGI("start tracing init");
         tracing_state_ = TRACING;
+        monitor_stop_reason_.clear();
     }
     update_status();
 }
@@ -311,8 +349,10 @@ RearmResult AppMonitor::request_rearm() {
     LOGI("rearm requested");
 
     // A rearm asks for injection, so lift a stop the monitor put itself into after a
-    // crash loop or a daemon that died with the previous root session.
-    if (tracing_state_ != TRACING) {
+    // crash loop or a daemon that died with the previous root session. Keep an intentional
+    // post-boot detach undisturbed unless live attachment is actually needed.
+    const bool keep_detached = is_intentionally_detached();
+    if (tracing_state_ != TRACING && !keep_detached) {
         request_start();
     }
 
@@ -322,6 +362,10 @@ RearmResult AppMonitor::request_rearm() {
         return result;
     }
 
+    if (result == RearmResult::AlreadyHooked && is_detach_init_enabled()) {
+        request_stop(kDetachedAfterBootReason);
+    }
+
     update_status();
     return result;
 }
@@ -329,6 +373,7 @@ RearmResult AppMonitor::request_rearm() {
 void AppMonitor::notify_init_detached() {
     tracing_state_ = STOPPED;
     LOGI("stop tracing init");
+    update_status();
 }
 
 // --- SocketHandler Method Implementations ---
@@ -429,6 +474,9 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         case STOP:
             monitor_.request_stop("user requested");
             break;
+        case DETACH:
+            monitor_.request_stop(kDetachedAfterBootReason);
+            break;
         case EXIT:
             monitor_.request_exit();
             break;
@@ -465,6 +513,10 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         case SYSTEM_SERVER_STARTED:
             monitor_.get_abi_manager().notify_system_server_started();
             LOGV("system server started, crash-loop counter cleared");
+            if (is_detach_init_enabled() && monitor_.get_abi_manager().get_status().zygote_injected) {
+                LOGI("detach_init_after_boot enabled: detaching ptrace from PID 1");
+                monitor_.request_stop(kDetachedAfterBootReason);
+            }
             break;
         }
     }

@@ -107,6 +107,14 @@
           <input id="custom-linker" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
         </label>
+        <label class="toggle-row" for="detach-init">
+          <span class="toggle-text">
+            <span class="strong" data-i18n="detach_init">Detach init after boot</span>
+            <span class="hint" data-i18n="detach_init_hint">Release PID 1 ptrace after injection to hide from init ptrace probes</span>
+          </span>
+          <input id="detach-init" type="checkbox" role="switch">
+          <span class="switch" aria-hidden="true"></span>
+        </label>
         <div class="setting-row stacked">
           <span class="toggle-text">
             <span class="strong" id="plt-engine-label" data-i18n="plt_engine">PLT hook engine</span>
