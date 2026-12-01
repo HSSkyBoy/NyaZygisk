@@ -4,7 +4,7 @@ const CONFIG_DIR = "/data/system_de/nyazygisk";
 const PACKAGES_LIST_PATH = "/data/system/packages.list";
 const MODULE_MARKER = "@@NZMOD@@ ";
 const LANG_STORAGE_KEY = "nyazygisk.lang";
-const GOOD_STATUSES = new Set(["running", "injected", "tracing"]);
+const GOOD_STATUSES = new Set(["running", "injected", "tracing", "detached"]);
 const BAD_STATUSES = new Set(["stopped", "exited", "crashed", "not_injected"]);
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 
@@ -26,6 +26,7 @@ const I18N = {
     abi: "ABI",
     running: "Running",
     tracing: "Tracing",
+    detached: "Detached",
     stopped: "Stopped",
     exited: "Exited",
     injected: "Injected",
@@ -53,6 +54,8 @@ const I18N = {
     anonymous_memory_hint: "Hide module mappings after specialization",
     custom_linker: "Custom linker",
     custom_linker_hint: "Load modules without the system linker (experimental)",
+    detach_init: "Detach init after boot",
+    detach_init_hint: "Release PID 1 ptrace after injection to hide from init ptrace probes",
     plt_engine: "PLT hook engine",
     plt_engine_hint: "Hook implementation for ZN modules",
     app_exclude: "App exclusion",
@@ -88,6 +91,7 @@ const I18N = {
     abi: "ABI",
     running: "執行中",
     tracing: "追蹤中",
+    detached: "已脫離",
     stopped: "已停止",
     exited: "已退出",
     injected: "已注入",
@@ -115,6 +119,8 @@ const I18N = {
     anonymous_memory_hint: "特化後隱藏模組的記憶體映射",
     custom_linker: "自訂鏈接器",
     custom_linker_hint: "不經過系統鏈接器載入模組（實驗性）",
+    detach_init: "開機後脫離 init",
+    detach_init_hint: "注入完成後釋放 PID 1 的 ptrace 以規避 init 追蹤檢測",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模組的 PLT Hook 實現",
     app_exclude: "應用排除",
@@ -150,6 +156,7 @@ const I18N = {
     abi: "ABI",
     running: "运行中",
     tracing: "追踪中",
+    detached: "已脱离",
     stopped: "已停止",
     exited: "已退出",
     injected: "已注入",
@@ -177,6 +184,8 @@ const I18N = {
     anonymous_memory_hint: "特化后隐藏模块的内存映射",
     custom_linker: "自定义链接器",
     custom_linker_hint: "不经过系统链接器加载模块（实验性）",
+    detach_init: "开机后脱离 init",
+    detach_init_hint: "注入完成后释放 PID 1 的 ptrace 以规避 init 跟踪检测",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模块的 PLT Hook 实现",
     app_exclude: "应用排除",
@@ -268,6 +277,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("custom-linker").addEventListener("change", (event) => {
     saveToggle(event.target, "custom_linker");
+  });
+  $("detach-init").addEventListener("change", (event) => {
+    saveDetachInitToggle(event.target);
   });
   $("exclude-unmount").addEventListener("change", (event) => {
     saveToggle(event.target, "exclude_unmount");
@@ -786,6 +798,7 @@ async function refresh(showSuccessToast) {
       const config = parseProp(sections.config);
       $("anonymous-memory").checked = config.anonymous_memory === "1";
       $("custom-linker").checked = config.custom_linker === "1";
+      $("detach-init").checked = config.detach_init_after_boot === "1";
       $("exclude-unmount").checked = config.exclude_unmount !== "0";
       currentPltEngine = ["yukiplt", "bytehook", "lsplt"].includes(config.plt_engine)
         ? config.plt_engine
@@ -900,6 +913,34 @@ async function saveToggle(input, key) {
     return;
   }
   showToast("saved");
+}
+
+async function saveDetachInitToggle(input) {
+  const enabled = input.checked;
+  input.disabled = true;
+  const result = await queueConfigWrite("detach_init_after_boot", () => (enabled ? "1" : "0"));
+  if (result.code !== 0) {
+    input.disabled = false;
+    input.checked = !enabled;
+    showToast("save_failed", true);
+    return;
+  }
+  const exec = getExec();
+  if (exec) {
+    const action = enabled ? "detach" : "start";
+    const cmd = [
+      'MOD="${MODDIR:-/data/adb/modules/zygisksu}"',
+      'for bin in "$MOD/bin/zygisk-ptrace64" "$MOD/bin/zygisk-ptrace32" /data/adb/modules/zygisksu/bin/zygisk-ptrace64 /data/adb/modules/zygisksu/bin/zygisk-ptrace32; do',
+      `  if [ -x "$bin" ]; then "$bin" ctl ${action} >/dev/null 2>&1; break; fi`,
+      'done',
+    ].join("\n");
+    try {
+      await exec(cmd);
+    } catch (_) {}
+  }
+  input.disabled = false;
+  showToast("saved");
+  refresh(false);
 }
 
 // ---------------------------------------------------------------------------

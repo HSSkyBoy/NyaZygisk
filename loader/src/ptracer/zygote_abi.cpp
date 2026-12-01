@@ -155,7 +155,8 @@ bool ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const ch
     return true;
 }
 
-RearmResult ZygoteAbiManager::rearm() {
+RearmResult ZygoteAbiManager::rearm(bool *system_server_running) {
+    if (system_server_running) *system_server_running = false;
     bool daemon_started = false;
     if (!ensure_daemon_created(&daemon_started)) {
         LOGE("rearm: daemon%s is not running", abi_name_);
@@ -196,6 +197,7 @@ RearmResult ZygoteAbiManager::rearm() {
             system_server_pid = pid;
         }
     }
+    if (system_server_running) *system_server_running = (system_server_pid != -1);
 
     if (zygote_pids.empty()) {
         // A normal boot reaches this on every post-mount, long before zygote exists. The

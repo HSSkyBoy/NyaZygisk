@@ -20,7 +20,10 @@ enum Command {
     // live-attach to whichever of zygote and system_server are up but not yet injected.
     // This is the single late-start entry point, whether it arrives from a KernelSU
     // late-load stage script or from a root shell on a build with no root solution.
-    REARM = 8
+    REARM = 8,
+    // Intentionally detach ptrace from PID 1 after injection while keeping the monitor and
+    // daemon alive (avoids PID 1 TracerPid side-channels such as crash_dump I/O probes).
+    DETACH = 9
 };
 
 enum class RearmResult : uint8_t {

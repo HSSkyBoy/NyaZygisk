@@ -314,7 +314,7 @@ static void print_usage(const char *tool_name) {
     fprintf(stderr, "NyaZygisk Tracer %s\n", ZKSU_VERSION);
     fprintf(stderr,
             "usage: %s monitor | trace <pid> [--spawn | --standalone | --system_server] | ctl "
-            "<start|stop|exit|rearm|wait> | stage "
+            "<start|stop|detach|exit|rearm|wait> | stage "
             "<post-fs-data|post-mount|service|hotinstall|late-load|soft-reboot> | status | "
             "version\n",
             tool_name);
@@ -428,7 +428,8 @@ static int handle_trace(int argc, char **argv) {
  */
 static int handle_ctl(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "error: ctl command requires an action (start|stop|exit|rearm|wait)\n");
+        fprintf(stderr,
+                "error: ctl command requires an action (start|stop|detach|exit|rearm|wait)\n");
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -450,6 +451,8 @@ static int handle_ctl(int argc, char **argv) {
         cmd = START;
     } else if (action == "stop"sv) {
         cmd = STOP;
+    } else if (action == "detach"sv) {
+        cmd = DETACH;
     } else if (action == "exit"sv) {
         cmd = EXIT;
     } else {

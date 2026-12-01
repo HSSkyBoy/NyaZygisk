@@ -150,6 +150,7 @@ private:
         bool Init();
         int GetFd() override;
         void HandleEvent(EventLoop &, uint32_t) override;
+        void InterruptAll();
         ~SigChldHandler() override;
 
     private:
@@ -168,13 +169,35 @@ private:
         std::set<pid_t> stub_processes_;
     };
 
+    class DetachTimerHandler : public EventHandler {
+    public:
+        explicit DetachTimerHandler(AppMonitor &monitor) : monitor_(monitor) {}
+        bool Init();
+        void Arm(int seconds);
+        void Disarm();
+        int GetFd() override;
+        void HandleEvent(EventLoop &, uint32_t) override;
+        ~DetachTimerHandler() override;
+
+    private:
+        AppMonitor &monitor_;
+        int timer_fd_ = -1;
+        bool armed_ = false;
+    };
+
     void set_tracing_state(TracingState state);
+    bool is_intentionally_detached() const;
+    void try_auto_detach_init();
+    void mark_system_server_started();
+    void mark_hyos_spawner_ready();
+    void reset_boot_milestones();
     void write_abi_status_section(std::string &status_text, const Status &daemon_status);
 
     // Owned Components (Declaration order must match initializer list)
     EventLoop event_loop_;
     SocketHandler socket_handler_;
     SigChldHandler ptrace_handler_;
+    DetachTimerHandler detach_timer_;
     ZygoteAbiManager zygote_;
 
     // Private State
@@ -185,5 +208,8 @@ private:
     std::string post_section_;
     std::string last_written_status_;
     long initial_version_code_ = -1;
+    bool system_server_started_ = false;
+    bool hyos_spawner_present_ = false;
+    bool hyos_spawner_ready_ = false;
 };
 
