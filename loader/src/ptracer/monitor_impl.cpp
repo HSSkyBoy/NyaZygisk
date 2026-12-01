@@ -55,6 +55,12 @@ AppMonitor::AppMonitor()
       zygote_(*this, false),
 #endif
       tracing_state_(TRACING) {
+#if defined(__LP64__)
+    hyos_spawner_present_ = access("/system_ext/bin/hyos_spawner", X_OK) == 0;
+    if (hyos_spawner_present_ && !find_processes_by_exe("/system_ext/bin/hyos_spawner").empty()) {
+        hyos_spawner_ready_ = true;
+    }
+#endif
 }
 
 ZygoteAbiManager &AppMonitor::get_abi_manager() { return zygote_; }
@@ -66,6 +72,29 @@ void AppMonitor::set_tracing_state(TracingState state) { tracing_state_ = state;
 bool AppMonitor::is_intentionally_detached() const {
     return (tracing_state_ == STOPPING || tracing_state_ == STOPPED) &&
            monitor_stop_reason_ == kDetachedAfterBootReason;
+}
+
+void AppMonitor::mark_system_server_started() { system_server_started_ = true; }
+
+void AppMonitor::mark_hyos_spawner_ready() { hyos_spawner_ready_ = true; }
+
+void AppMonitor::reset_boot_milestones() { system_server_started_ = false; }
+
+void AppMonitor::try_auto_detach_init() {
+    if (tracing_state_ != TRACING || !is_detach_init_enabled()) return;
+    if (!zygote_.get_status().zygote_injected || !system_server_started_) return;
+#if defined(__LP64__)
+    if (hyos_spawner_present_ && !hyos_spawner_ready_) {
+        if (!find_processes_by_exe("/system_ext/bin/hyos_spawner").empty()) {
+            hyos_spawner_ready_ = true;
+        } else {
+            LOGV("detach_init_after_boot: waiting for hyos_spawner before detaching PID 1");
+            return;
+        }
+    }
+#endif
+    LOGI("detach_init_after_boot enabled: detaching ptrace from PID 1");
+    request_stop(kDetachedAfterBootReason);
 }
 
 void AppMonitor::write_abi_status_section(std::string &status_text, const Status &daemon_status) {
@@ -330,7 +359,7 @@ void AppMonitor::request_stop(std::string reason) {
         LOGI("stop tracing requested");
         tracing_state_ = STOPPING;
         monitor_stop_reason_ = std::move(reason);
-        ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+        ptrace_handler_.InterruptAll();
         update_status();
     }
 }
@@ -362,8 +391,12 @@ RearmResult AppMonitor::request_rearm() {
         return result;
     }
 
+    // Rearm in service/late-load runs after system_server is already up on AlreadyHooked
+    // systems; mark hyos_spawner ready if it is already running or past service stage.
     if (result == RearmResult::AlreadyHooked && is_detach_init_enabled()) {
-        request_stop(kDetachedAfterBootReason);
+        system_server_started_ = true;
+        hyos_spawner_ready_ = true;
+        try_auto_detach_init();
     }
 
     update_status();
@@ -495,6 +528,7 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         case ZYGOTE_INJECTED:
             monitor_.get_abi_manager().notify_injected();
             monitor_.update_status();
+            monitor_.try_auto_detach_init();
             break;
         case DAEMON_SET_INFO: {
             size_t info_len = static_cast<size_t>(full_msg.length);
@@ -512,11 +546,9 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         }
         case SYSTEM_SERVER_STARTED:
             monitor_.get_abi_manager().notify_system_server_started();
+            monitor_.mark_system_server_started();
             LOGV("system server started, crash-loop counter cleared");
-            if (is_detach_init_enabled() && monitor_.get_abi_manager().get_status().zygote_injected) {
-                LOGI("detach_init_after_boot enabled: detaching ptrace from PID 1");
-                monitor_.request_stop(kDetachedAfterBootReason);
-            }
+            monitor_.try_auto_detach_init();
             break;
         }
     }
@@ -527,6 +559,16 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
 int AppMonitor::SigChldHandler::GetFd() { return signal_fd_; }
 AppMonitor::SigChldHandler::~SigChldHandler() {
     if (signal_fd_ >= 0) close(signal_fd_);
+}
+
+void AppMonitor::SigChldHandler::InterruptAll() {
+    ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+    for (pid_t stub_pid : stub_processes_) {
+        ptrace(PTRACE_INTERRUPT, stub_pid, 0, 0);
+    }
+    for (pid_t cand_pid : process_) {
+        ptrace(PTRACE_INTERRUPT, cand_pid, 0, 0);
+    }
 }
 
 bool AppMonitor::SigChldHandler::Init() {
@@ -680,12 +722,18 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
             PLOGE("geteventmsg on parent %d", pid);
         }
     }
-    // Case 2: Init has paused in response to our PTRACE_INTERRUPT stop request.
-    else if (pid == 1 && stopped_with(status, SIGTRAP, PTRACE_EVENT_STOP) &&
-             monitor_.get_tracing_state() == STOPPING) {
-        LOGI("init process safely paused, detaching");
-        if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("detach init failed");
-        monitor_.notify_init_detached();
+    // Case 2: Init or a stub parent has paused in response to our PTRACE_INTERRUPT stop request.
+    else if (stopped_with(status, SIGTRAP, PTRACE_EVENT_STOP) &&
+             monitor_.get_tracing_state() != TRACING) {
+        if (pid == 1) {
+            LOGI("init process safely paused, detaching");
+            if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("detach init failed");
+            monitor_.notify_init_detached();
+        } else {
+            LOGI("detaching stub process %d on monitor stop", pid);
+            if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1) PLOGE("detach stub %d failed", pid);
+            stub_processes_.erase(pid);
+        }
         return;
     }
     // Case 3: An intermediate stub process died naturally or crashed.
@@ -698,6 +746,7 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
     // Case 4: The parent was stopped by a standard POSIX signal.
     // We must act as a proxy: deciding whether to suppress the signal or inject it back.
     if (WIFSTOPPED(status)) {
+        int forward_sig = 0;
         // WPTEVENT == 0 guarantees this is a standard signal, not a ptrace internal event.
         if (WPTEVENT(status) == 0) {
             int sig = WSTOPSIG(status);
@@ -718,13 +767,27 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
             // Pass all other signals (like SIGTERM, SIGUSR1) back to the process unaltered.
             else {
                 LOGW("passing signal %s (%d) through to parent %d", sigabbrev_np(sig), sig, pid);
-                ptrace(PTRACE_CONT, pid, 0, sig);
-                return;
+                forward_sig = sig;
             }
         }
 
+        if (monitor_.get_tracing_state() != TRACING) {
+            if (pid == 1) {
+                LOGI("detaching init on stop");
+                if (ptrace(PTRACE_DETACH, 1, 0, forward_sig) == -1) PLOGE("detach init failed");
+                monitor_.notify_init_detached();
+            } else {
+                LOGI("detaching stub process %d on stop", pid);
+                if (ptrace(PTRACE_DETACH, pid, 0, forward_sig) == -1) {
+                    PLOGE("detach stub %d failed", pid);
+                }
+                stub_processes_.erase(pid);
+            }
+            return;
+        }
+
         // Resume the process for suppressed signals or any other benign ptrace stops.
-        ptrace(PTRACE_CONT, pid, 0, 0);
+        ptrace(PTRACE_CONT, pid, 0, forward_sig);
     }
 }
 
@@ -737,6 +800,21 @@ void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
         return;
     }
 
+    int resume_sig = 0;
+    if (WIFSTOPPED(status) && WPTEVENT(status) == 0) {
+        int sig = WSTOPSIG(status);
+        if (sig != SIGSTOP && sig != SIGTRAP) {
+            resume_sig = sig;
+        }
+    }
+
+    if (monitor_.get_tracing_state() != TRACING) {
+        if (WIFSTOPPED(status)) {
+            ptrace(PTRACE_DETACH, pid, 0, resume_sig);
+        }
+        return;
+    }
+
     LOGV("new process %d discovered and attached", pid);
     process_.emplace(pid);
 
@@ -745,14 +823,6 @@ void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
         PLOGE("set PTRACE_O_TRACEEXEC on new process %d", pid);
     }
 
-    // Forward any non-stop signal that arrived right after fork.
-    int resume_sig = 0;
-    if (WIFSTOPPED(status) && WPTEVENT(status) == 0) {
-        int sig = WSTOPSIG(status);
-        if (sig != SIGSTOP && sig != SIGTRAP) {
-            resume_sig = sig;
-        }
-    }
     ptrace(PTRACE_CONT, pid, 0, resume_sig);
 }
 
@@ -763,6 +833,24 @@ void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
  * being forked and it calling execve().
  */
 void AppMonitor::SigChldHandler::handleTracedProcess(int pid, int &status) {
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        process_.erase(pid);
+        return;
+    }
+
+    if (monitor_.get_tracing_state() != TRACING) {
+        process_.erase(pid);
+        if (WIFSTOPPED(status)) {
+            int resume_sig = 0;
+            if (WPTEVENT(status) == 0) {
+                int sig = WSTOPSIG(status);
+                if (sig != SIGSTOP && sig != SIGTRAP) resume_sig = sig;
+            }
+            ptrace(PTRACE_DETACH, pid, 0, resume_sig);
+        }
+        return;
+    }
+
     bool keep_attached = false;
 
     // The process has called execve(). We must now identify it.
@@ -937,6 +1025,11 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
                 kill(pid, SIGCONT);
             }
 
+            if (is_zygote) {
+                monitor_.reset_boot_milestones();
+            } else if (is_hyos_spawner) {
+                monitor_.mark_hyos_spawner_ready();
+            }
             handled = true;
         } else {
             LOGE("target %d failed to enter SIGSTOP, status: %s; detaching to avoid hang", pid,
@@ -948,5 +1041,6 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
 
     // Ensure state transitions (like zygote_injected flags) are flushed to disk.
     monitor_.update_status();
+    monitor_.try_auto_detach_init();
     return handled;
 }

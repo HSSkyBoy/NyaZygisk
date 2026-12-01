@@ -929,7 +929,8 @@ async function saveDetachInitToggle(input) {
   if (exec) {
     const action = enabled ? "detach" : "start";
     const cmd = [
-      'for bin in /data/adb/modules/zygisksu/bin/zygisk-ptrace64 /data/adb/modules/zygisksu/bin/zygisk-ptrace32; do',
+      'MOD="${MODDIR:-/data/adb/modules/zygisksu}"',
+      'for bin in "$MOD/bin/zygisk-ptrace64" "$MOD/bin/zygisk-ptrace32" /data/adb/modules/zygisksu/bin/zygisk-ptrace64 /data/adb/modules/zygisksu/bin/zygisk-ptrace32; do',
       `  if [ -x "$bin" ]; then "$bin" ctl ${action} >/dev/null 2>&1; break; fi`,
       'done',
     ].join("\n");
