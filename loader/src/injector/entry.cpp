@@ -2,6 +2,7 @@
 
 #include "daemon.hpp"
 #include "logging.hpp"
+#include "module_loader.hpp"
 #include "system_server.hpp"
 #include "trace.hpp"
 #include "zygisk.hpp"
@@ -22,6 +23,16 @@ void entry(void* addr, size_t size, const char* path, TraceMode mode) {
         zn::initHyosRuntime();
         // The daemon may have been spawned moments ago for this very process.
         zn::loadAllModules(5);
+        clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true);
+        clean_libc_trace();
+        if (is_anonymous_memory_enabled()) {
+            modloader::WithImagesLocked(
+                [](void*) {
+                    spoof_virtual_maps("libzygisk.so", /*private_only=*/true,
+                                       /*clear_write_permission=*/false);
+                },
+                nullptr);
+        }
         return;
     }
 
