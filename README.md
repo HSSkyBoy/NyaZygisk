@@ -30,16 +30,18 @@ A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https:
 
 * **Magisk Zygisk API v5:** full compatibility with modules built for [Magisk's built-in Zygisk](https://github.com/topjohnwu/Magisk/tree/master/native/src/core/zygisk).
 * **Zygisk Next API v4:** loads modules declared in `zn_modules.txt`, providing:
-  * `inlineHook` via [Dobby](https://github.com/LSPosed/Dobby) and `pltHook` via [YukiPLT](https://github.com/Rouyashiki/YukiPLT) (default), [ByteHook](https://github.com/bytedance/bhook), or [LSPlt](https://github.com/LSPosed/LSPlt);
+  * multi-module chained `inlineHook` via [Dobby](https://github.com/LSPosed/Dobby) (or [rv64hook](https://github.com/eirv/riscv64-inline-hook) on `riscv64`) and `pltHook` via [YukiPLT](https://github.com/Rouyashiki/YukiPLT) (default), [ByteHook](https://github.com/bytedance/bhook), or [LSPlt](https://github.com/LSPosed/LSPlt);
   * ELF symbol resolution, including `.gnu_debugdata` LZMA decompression for stripped system libraries;
-  * companion processes hosted by the root daemon (`zygiskd`).
+  * companion processes hosted by the root daemon (`zygiskd`), including brokered companion connects for specialized `hyos_spawner` children.
 * **HyperOS Runtime API v1:** application callbacks for modules targeting Xiaomi's `hyos_spawner`.
 
 ### DenyList and trace hiding
 
 * Clean mount namespaces for apps on the DenyList (see [The DenyList Explained](#the-denylist-explained)).
-* Complete removal of injection traces once all Zygisk modules are unloaded, including traces left by the unloading itself.
-* Memory map spoofing and CFI shadow handling.
+* Complete removal of injection traces once all Zygisk modules are unloaded, including traces left by the unloading itself and `ptrace_message` scrubbing.
+* Optional post-boot PID 1 `ptrace` detachment (`detach_init_after_boot=1`) to hide from `init` ptrace side-channel probes.
+* Runtime work directory at `/data/system_de/nyazygisk` using stock AOSP SELinux contexts (`system_file` / `zygote_socket`), with no custom SELinux types.
+* Optional memory map anonymization, custom ELF module loader, and CFI shadow handling.
 * FD-tracked `TracerPid` sanitization.
 * System property spoofing via `spoof.prop` (see [Property Spoofing](#property-spoofing)).
 
@@ -49,23 +51,26 @@ A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https:
 * KernelSU LKM late-load mode and KernelSU emulated soft reboot (temporary root).
 * HyperOS `hyos_spawner` runtime injection.
 * Android 17 Zygote signatures, including GrapheneOS.
-* BTI-enabled devices.
+* BTI-enabled devices and 16 KB page sizes.
 * `riscv64` devices, with ZN inline hooks backed by [rv64hook](https://github.com/eirv/riscv64-inline-hook).
 
 ### WebUI
 
-* Real-time status of the daemons and injection.
-* Active modules labelled by type (`[Zygisk]` / `[Next]`) with their target process bindings.
-* Per-app module exclusion list for user apps.
-* Device information, including the vendor ROM version.
-* Settings, stored in `/data/system_de/nyazygisk/config.prop`, that apply to app processes started afterwards (see [Experimental options](#experimental-options)).
+NyaZygisk ships an offline 3-tab WebUI (compatible with KernelSU, APatch, and MMRL WebUI hosts) with light/dark theme adaptation and English, Traditional Chinese, and Simplified Chinese localization:
 
-### Experimental options
+* **Overview:** real-time status of the monitor (including healthy `Detached` state), Zygote, and daemon; device & environment details (Root implementation, vendor ROM, Kernel, Android SDK, ABI); active modules labelled `Zygisk` / `ZN` with `Companion` and target process bindings.
+* **App exclusion:** per-app module exclusion list for user apps with search, All/Excluded filtering, shared-UID grouping, and optional DenyList-style mount hiding (`exclude_unmount`).
+* **Settings:** runtime hiding switches, ZN PLT hook engine selector, language switcher, one-tap diagnostic summary copy for issue reports, and direct links to the [Telegram channel](https://t.me/nyazygisk) and [GitHub repository](https://github.com/HSSkyBoy/NyaZygisk).
 
-Both options are off by default and can be switched in the WebUI.
+### Runtime options
 
-* **Anonymous memory** (`anonymous_memory=1`): after specialization, turns the module mappings in `/proc/self/maps` into anonymous mappings. Some users have reported problems with it enabled, such as the system UI failing to start or `Monitor: NO`; if you see that, turn it off first.
-* **Custom linker** (`custom_linker=1`): loads modules with NyaZygisk's built-in ELF loader instead of the system linker, so they never enter its solist. If a module cannot be loaded this way, it falls back to the system linker.
+All options are stored in `/data/system_de/nyazygisk/config.prop` and can be toggled in the WebUI. Except for `detach_init_after_boot` (which takes effect immediately when toggled in the WebUI), changes apply to newly started app processes or after reboot:
+
+* **Detach `init` after boot** (`detach_init_after_boot=1`, off by default): releases `ptrace` from PID 1 (`init`) once Zygote, `system_server`, and (on HyperOS) `hyos_spawner` have been injected, leaving PID 1 with `TracerPid: 0` to evade `init` ptrace side-channel probes. Toggling it in the WebUI immediately invokes `ctl detach` / `ctl start`. *Trade-off:* if Zygote crashes and restarts later while detached, run `ctl rearm` or reboot to re-inject.
+* **PLT hook engine** (`plt_engine=yukiplt|bytehook|lsplt`, default `yukiplt`): selects the PLT/GOT hook backend used for ZN modules.
+* **Anonymous memory** (`anonymous_memory=1`, experimental, off by default): after specialization, converts module mappings in `/proc/self/maps` into anonymous mappings. Some devices report stability issues such as SystemUI failing to start or `Monitor: NO`; disable it first if you encounter issues.
+* **Custom linker** (`custom_linker=1`, experimental, off by default): loads modules with NyaZygisk's built-in ELF loader instead of the system linker so they never enter `solist`. Modules using unsupported features (such as `PT_TLS`) fall back automatically to the system linker.
+* **App exclusion** (`exclude_apps`, `exclude_unmount`): managed from the WebUI to skip module loading (and optionally revert mounts) for selected user apps.
 
 ## Requirements
 
@@ -81,17 +86,16 @@ Install only one Zygisk implementation at a time. NyaZygisk replaces NeoZygisk, 
 
 ## Installation
 
-1. Download the latest release from [GitHub Releases](https://github.com/Nk-Be/NyaZygisk/releases).
+1. Download the latest release from [GitHub Releases](https://github.com/HSSkyBoy/NyaZygisk/releases).
 2. Install the zip from your root manager (APatch, KernelSU, or Magisk).
 3. Reboot.
 4. Check the module description or open the WebUI to confirm the daemons are running.
 
 Use the `release` build for daily use. The `debug` build has verbose logging and should only be used to collect logs for bug reports.
 
-
 ## Official Channel
-Telegram: [@NyaZygisk](t.me/NYAZYGISK)
 
+* Telegram: [@NyaZygisk](https://t.me/nyazygisk)
 
 ## Known Limitations
 
@@ -109,7 +113,7 @@ Modern systemless root solutions operate by creating overlay filesystems using [
 NyaZygisk uses two strategies to provide a clean mount namespace:
 
 1. **Direct Zygote unmounting (primary):**
-   NyaZygisk unmounts root-related traces from the Zygote process itself, so the environment is clean *before* the app process is specialized. This only runs after a safety check: if a module provides critical system resources (e.g., an overlay in `/product`), the unmount is aborted to avoid crashing Zygote.
+   NyaZygisk unmounts root-related traces from the Zygote process itself, so the environment is clean *before* the app process is specialized. This only runs after a safety check: if a module provides critical system resources (e.g., an overlay in `/product` or font overlays), the unmount is aborted to avoid crashing Zygote.
 
 2. **Namespace switching (fallback):**
    If the direct unmount is aborted, or any trace fails to unmount, the forked app process is switched into a cached, clean mount namespace with `setns`.
@@ -124,11 +128,11 @@ NyaZygisk uses two strategies to provide a clean mount namespace:
 
 ## Property Spoofing
 
-At boot, if `/data/system_de/nyazygisk/spoof.prop` exists, NyaZygisk applies its entries via `resetprop -n` (bootloader and verified-boot properties early during `zygisk-init.sh`, and debug/build properties later during `service.sh` so early-boot ADB debugging is preserved). User edits to `/data/system_de/nyazygisk/spoof.prop` are preserved across module updates. The default file covers:
+During the `service` boot stage, `spoof-props.sh` waits asynchronously for `sys.boot_completed=1` before applying `/data/system_de/nyazygisk/spoof.prop` via `resetprop -n`, so early-boot ADB debugging and vendor HALs (such as OPlus/OnePlus fingerprint HAL and TEE services) initialize cleanly against the genuine boot state. User edits to `/data/system_de/nyazygisk/spoof.prop` are preserved across module updates. The default file covers:
 
 * bootloader and verified boot state (`ro.boot.verifiedbootstate`, `ro.boot.vbmeta.device_state`, `ro.boot.flash.locked`, ...);
 * build type and debuggable flags;
-* vendor-specific properties for MIUI, Realme, and OPlus.
+* vendor-specific properties for MIUI, Realme, OPlus, and Samsung (OEM-specific keys are only rewritten when already present on the ROM so foreign vendor properties are never fabricated).
 
 If not explicitly specified in `spoof.prop`, `ro.boot.vbmeta.digest` is preserved when already a valid non-zero 64-hex digest, and generated randomly otherwise. Edit `/data/system_de/nyazygisk/spoof.prop` to add, change, or remove entries (or remove the file to disable property spoofing); lines starting with `#` are ignored.
 
@@ -149,8 +153,9 @@ The module zips are written to `module/build/outputs/release/`.
 * [ZygiskNext](https://github.com/Dr-TSNG/ZygiskNext): the original Zygisk Next architecture and API
 * [ZNNext](https://github.com/VeryBaaad/ZNNext): reference implementation of the standalone Zygisk Next API
 * [Dobby](https://github.com/LSPosed/Dobby): inline hooking engine
-* [rv64hook](https://github.com/eirv/riscv64-inline-hook): inline hooking engine for RISC-v 64
+* [rv64hook](https://github.com/eirv/riscv64-inline-hook): inline hooking engine for RISC-V 64
 * [YukiPLT](https://github.com/Rouyashiki/YukiPLT): default in-place PLT/GOT hooking library for ZN modules
+* [ByteHook](https://github.com/bytedance/bhook): optional PLT hooking library for ZN modules
 * [LSPlt](https://github.com/LSPosed/LSPlt): PLT hooking library for Android
 * [xz-embedded](https://github.com/tukaani-project/xz-embedded): `.gnu_debugdata` decompression
 
