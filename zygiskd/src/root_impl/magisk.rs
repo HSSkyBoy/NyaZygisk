@@ -4,7 +4,7 @@
 
 use crate::constants::MIN_MAGISK_VERSION;
 use log::{debug, info};
-use std::os::android::fs::MetadataExt;
+use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::{fs, str};
@@ -108,7 +108,7 @@ pub fn uid_is_manager(uid: i32) -> bool {
     if let Some(output) = run_command("magisk", &["--sqlite", &query]) {
         if let Some(manager_pkg) = output.trim().strip_prefix("value=") {
             if let Ok(metadata) = fs::metadata(format!("/data/user_de/0/{}", manager_pkg)) {
-                return metadata.st_uid() == uid as u32;
+                return metadata.uid() == uid as u32;
             }
         }
     }
@@ -116,7 +116,7 @@ pub fn uid_is_manager(uid: i32) -> bool {
     // Fallback to checking the cached variant package name.
     if let Some(pkg_name) = MAGISK_VARIANT_PKG.get() {
         if let Ok(metadata) = fs::metadata(format!("/data/user_de/0/{}", pkg_name)) {
-            return metadata.st_uid() == uid as u32;
+            return metadata.uid() == uid as u32;
         }
     }
 

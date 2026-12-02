@@ -14,17 +14,22 @@ use log::{debug, warn};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-const CONFIG_PATH: &str = "/data/system_de/nyazygisk/config.prop";
+const DEFAULT_WORK_DIR: &str = "/data/system_de/nyazygisk";
+pub const CONFIG_FILE_NAME: &str = "config.prop";
+pub const PACKAGES_LIST_DIR: &str = "/data/system";
+pub const PACKAGES_LIST_FILE_NAME: &str = "packages.list";
 const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
 
 const PER_USER_RANGE: u32 = 100_000;
 const AID_APP_START: u32 = 10_000;
 const AID_APP_END: u32 = 19_999;
 
-#[derive(Default)]
 struct State {
+    config_path: String,
+    packages_list_path: String,
     loaded: bool,
     config_mtime: Option<SystemTime>,
     list_mtime: Option<SystemTime>,
@@ -34,15 +39,28 @@ struct State {
     app_ids: HashSet<u32>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            config_path: format!("{}/{}", DEFAULT_WORK_DIR, CONFIG_FILE_NAME),
+            packages_list_path: PACKAGES_LIST_PATH.to_owned(),
+            loaded: false,
+            config_mtime: None,
+            list_mtime: None,
+            unmount: true,
+            packages: HashSet::new(),
+            app_ids: HashSet::new(),
+        }
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// True while `inotify` holds active watches on both `config.prop`'s directory and
+/// `/data/system`, allowing `lookup()` to skip per-query `stat()` syscalls.
+static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn mtime(path: &str) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// The modification time of `config.prop`, used by the daemon to notice WebUI changes.
-pub fn config_mtime() -> Option<SystemTime> {
-    mtime(CONFIG_PATH)
 }
 
 fn parse_config(text: &str) -> (HashSet<String>, bool) {
@@ -64,17 +82,10 @@ fn parse_config(text: &str) -> (HashSet<String>, bool) {
     (packages, unmount)
 }
 
-fn resolve_app_ids(packages: &HashSet<String>) -> HashSet<u32> {
+fn parse_packages_list(text: &str, packages: &HashSet<String>) -> HashSet<u32> {
     if packages.is_empty() {
         return HashSet::new();
     }
-    let text = match fs::read_to_string(PACKAGES_LIST_PATH) {
-        Ok(text) => text,
-        Err(e) => {
-            warn!("exclude: cannot read {}: {}", PACKAGES_LIST_PATH, e);
-            return HashSet::new();
-        }
-    };
 
     // packages.list line: "<package> <uid> <debuggable> <dataDir> <seinfo> <gids>".
     // Packages sharing one uid are either all excluded or none is, so that excluding one
@@ -105,18 +116,27 @@ fn resolve_app_ids(packages: &HashSet<String>) -> HashSet<u32> {
         .collect()
 }
 
-fn reload(state: &mut State) {
-    let config_mtime = mtime(CONFIG_PATH);
-    let list_mtime = mtime(PACKAGES_LIST_PATH);
-    if state.loaded && state.config_mtime == config_mtime && state.list_mtime == list_mtime {
-        return;
+fn resolve_app_ids(packages: &HashSet<String>, packages_list_path: &str) -> HashSet<u32> {
+    if packages.is_empty() {
+        return HashSet::new();
     }
+    match fs::read_to_string(packages_list_path) {
+        Ok(text) => parse_packages_list(&text, packages),
+        Err(e) => {
+            warn!("exclude: cannot read {}: {}", packages_list_path, e);
+            HashSet::new()
+        }
+    }
+}
 
-    let (packages, unmount) = match fs::read_to_string(CONFIG_PATH) {
+fn reload_unconditional(state: &mut State) {
+    let config_mtime = mtime(&state.config_path);
+    let list_mtime = mtime(&state.packages_list_path);
+    let (packages, unmount) = match fs::read_to_string(&state.config_path) {
         Ok(text) => parse_config(&text),
         Err(_) => (HashSet::new(), true),
     };
-    state.app_ids = resolve_app_ids(&packages);
+    state.app_ids = resolve_app_ids(&packages, &state.packages_list_path);
     state.packages = packages;
     state.unmount = unmount;
     state.config_mtime = config_mtime;
@@ -130,10 +150,46 @@ fn reload(state: &mut State) {
     );
 }
 
-/// Re-reads the exclusion list if `config.prop` or `packages.list` changed.
-pub fn refresh() {
+fn reload_if_mtime_changed(state: &mut State) -> bool {
+    let config_mtime = mtime(&state.config_path);
+    let list_mtime = mtime(&state.packages_list_path);
+    if state.loaded && state.config_mtime == config_mtime && state.list_mtime == list_mtime {
+        return false;
+    }
+    reload_unconditional(state);
+    true
+}
+
+/// Initializes the exclusion list path from the daemon's work directory and loads once.
+pub fn init(work_dir: &str) {
+    let trimmed = work_dir.trim_end_matches('/');
+    let base = if trimmed.is_empty() {
+        DEFAULT_WORK_DIR
+    } else {
+        trimmed
+    };
     let mut guard = STATE.lock().unwrap();
-    reload(guard.get_or_insert_with(State::default));
+    let state = guard.get_or_insert_with(State::default);
+    state.config_path = format!("{}/{}", base, CONFIG_FILE_NAME);
+    reload_unconditional(state);
+}
+
+/// Records whether `inotify` watches are currently active on both directories.
+pub fn set_watcher_active(active: bool) {
+    WATCHER_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Unconditionally reloads `config.prop` and `packages.list` (used on `inotify` events so
+/// sub-tick timestamp updates are never skipped).
+pub fn force_reload() {
+    let mut guard = STATE.lock().unwrap();
+    reload_unconditional(guard.get_or_insert_with(State::default));
+}
+
+/// Fallback mtime check used only when `inotify` is unavailable or re-arming a watch.
+pub fn reload_if_changed() -> bool {
+    let mut guard = STATE.lock().unwrap();
+    reload_if_mtime_changed(guard.get_or_insert_with(State::default))
 }
 
 /// Returns `Some(unmount)` when `uid` belongs to an excluded user app.
@@ -144,6 +200,38 @@ pub fn lookup(uid: u32) -> Option<bool> {
     }
     let mut guard = STATE.lock().unwrap();
     let state = guard.get_or_insert_with(State::default);
-    reload(state);
+    if WATCHER_ACTIVE.load(Ordering::Acquire) {
+        if !state.loaded {
+            reload_unconditional(state);
+        }
+    } else {
+        reload_if_mtime_changed(state);
+    }
     state.app_ids.contains(&app_id).then_some(state.unmount)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_config_and_shared_uid_rules() {
+        let (pkgs, unmount) =
+            parse_config("anonymous_memory=1\nexclude_apps= com.foo.a , com.bar.b ,,\nexclude_unmount=0\n");
+        assert!(!unmount);
+        assert_eq!(pkgs.len(), 2);
+        assert!(pkgs.contains("com.foo.a"));
+        assert!(pkgs.contains("com.bar.b"));
+
+        let list = "\
+com.foo.a 10123 0 /data/user/0/com.foo.a default:targetSdkVersion=35 none
+com.bar.b 10200 0 /data/user/0/com.bar.b default:targetSdkVersion=35 none
+com.bar.shared_peer 10200 0 /data/user/0/com.bar.shared_peer default:targetSdkVersion=35 none
+android.system 1000 0 /data/system platform:privapp none
+";
+        let app_ids = parse_packages_list(list, &pkgs);
+        // 10123's sole package is excluded; 10200 shares UID with an unexcluded peer.
+        assert!(app_ids.contains(&10123));
+        assert!(!app_ids.contains(&10200));
+    }
 }
