@@ -7,16 +7,27 @@ const LANG_STORAGE_KEY = "nyazygisk.lang";
 const GOOD_STATUSES = new Set(["running", "injected", "tracing", "detached"]);
 const BAD_STATUSES = new Set(["stopped", "exited", "crashed", "not_injected"]);
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
+const ALLOWED_EXTERNAL_URLS = new Set([
+  "https://t.me/nyazygisk",
+  "https://github.com/HSSkyBoy/NyaZygisk",
+]);
 
 const I18N = {
   en: {
     language: "Language",
     tabs: "Tabs",
     tab_overview: "Overview",
+    tab_apps: "Exclusion",
+    tab_settings: "Settings",
     info: "Device & environment",
     modules: "Active modules",
     settings: "Settings",
-    monitor: "Zygote monitor",
+    settings_hint: "Runtime hiding, hooking engine, diagnostics, and links.",
+    section_runtime: "Runtime & hiding",
+    section_preferences: "Preferences",
+    section_diagnostics: "Diagnostics",
+    section_community: "Community & about",
+    monitor: "Monitor",
     zygote: "Zygote",
     daemon: "Daemon",
     root: "Root",
@@ -35,6 +46,7 @@ const I18N = {
     unknown: "Unknown",
     status_ok: "All systems working",
     status_ok_hint: "Every component is injected and running",
+    status_ok_detached_hint: "Injected and running; PID 1 detached from ptrace",
     status_warn: "Partially working",
     status_warn_hint: "Some components are not running; modules may not load",
     status_down: "Not working",
@@ -47,22 +59,37 @@ const I18N = {
     by_author: "by",
     reloaded: "Reloaded",
     saved: "Saved",
+    copied: "Copied",
+    diag_copied: "Diagnostic summary copied",
+    link_copied: "Link copied",
+    copy_failed: "Copy failed",
+    open_failed: "Unable to open link; copied to clipboard",
     load_failed: "Failed to read module status",
     save_failed: "Failed to save setting",
     bridge_missing: "No supported WebUI bridge detected",
     anonymous_memory: "Anonymous memory",
     anonymous_memory_hint: "Hide module mappings after specialization",
     custom_linker: "Custom linker",
-    custom_linker_hint: "Load modules without the system linker (experimental)",
+    experimental: "Beta",
+    custom_linker_hint: "Load modules without the system linker",
     detach_init: "Detach init after boot",
     detach_init_hint: "Release PID 1 ptrace after injection to hide from init ptrace probes",
     plt_engine: "PLT hook engine",
     plt_engine_hint: "Hook implementation for ZN modules",
+    copy_diag: "Diagnostics",
+    copy_diag_title: "Copy diagnostic summary",
+    copy_diag_hint: "Copy version, environment, status, settings, and active modules for issue reports",
+    telegram_channel: "Telegram Channel",
+    telegram_hint: "Releases, announcements, and community updates",
+    github_repo: "GitHub Repository",
+    github_hint: "Open-source code (GPL-3.0) and issue tracker",
+    copy_link: "Copy link",
     app_exclude: "App exclusion",
     app_exclude_hint: "Checked user apps load no Zygisk modules. System apps cannot be excluded. Changes take effect the next time the app starts.",
     exclude_unmount: "Unmount for excluded apps",
     exclude_unmount_hint: "Also hide module mounts, like the DenyList",
     search_apps: "Search name or package",
+    clear_search: "Clear search",
     user_apps: "User apps",
     filter_all: "All",
     filter_excluded: "Excluded",
@@ -78,10 +105,17 @@ const I18N = {
     language: "語言",
     tabs: "分頁",
     tab_overview: "總覽",
+    tab_apps: "應用排除",
+    tab_settings: "設定",
     info: "裝置與環境",
     modules: "已啟用模組",
     settings: "設定",
-    monitor: "Zygote 監控",
+    settings_hint: "執行期隱蔽、Hook 引擎、診斷工具與官方連結。",
+    section_runtime: "執行期與隱蔽",
+    section_preferences: "偏好設定",
+    section_diagnostics: "診斷與除錯",
+    section_community: "社群與關於",
+    monitor: "監控",
     zygote: "Zygote",
     daemon: "守護程序",
     root: "Root 方案",
@@ -100,6 +134,7 @@ const I18N = {
     unknown: "未知",
     status_ok: "運作正常",
     status_ok_hint: "所有元件已注入並在執行",
+    status_ok_detached_hint: "所有元件已注入，PID 1 已脫離 ptrace",
     status_warn: "部分異常",
     status_warn_hint: "有元件未在執行，模組可能無法載入",
     status_down: "未運作",
@@ -112,22 +147,37 @@ const I18N = {
     by_author: "作者",
     reloaded: "已重新整理",
     saved: "已儲存",
+    copied: "已複製",
+    diag_copied: "已複製診斷摘要",
+    link_copied: "已複製連結",
+    copy_failed: "複製失敗",
+    open_failed: "無法開啟連結，已複製到剪貼簿",
     load_failed: "讀取模組狀態失敗",
     save_failed: "儲存設定失敗",
     bridge_missing: "找不到支援的 WebUI bridge",
     anonymous_memory: "匿名記憶體",
     anonymous_memory_hint: "特化後隱藏模組的記憶體映射",
     custom_linker: "自訂鏈接器",
-    custom_linker_hint: "不經過系統鏈接器載入模組（實驗性）",
+    experimental: "實驗性",
+    custom_linker_hint: "不經過系統鏈接器載入模組",
     detach_init: "開機後脫離 init",
     detach_init_hint: "注入完成後釋放 PID 1 的 ptrace 以規避 init 追蹤檢測",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模組的 PLT Hook 實現",
+    copy_diag: "複製診斷",
+    copy_diag_title: "複製診斷摘要",
+    copy_diag_hint: "一鍵複製版本、環境、狀態、設定與已啟用模組，方便回報問題",
+    telegram_channel: "Telegram 頻道",
+    telegram_hint: "版本發佈、更新公告與社群交流",
+    github_repo: "GitHub 倉庫",
+    github_hint: "開源程式碼（GPL-3.0）與問題追蹤",
+    copy_link: "複製連結",
     app_exclude: "應用排除",
     app_exclude_hint: "勾選的使用者應用不載入任何 Zygisk 模組。系統應用無法排除；變更於該應用下次啟動時生效。",
     exclude_unmount: "同時卸載模組掛載",
     exclude_unmount_hint: "對已排除的應用隱藏模組掛載，效果同 DenyList",
     search_apps: "搜尋名稱或套件名",
+    clear_search: "清除搜尋",
     user_apps: "使用者應用",
     filter_all: "全部",
     filter_excluded: "已排除",
@@ -143,10 +193,17 @@ const I18N = {
     language: "语言",
     tabs: "标签页",
     tab_overview: "概览",
+    tab_apps: "应用排除",
+    tab_settings: "设置",
     info: "设备与环境",
     modules: "已启用模块",
     settings: "设置",
-    monitor: "Zygote 监控",
+    settings_hint: "运行时隐蔽、Hook 引擎、诊断工具与官方链接。",
+    section_runtime: "运行时与隐蔽",
+    section_preferences: "偏好设置",
+    section_diagnostics: "诊断与调试",
+    section_community: "社区与关于",
+    monitor: "监控",
     zygote: "Zygote",
     daemon: "守护进程",
     root: "Root 方案",
@@ -165,6 +222,7 @@ const I18N = {
     unknown: "未知",
     status_ok: "运行正常",
     status_ok_hint: "所有组件已注入并在运行",
+    status_ok_detached_hint: "所有组件已注入，PID 1 已脱离 ptrace",
     status_warn: "部分异常",
     status_warn_hint: "有组件未在运行，模块可能无法加载",
     status_down: "未运行",
@@ -177,22 +235,37 @@ const I18N = {
     by_author: "作者",
     reloaded: "已刷新",
     saved: "已保存",
+    copied: "已复制",
+    diag_copied: "已复制诊断摘要",
+    link_copied: "已复制链接",
+    copy_failed: "复制失败",
+    open_failed: "无法打开链接，已复制到剪贴板",
     load_failed: "读取模块状态失败",
     save_failed: "保存设置失败",
     bridge_missing: "找不到支持的 WebUI bridge",
     anonymous_memory: "匿名内存",
     anonymous_memory_hint: "特化后隐藏模块的内存映射",
     custom_linker: "自定义链接器",
-    custom_linker_hint: "不经过系统链接器加载模块（实验性）",
+    experimental: "实验性",
+    custom_linker_hint: "不经过系统链接器加载模块",
     detach_init: "开机后脱离 init",
     detach_init_hint: "注入完成后释放 PID 1 的 ptrace 以规避 init 跟踪检测",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模块的 PLT Hook 实现",
+    copy_diag: "复制诊断",
+    copy_diag_title: "复制诊断摘要",
+    copy_diag_hint: "一键复制版本、环境、状态、设置与已启用模块，方便反馈问题",
+    telegram_channel: "Telegram 频道",
+    telegram_hint: "版本发布、更新公告与社区交流",
+    github_repo: "GitHub 仓库",
+    github_hint: "开源代码（GPL-3.0）与问题追踪",
+    copy_link: "复制链接",
     app_exclude: "应用排除",
     app_exclude_hint: "勾选的用户应用不加载任何 Zygisk 模块。系统应用无法排除；更改在该应用下次启动时生效。",
     exclude_unmount: "同时卸载模块挂载",
     exclude_unmount_hint: "对已排除的应用隐藏模块挂载，效果同 DenyList",
     search_apps: "搜索名称或包名",
+    clear_search: "清除搜索",
     user_apps: "用户应用",
     filter_all: "全部",
     filter_excluded: "已排除",
@@ -250,6 +323,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("plt-engine-select").addEventListener("click", async (event) => {
     const button = event.target.closest("button[data-engine]");
     if (button && button.dataset.engine !== currentPltEngine) {
+      const previous = currentPltEngine;
       const newEngine = button.dataset.engine;
       currentPltEngine = newEngine;
       updatePltEngineButtons();
@@ -257,6 +331,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (result && result.code === 0) {
         showToast("saved");
       } else {
+        currentPltEngine = previous;
+        updatePltEngineButtons();
         showToast("save_failed", true);
       }
     }
@@ -272,6 +348,22 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-reload").addEventListener("click", () => {
     refresh(true);
   });
+  $("btn-copy-diag").addEventListener("click", copyDiagnostics);
+  $("btn-copy-diag-settings").addEventListener("click", copyDiagnostics);
+
+  document.querySelectorAll("button[data-url]").forEach((button) => {
+    button.addEventListener("click", () => {
+      openExternalUrl(button.dataset.url);
+    });
+  });
+
+  document.querySelectorAll("button[data-copy-url]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const ok = await copyText(button.dataset.copyUrl);
+      showToast(ok ? "link_copied" : "copy_failed", !ok);
+    });
+  });
+
   $("anonymous-memory").addEventListener("change", (event) => {
     saveToggle(event.target, "anonymous_memory");
   });
@@ -285,7 +377,14 @@ document.addEventListener("DOMContentLoaded", () => {
     saveToggle(event.target, "exclude_unmount");
   });
   $("app-search").addEventListener("input", () => {
+    syncSearchClear();
     renderApps();
+  });
+  $("app-search-clear").addEventListener("click", () => {
+    $("app-search").value = "";
+    syncSearchClear();
+    renderApps();
+    $("app-search").focus();
   });
   $("app-filter").addEventListener("click", (event) => {
     const button = event.target.closest("button[data-filter]");
@@ -302,6 +401,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   setTab(currentTab);
+  syncSearchClear();
   applyTranslations();
   refresh(false);
 });
@@ -359,10 +459,15 @@ function updatePltEngineButtons() {
   });
 }
 
+function syncSearchClear() {
+  $("app-search-clear").hidden = $("app-search").value.length === 0;
+}
+
 function setTab(tab) {
   currentTab = tab;
   $("view-overview").hidden = tab !== "overview";
   $("view-apps").hidden = tab !== "apps";
+  $("view-settings").hidden = tab !== "settings";
   document.querySelectorAll(".tabbar button").forEach((button) => {
     if (button.dataset.tab === tab) {
       button.setAttribute("aria-current", "page");
@@ -400,6 +505,103 @@ function getExec() {
 }
 
 // ---------------------------------------------------------------------------
+// Clipboard & External Links
+
+async function copyText(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {
+    // Fall through to execCommand fallback for restricted Android WebViews.
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (_) {
+    ok = false;
+  }
+  document.body.removeChild(textarea);
+  return ok;
+}
+
+async function openExternalUrl(url) {
+  if (!ALLOWED_EXTERNAL_URLS.has(url)) {
+    return;
+  }
+  const exec = getExec();
+  if (exec) {
+    try {
+      const result = await exec(`am start -a android.intent.action.VIEW -d '${url}' >/dev/null 2>&1`);
+      if (result && result.code === 0) {
+        return;
+      }
+    } catch (_) {
+      // Fall through to browser open / clipboard fallback.
+    }
+  }
+  const opened = window.open(url, "_blank", "noopener,noreferrer");
+  if (!opened) {
+    await copyText(url);
+    showToast("open_failed");
+  }
+}
+
+function buildDiagnosticSummary() {
+  const data = (snapshot && snapshot.data) || {};
+  const rootText = snapshot ? formatRootInfo(snapshot.root, data.root_implementation) : "unknown";
+  const romText = snapshot ? formatRomInfo(snapshot.rom) : "";
+  const modules = (snapshot && snapshot.modules) || [];
+  const monitor = normalizeStatus(data.monitor_status);
+  const zygote = getAbiStatus(data, "zygote");
+  const daemon = getAbiStatus(data, "daemon");
+  const abiSuffix = zygote.rawAbi || daemon.rawAbi || "";
+
+  const lines = [
+    "### NyaZygisk Diagnostics",
+    `- Version: ${data.version || "unknown"}${data.versionCode ? ` (${data.versionCode})` : ""}`,
+    `- Root: ${rootText}`,
+  ];
+  if (romText) {
+    lines.push(`- System: ${romText}`);
+  }
+  lines.push(
+    `- Kernel: ${data.device_kernel || "unknown"}`,
+    `- Android SDK: ${data.device_sdk || "unknown"} | ABI: ${data.device_abi || "unknown"}`,
+    `- Status: monitor=${monitor}${data.monitor_stop_reason ? ` (${data.monitor_stop_reason})` : ""}, zygote${abiSuffix}=${zygote.status}, daemon${abiSuffix}=${daemon.status}`,
+    `- Config: anonymous_memory=${$("anonymous-memory").checked ? 1 : 0}, custom_linker=${$("custom-linker").checked ? 1 : 0}, detach_init_after_boot=${$("detach-init").checked ? 1 : 0}, plt_engine=${currentPltEngine}, exclude_unmount=${$("exclude-unmount").checked ? 1 : 0}`,
+    `- Excluded apps: ${excludedUserCount()}`,
+    `- Active modules (${modules.length}):`,
+  );
+  if (!modules.length) {
+    lines.push("  - (none)");
+  } else {
+    modules.forEach((mod) => {
+      const tags = [mod.type === "next" ? "ZN" : "Zygisk"];
+      if (mod.companion) tags.push("companion");
+      if (mod.type === "next" && mod.target) tags.push(`target=${mod.target}`);
+      lines.push(`  - ${mod.name}${mod.version ? ` ${mod.version}` : ""} [${tags.join(", ")}]`);
+    });
+  }
+  return lines.join("\n");
+}
+
+async function copyDiagnostics() {
+  const ok = await copyText(buildDiagnosticSummary());
+  showToast(ok ? "diag_copied" : "copy_failed", !ok);
+}
+
+// ---------------------------------------------------------------------------
 // Status
 
 function normalizeStatus(status) {
@@ -432,11 +634,24 @@ function overallTone(monitor, zygote, daemon) {
   return "unknown";
 }
 
-function renderHero(tone) {
+function renderHero(tone, monitor, stopReason) {
   const classes = { ok: "tone-ok", warn: "tone-warn", down: "tone-down", unknown: "tone-neutral" };
   $("hero").className = `hero ${classes[tone]}`;
   $("hero-title").textContent = t(`status_${tone}`);
-  $("hero-sub").textContent = t(`status_${tone}_hint`);
+  const hintKey = tone === "ok" && monitor === "detached"
+    ? "status_ok_detached_hint"
+    : `status_${tone}_hint`;
+  $("hero-sub").textContent = t(hintKey);
+
+  const note = $("v-stop-reason");
+  const showReason = Boolean(stopReason) && !(tone === "ok" && monitor === "detached");
+  if (showReason) {
+    note.textContent = `monitor_stop_reason=${stopReason}`;
+    note.hidden = false;
+  } else {
+    note.textContent = "";
+    note.hidden = true;
+  }
 }
 
 function getAbiStatus(data, prefix) {
@@ -462,6 +677,7 @@ function formatAbiLabel(rawAbi) {
     arm64: "64-bit",
     "arm64-v8a": "64-bit",
     "x86_64": "64-bit",
+    riscv64: "64-bit",
     x86: "32-bit",
     "armeabi-v7a": "32-bit",
   };
@@ -592,6 +808,18 @@ function mergeModules(scanned, reported) {
 function renderModules(modules) {
   const list = $("module-list");
   $("v-modules-count").textContent = String(modules.length);
+
+  const summary = $("v-modules-summary");
+  const nextCount = modules.filter((m) => m.type === "next").length;
+  const zygiskCount = modules.length - nextCount;
+  if (nextCount > 0 && zygiskCount > 0) {
+    summary.textContent = `${zygiskCount} Zygisk · ${nextCount} ZN`;
+    summary.hidden = false;
+  } else {
+    summary.textContent = "";
+    summary.hidden = true;
+  }
+
   if (!modules.length) {
     list.innerHTML = `<p class="empty">${escapeHtml(t("modules_none"))}</p>`;
     return;
@@ -720,7 +948,7 @@ function unifiedStatusCommand() {
     '      [ -f "$d/disable" ] && continue',
     '      [ -f "$d/remove" ] && continue',
     '      has_zy=0',
-    '      if [ -f "$d/zygisk/arm64-v8a.so" ] || [ -f "$d/zygisk/armeabi-v7a.so" ] || [ -f "$d/zygisk/x86_64.so" ] || [ -f "$d/zygisk/x86.so" ] || [ -f "$d/zn_modules.txt" ]; then',
+    '      if [ -f "$d/zygisk/arm64-v8a.so" ] || [ -f "$d/zygisk/armeabi-v7a.so" ] || [ -f "$d/zygisk/x86_64.so" ] || [ -f "$d/zygisk/x86.so" ] || [ -f "$d/zygisk/riscv64.so" ] || [ -f "$d/zn_modules.txt" ]; then',
     '        has_zy=1',
     '      fi',
     '      [ "$has_zy" -eq 1 ] || continue',
@@ -746,7 +974,7 @@ function showToast(key, isError = false) {
   }
   toastTimer = setTimeout(() => {
     toast.className = "toast hidden";
-  }, isError ? 2600 : 1200);
+  }, isError ? 2600 : 1400);
 }
 
 function setLoading(loading) {
@@ -844,6 +1072,7 @@ function renderOverview() {
   $("v-abi").textContent = data.device_abi || "-";
   $("v-subtitle").textContent = [data.version, rootText !== "-" ? rootText : ""]
     .filter(Boolean).join(" · ") || "-";
+  $("v-about-version").textContent = data.version ? `NyaZygisk ${data.version}` : "NyaZygisk";
 
   const monitor = normalizeStatus(data.monitor_status);
   const zygote = getAbiStatus(data, "zygote");
@@ -854,7 +1083,7 @@ function renderOverview() {
   renderStatus("v-monitor", monitor);
   renderStatus("v-zygote", zygote.status);
   renderStatus("v-daemon", daemon.status);
-  renderHero(overallTone(monitor, zygote.status, daemon.status));
+  renderHero(overallTone(monitor, zygote.status, daemon.status), monitor, data.monitor_stop_reason || "");
 
   renderModules(modules);
 }
@@ -863,9 +1092,12 @@ function renderFailure() {
   renderStatus("v-monitor", "unknown");
   renderStatus("v-zygote", "unknown");
   renderStatus("v-daemon", "unknown");
-  renderHero("unknown");
+  renderHero("unknown", "unknown", "");
   $("v-subtitle").textContent = "-";
+  $("v-about-version").textContent = "NyaZygisk";
   $("v-root").textContent = "-";
+  $("v-rom").textContent = "-";
+  $("t-rom").hidden = true;
   $("v-kernel").textContent = "-";
   $("v-sdk").textContent = "-";
   $("v-abi").textContent = "-";
@@ -1047,7 +1279,9 @@ function isPending(pkg) {
 
 function renderAppCounts() {
   const excluded = excludedUserCount();
-  $("v-excluded-count").textContent = String(excluded);
+  const badge = $("v-excluded-count");
+  badge.textContent = String(excluded);
+  badge.hidden = excluded === 0;
   const filterButtons = $("app-filter").querySelectorAll("button");
   filterButtons[0].textContent = `${t("filter_all")} ${appsState === "ready" ? userApps.length : ""}`.trim();
   filterButtons[1].textContent = `${t("filter_excluded")} ${excluded}`;
@@ -1091,7 +1325,7 @@ function renderApps() {
       note = t("shared_uid", { n: shared });
     }
     return `
-      <label class="toggle-row app-row">
+      <label class="row toggle-row app-row">
         <input type="checkbox" role="switch" data-pkg="${escapeHtml(app.pkg)}"${excludedApps.has(app.pkg) && !locked ? " checked" : ""}${locked ? " disabled" : ""}>
         <span class="avatar" aria-hidden="true">${escapeHtml(initial)}</span>
         <span class="app-text">
