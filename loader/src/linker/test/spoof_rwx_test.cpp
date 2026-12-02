@@ -22,6 +22,7 @@
 #define PR_SET_VMA_ANON_NAME 0
 #endif
 
+#include "dl.hpp"
 #include "zygisk.hpp"
 
 namespace {
@@ -55,7 +56,7 @@ int main() {
 
     // "Our module": a memfd-backed RWX mapping whose VMA name matches what
     // spoof_module_maps() looks for.
-    int memfd = memfd_create("zygisk-module", 0);
+    int memfd = memfd_create(kZygiskModuleMemfdName, 0);
     if (memfd < 0 || ftruncate(memfd, pg) != 0) {
         printf("memfd setup failed\n");
         return 2;
@@ -70,9 +71,8 @@ int main() {
         return 2;
     }
 
-    // "Someone else's subsystem": an unrelated anonymous RWX mapping with a
-    // completely different name (stands in for an ART JIT cache, a GPU shader
-    // compiler cache, etc.) that must be left alone.
+    // "Someone else's subsystem": an unrelated anonymous RWX mapping and a real
+    // ART-shaped "/memfd:jit-cache" RWX mapping that must both be left alone.
     void* other_map = mmap(nullptr, pg, PROT_READ | PROT_WRITE | PROT_EXEC,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (other_map == MAP_FAILED) {
@@ -81,20 +81,38 @@ int main() {
     }
     prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, other_map, pg, "art-jit-fake");
 
-    printf("module_map=%p other_map=%p (before: prot=0x%x / 0x%x)\n", module_map, other_map,
+    int jit_fd = memfd_create("jit-cache", 0);
+    if (jit_fd < 0 || ftruncate(jit_fd, pg) != 0) {
+        printf("jit-cache memfd setup failed\n");
+        return 2;
+    }
+    void* jit_map = mmap(nullptr, pg, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE, jit_fd, 0);
+    close(jit_fd);
+    if (jit_map == MAP_FAILED) {
+        printf("jit-cache mmap failed\n");
+        return 2;
+    }
+
+    printf("module_map=%p other_map=%p jit_map=%p (before: prot=0x%x / 0x%x / 0x%x)\n",
+           module_map, other_map, jit_map,
            CurrentProt(reinterpret_cast<uintptr_t>(module_map)),
-           CurrentProt(reinterpret_cast<uintptr_t>(other_map)));
+           CurrentProt(reinterpret_cast<uintptr_t>(other_map)),
+           CurrentProt(reinterpret_cast<uintptr_t>(jit_map)));
 
     spoof_module_maps(/*clear_write_permission=*/true);
 
     int module_prot = CurrentProt(reinterpret_cast<uintptr_t>(module_map));
     int other_prot = CurrentProt(reinterpret_cast<uintptr_t>(other_map));
-    printf("after: module_prot=0x%x other_prot=0x%x\n", module_prot, other_prot);
+    int jit_prot = CurrentProt(reinterpret_cast<uintptr_t>(jit_map));
+    printf("after: module_prot=0x%x other_prot=0x%x jit_prot=0x%x\n",
+           module_prot, other_prot, jit_prot);
 
     Check("our module's RWX mapping had its write bit cleared",
           module_prot == (PROT_READ | PROT_EXEC));
     Check("the unrelated subsystem's RWX mapping was left untouched",
           other_prot == (PROT_READ | PROT_WRITE | PROT_EXEC));
+    Check("ART's /memfd:jit-cache RWX mapping was left untouched",
+          jit_prot == (PROT_READ | PROT_WRITE | PROT_EXEC));
 
     printf("\n%s (%d failure(s))\n", g_failures == 0 ? "ALL PASS" : "FAILURES", g_failures);
     return g_failures == 0 ? 0 : 1;

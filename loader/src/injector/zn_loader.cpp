@@ -46,12 +46,10 @@ std::string getProcessName() {
     return pos == std::string::npos ? p : p.substr(pos + 1);
 }
 
-constexpr char kZnMemfdName[] = "zn-module";
-
 bool loadEntry(const zygiskd::ZnPlanEntry& entry, bool* via_system, bool* unloaded_on_fail) {
     *via_system = false;
     *unloaded_on_fail = false;
-    void* lib = modloader::Dlopen(entry.lib_fd.get(), kZnMemfdName, via_system);
+    void* lib = modloader::Dlopen(entry.lib_fd.get(), kZnModuleMemfdName, via_system);
     if (!lib) {
         LOGE("ZN: load %s (fd %d) failed", entry.lib_path.c_str(), entry.lib_fd.get());
         zygiskd::ReportZnModule(entry.lib_path, false);
@@ -160,7 +158,7 @@ void loadAllModules(unsigned char connect_retry) {
     // modules leave no memfd mapping and no solist entry, so only scrub when at least
     // one module fell back to the system loader.
     if (system_loaded > 0) {
-        clean_linker_trace(kZnMemfdName, system_loaded, system_unloaded, /*unload_soinfo=*/true);
+        clean_linker_trace(kZnModuleMemfdName, system_loaded, system_unloaded, /*unload_soinfo=*/true);
     }
 }
 

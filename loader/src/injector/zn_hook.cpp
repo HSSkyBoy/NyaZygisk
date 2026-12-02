@@ -205,7 +205,7 @@ private:
     }
 
     static bool mapCodeViaMemfd(uintptr_t code_base, size_t pg) {
-        int mfd = static_cast<int>(syscall(__NR_memfd_create, "jit-cache", MFD_CLOEXEC));
+        int mfd = static_cast<int>(syscall(__NR_memfd_create, "data-code-cache", MFD_CLOEXEC));
         if (mfd < 0) {
             PLOGE("ZN hook: memfd_create for stub slab failed");
             return false;
@@ -266,7 +266,8 @@ private:
 
         if (mprotect(reinterpret_cast<void*>(code_base), pg, PROT_READ | PROT_EXEC) != 0) {
             // Restricted domains such as system_server deny anonymous execmem; fall back to
-            // a file-backed RX mapping from a closed memfd ("jit-cache") while preserving
+            // a file-backed RX mapping from a closed memfd ("data-code-cache", avoiding
+            // collision with ART's singleton "jit-cache" inode checks) while preserving
             // the adjacent anonymous RW slot page at code_base + pg.
             if (!mapCodeViaMemfd(code_base, pg)) {
                 munmap(mem, pg * 2);

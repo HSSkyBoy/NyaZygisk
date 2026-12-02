@@ -15,7 +15,7 @@
  * @return A handle to the opened library on success, or nullptr on failure.
  */
 void* DlopenMem(int fd, int flags, const char* name) {
-    const char* display_name = (name && name[0] != '\0') ? name : "/jit-cache-zygisk";
+    const char* display_name = (name && name[0] != '\0') ? name : kZygiskModuleMapsPrefix;
 
     android_dlextinfo info{.flags = ANDROID_DLEXT_USE_LIBRARY_FD,
                            .reserved_addr = nullptr,
