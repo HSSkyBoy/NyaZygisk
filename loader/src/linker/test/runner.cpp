@@ -183,12 +183,41 @@ int ExerciseCustom(const char* path, bool anonymous) {
 
     // Maps footprint: anonymous mode must leave no file/memfd name on the
     // module's mapping; file-backed mode shows the fd path.
-    uintptr_t base = static_cast<linker::Image*>(h)->map_start();
+    auto* img = static_cast<linker::Image*>(h);
+    uintptr_t base = img->map_start();
+    uintptr_t limit = base + img->size();
     std::string mpath = MapsPathAt(base);
     if (anonymous) {
         Check("anonymous: no path in maps", mpath.empty(), mpath.c_str());
     } else {
         Check("file-backed: path present in maps", !mpath.empty(), mpath.c_str());
+    }
+
+    // W^X invariant: across the entire mapped module span, no VMA may be
+    // simultaneously writable and executable (unless the kernel page size
+    // forced 4K-on-16K boundary sharing, which does not apply on 4K kernels or
+    // 64K-aligned ELFs).
+    {
+        FILE* m = fopen("/proc/self/maps", "re");
+        bool any_exec = false;
+        bool any_rwx = false;
+        if (m) {
+            char line[512];
+            while (fgets(line, sizeof(line), m)) {
+                unsigned long lo = 0, hi = 0;
+                char perms[5] = {};
+                if (sscanf(line, "%lx-%lx %4s", &lo, &hi, perms) != 3) continue;
+                if (hi <= base || lo >= limit) continue;
+                if (perms[2] == 'x') any_exec = true;
+                if (perms[1] == 'w' && perms[2] == 'x') any_rwx = true;
+            }
+            fclose(m);
+        }
+        const long pg = sysconf(_SC_PAGESIZE);
+        Check("mapped module has executable segment", any_exec);
+        if (pg <= 4096 || strstr(path, "64k") != nullptr) {
+            Check("mapped module has zero RWX segments (strict W^X)", !any_rwx);
+        }
     }
 
     // Arm the destructor probe, then close: the static dtors must run (via

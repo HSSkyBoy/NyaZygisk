@@ -3,6 +3,7 @@
 // (kConfigPath = /data/system_de/nyazygisk/config.prop) — safe to create for real
 // inside this chroot. Links clean.cpp directly, same as spoof_rwx_test.cpp.
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 
 #include "zygisk.hpp"
@@ -70,6 +71,24 @@ int main() {
     Check("plt_engine=lsplt -> lsplt is on", is_lsplt_engine_configured());
     WriteConfig("anonymous_memory=1\nplt_engine=lsplt\ncustom_linker=1\n");
     Check("plt_engine=lsplt among other keys -> lsplt is on", is_lsplt_engine_configured());
+
+    printf("== read_config_value: shared parser edge cases\n");
+    char val[32] = "dirty";
+    WriteConfig(nullptr);
+    Check("missing config.prop -> read_config_value returns false and clears out",
+          !read_config_value("plt_engine", val, sizeof(val)) && val[0] == '\0');
+
+    WriteConfig("custom_linker_extra=1\n");
+    Check("prefix-similar key does not match custom_linker", !is_custom_linker_enabled());
+
+    WriteConfig("plt_engine=bytehook  \r\n");
+    Check("trailing whitespace and CRLF trimmed",
+          read_config_value("plt_engine", val, sizeof(val)) && strcmp(val, "bytehook") == 0);
+
+    WriteConfig("plt_engine=lsplt\nplt_engine=yukiplt\n");
+    Check("duplicate key uses last entry",
+          read_config_value("plt_engine", val, sizeof(val)) && strcmp(val, "yukiplt") == 0 &&
+              !is_lsplt_engine_configured());
 
     remove(kConfigPath);
     printf("\n%s (%d failure(s))\n", g_failures == 0 ? "ALL PASS" : "FAILURES", g_failures);

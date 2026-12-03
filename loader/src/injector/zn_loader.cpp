@@ -120,6 +120,13 @@ bool loadEntry(const zygiskd::ZnPlanEntry& entry, bool* via_system, bool* unload
 
 }  // namespace
 
+// Boundary note: ZN modules are loaded pre-fork in Zygote (or in hyos_spawner) and
+// retain a raw pointer to our ZygiskNextAPI vtable inside libzygisk.so for the lifetime
+// of the child process. Even if a ZN module temporarily unhooks every PLT/inline entry,
+// it may still invoke api->pltHook / api->connectCompanion from a background thread at
+// any time, so g_zn_resident must keep libzygisk.so mapped to prevent UAF. When no ZN
+// module was loaded (e.g. Denylist / Excluded app on a pure-Zygisk setup), both flags
+// stay false and libzygisk.so unmaps cleanly with zero residual VMAs.
 bool hasResidentState() {
     return g_zn_resident.load(std::memory_order_acquire) || zn::hook::hasActiveHooks();
 }

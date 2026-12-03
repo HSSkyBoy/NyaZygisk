@@ -799,6 +799,9 @@ void afterForkChild() {
 
 bool hasActiveHooks() {
 #ifndef __riscv
+    // Once bytehook_init() succeeds, ByteHook installs process-global hub/signal state
+    // backed by code and data inside libzygisk.so; unmapping libzygisk.so afterwards
+    // would leave dangling global handlers even after individual stubs are unhooked.
     if (g_bytehook_init_result == 0) return true;
 #endif
     {

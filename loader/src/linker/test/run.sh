@@ -28,13 +28,14 @@ for arch in "${archs[@]}"; do
     echo "############ $arch ############"
 
     # Three variants of the test lib, covering the relocation encodings a real
-    # module might use.
-    "$cc" -shared -fPIC -std=c++20 -static-libstdc++ \
+    # module might use. -fno-builtin-strlen guarantees tl_strlen_of() goes
+    # through the strlen PLT/GOT slot for zn_hook_test.
+    "$cc" -shared -fPIC -std=c++20 -fno-builtin-strlen -static-libstdc++ \
         -Wl,--pack-dyn-relocs=android "$HERE/test_lib.cpp" -o "$OUT/$arch-aps2.so"
-    "$cc" -shared -fPIC -std=c++20 -static-libstdc++ \
+    "$cc" -shared -fPIC -std=c++20 -fno-builtin-strlen -static-libstdc++ \
         -Wl,--pack-dyn-relocs=relr -Wl,-z,max-page-size=65536 \
         "$HERE/test_lib.cpp" -o "$OUT/$arch-relr64k.so"
-    "$cc" -shared -fPIC -std=c++20 -static-libstdc++ \
+    "$cc" -shared -fPIC -std=c++20 -fno-builtin-strlen -static-libstdc++ \
         -Wl,--pack-dyn-relocs=none "$HERE/test_lib.cpp" -o "$OUT/$arch-plain.so"
 
     # Module-shaped lib linked against SHARED libc++ (DT_NEEDED libc++_shared.so),
@@ -104,4 +105,27 @@ for arch in "${archs[@]}"; do
         -llog -o "$OUT/$arch-config-test"
     cp "$OUT/$arch-config-test" "$dst/config_test"
     chroot "$rootfs" /data/local/tmp/config_test
+
+    # zn::hook::pltHook lazy StubPool allocation + multi-backend handoff + out-of-order unhook.
+    echo "---- zn::hook::pltHook lazy stub & chain lifecycle ----"
+    COMMON_DIR="$LINKER_DIR/../common"
+    EXT_DIR="$LINKER_DIR/../external"
+    "$cc" -std=c++23 -fexceptions -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -DYUKIPLT_STATIC=1 \
+        -I"$INCLUDE_DIR" -I"$INJECTOR_DIR" -I"$LINKER_DIR" \
+        -I"$EXT_DIR/lsplt/lsplt/src/main/jni/include" \
+        -I"$EXT_DIR/lsplt/lsplt/src/main/jni" \
+        -I"$EXT_DIR/yukiplt/include" -I"$EXT_DIR/yukiplt/src" \
+        -I"$EXT_DIR/bhook/bytehook/src/main/cpp/include" \
+        -I"$EXT_DIR/dobby/include" \
+        -I"$EXT_DIR/lzma" \
+        "$HERE/zn_hook_test.cpp" \
+        "$INJECTOR_DIR/zn_hook.cpp" "$INJECTOR_DIR/clean.cpp" \
+        "$COMMON_DIR/elf_util.cpp" "$LINKER_DIR/cfi.cpp" \
+        "$EXT_DIR/lsplt/lsplt/src/main/jni/lsplt.cc" \
+        "$EXT_DIR/lsplt/lsplt/src/main/jni/elf_util.cc" \
+        "$EXT_DIR/yukiplt/src/"*.cpp \
+        -ldl -llog -static-libstdc++ -o "$OUT/$arch-zn-hook-test"
+    cp "$OUT/$arch-zn-hook-test" "$dst/zn_hook_test"
+    chroot "$rootfs" /data/local/tmp/zn_hook_test /data/local/tmp/$arch-plain.so
 done

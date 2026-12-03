@@ -210,6 +210,9 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
             // Surviving custom-linker modules bind dl_iterate_phdr / dladdr / dlsym /
             // dlclose through their GOT to interpose.cpp inside libzygisk.so, and ZN
             // modules / ByteHook trampolines retain function pointers into libzygisk.so.
+            // Conversely, Denylist / Excluded apps (with no pre-fork ZN modules) keep
+            // both predicates false and fall through to the musttail munmap() below
+            // with zero residual VMAs and zero StubPool slabs.
             LOGV("keep libzygisk.so mapped: custom-linker or ZN/ByteHook state still resident");
             g_hook->should_unmap = false;
         }
