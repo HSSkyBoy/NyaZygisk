@@ -358,6 +358,118 @@ uintptr_t normalizeTargetKey(void* target) {
     return key;
 }
 
+#ifndef __riscv
+struct UnhookCowDiscardCtx {
+    bool armed = false;
+    uintptr_t retiring_key = 0;
+};
+
+thread_local UnhookCowDiscardCtx g_unhook_cow_ctx{};
+thread_local bool g_dobby_patch_ok = true;
+
+// True when [patch_start_page, patch_end_page) belongs exclusively to a clean,
+// file-backed, non-writable MAP_PRIVATE code VMA (such as libc.so / libselinux.so)
+// and contains no other active inline hooks. Must be called with g_inline_mutex held.
+bool canDiscardCodeCowPagesLocked(uintptr_t patch_start_page, uintptr_t patch_end_page,
+                                  uintptr_t retiring_key) {
+    constexpr size_t kMaxDetourBytes = 32;
+    for (const auto& [other_key, _] : g_inline_chains) {
+        if (other_key == retiring_key) continue;
+        const uintptr_t other_end = other_key + kMaxDetourBytes;
+        if (other_key < patch_end_page && other_end > patch_start_page) {
+            return false;
+        }
+    }
+
+    const auto maps = znn::parseMaps("self");
+    uintptr_t cursor = patch_start_page;
+    while (cursor < patch_end_page) {
+        bool covered = false;
+        for (const auto& m : maps) {
+            if (cursor < m.start || cursor >= m.end) continue;
+            if (!m.is_private || m.inode == 0 || (m.perms & PROT_WRITE) != 0 ||
+                !(m.perms & PROT_EXEC) || m.path.empty() || m.path[0] != '/' ||
+                m.path.starts_with("/memfd:") || m.path.ends_with(" (deleted)")) {
+                return false;
+            }
+            cursor = m.end < patch_end_page ? m.end : patch_end_page;
+            covered = true;
+            break;
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
+#endif
+
+}  // namespace
+
+#ifndef __riscv
+// Overrides Dobby's default code-patch-tool-posix.cc (from libdobby.a) so that:
+//   1. Unhooking the last inline hook on a read-only file-backed system library
+//      discards the COW page via MADV_DONTNEED instead of mprotect(RWX), avoiding
+//      SELinux execmod/execmem AVC denials in app domains and leaving zero
+//      Private_Dirty pages in /proc/self/smaps.
+//   2. Any mprotect(RWX) failure (e.g. restricted SELinux domain or MDWE) fails
+//      closed instead of blindly calling memcpy() and crashing with SIGSEGV.
+extern "C" [[gnu::visibility("hidden")]] MemoryOperationError DobbyCodePatch(
+    void* address, uint8_t* buffer, uint32_t buffer_size) {
+    if (!address || !buffer || buffer_size == 0) {
+        zn::hook::g_dobby_patch_ok = false;
+        return kMemoryOperationError;
+    }
+
+    const long raw_pg = sysconf(_SC_PAGESIZE);
+    const size_t pg = raw_pg > 0 ? static_cast<size_t>(raw_pg) : 4096;
+    const uintptr_t start_addr = reinterpret_cast<uintptr_t>(address);
+    const uintptr_t end_addr = start_addr + buffer_size;
+    const uintptr_t patch_start_page = start_addr & ~(pg - 1);
+    const uintptr_t patch_end_page = ((end_addr - 1) & ~(pg - 1)) + pg;
+    const size_t span = patch_end_page - patch_start_page;
+
+    if (zn::hook::g_unhook_cow_ctx.armed &&
+        zn::hook::canDiscardCodeCowPagesLocked(patch_start_page, patch_end_page,
+                                               zn::hook::g_unhook_cow_ctx.retiring_key)) {
+        if (madvise(reinterpret_cast<void*>(patch_start_page), span, MADV_DONTNEED) == 0) {
+            __builtin___clear_cache(reinterpret_cast<char*>(start_addr),
+                                    reinterpret_cast<char*>(end_addr));
+            LOGV("ZN inlineUnhook: restored [%p, %p) to clean file pages via MADV_DONTNEED",
+                 reinterpret_cast<void*>(patch_start_page),
+                 reinterpret_cast<void*>(patch_end_page));
+            zn::hook::g_dobby_patch_ok = true;
+            return kMemoryOperationSuccess;
+        }
+        LOGW("ZN inlineUnhook: MADV_DONTNEED failed for [%p, %p): %s, trying mprotect fallback",
+             reinterpret_cast<void*>(patch_start_page), reinterpret_cast<void*>(patch_end_page),
+             strerror(errno));
+    }
+
+    if (mprotect(reinterpret_cast<void*>(patch_start_page), span,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGW("ZN hook: DobbyCodePatch mprotect(RWX) denied for [%p, %p): %s",
+             reinterpret_cast<void*>(patch_start_page), reinterpret_cast<void*>(patch_end_page),
+             strerror(errno));
+        zn::hook::g_dobby_patch_ok = false;
+        return kMemoryOperationError;
+    }
+
+    memcpy(address, buffer, buffer_size);
+
+    if (mprotect(reinterpret_cast<void*>(patch_start_page), span, PROT_READ | PROT_EXEC) != 0) {
+        LOGW("ZN hook: DobbyCodePatch restore mprotect(RX) failed for [%p, %p): %s",
+             reinterpret_cast<void*>(patch_start_page), reinterpret_cast<void*>(patch_end_page),
+             strerror(errno));
+    }
+
+    __builtin___clear_cache(reinterpret_cast<char*>(start_addr),
+                            reinterpret_cast<char*>(end_addr));
+    zn::hook::g_dobby_patch_ok = true;
+    return kMemoryOperationSuccess;
+}
+#endif
+
+namespace {
+
 // ---------------------------------------------------------------------------
 // PLT Hook Chain Manager
 // ---------------------------------------------------------------------------
@@ -710,8 +822,20 @@ bool inlineHook(void* target, void* addr, void** original) {
     StubSlot next_slot = StubPool::alloc(nullptr);
     if (!head_slot || !next_slot) {
         LOGW("ZN inlineHook %p: stub pool unavailable, falling back to direct hook", target);
-        return DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(addr),
-                         reinterpret_cast<dobby_dummy_func_t*>(original)) == RT_SUCCESS;
+#ifndef __riscv
+        g_dobby_patch_ok = true;
+#endif
+        const bool direct_ok =
+            DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(addr),
+                      reinterpret_cast<dobby_dummy_func_t*>(original)) == RT_SUCCESS;
+#ifndef __riscv
+        if (direct_ok && !g_dobby_patch_ok) {
+            DobbyDestroy(target);
+            if (original != nullptr) *original = nullptr;
+            return false;
+        }
+#endif
+        return direct_ok;
     }
 
     // Pre-publish *original and let Dobby write the relocated trampoline directly into
@@ -719,8 +843,20 @@ bool inlineHook(void* target, void* addr, void** original) {
     if (original != nullptr) {
         *original = next_slot.code;
     }
-    if (DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(head_slot.code),
-                  reinterpret_cast<dobby_dummy_func_t*>(next_slot.data)) != RT_SUCCESS) {
+#ifndef __riscv
+    g_dobby_patch_ok = true;
+#endif
+    const int hook_rc = DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(head_slot.code),
+                                  reinterpret_cast<dobby_dummy_func_t*>(next_slot.data));
+#ifndef __riscv
+    if (hook_rc == RT_SUCCESS && !g_dobby_patch_ok) {
+        DobbyDestroy(target);
+        if (original != nullptr) *original = nullptr;
+        LOGE("ZN inlineHook %p: code patch failed (execmem/execmod denied)", target);
+        return false;
+    }
+#endif
+    if (hook_rc != RT_SUCCESS) {
         if (original != nullptr) *original = nullptr;
         LOGE("ZN inlineHook %p: underlying inline hook failed", target);
         return false;
@@ -744,15 +880,28 @@ bool inlineUnhook(void* target, void* caller_addr) {
     const uintptr_t key = normalizeTargetKey(target);
     std::lock_guard<std::mutex> lk(g_inline_mutex);
 
+    auto destroyTarget = [&](void* raw_target) -> bool {
+#ifndef __riscv
+        g_unhook_cow_ctx = {true, key};
+        g_dobby_patch_ok = true;
+        const bool rc_ok = DobbyDestroy(raw_target) == RT_SUCCESS;
+        g_unhook_cow_ctx = {};
+        return rc_ok && g_dobby_patch_ok;
+#else
+        return DobbyDestroy(raw_target) == RT_SUCCESS;
+#endif
+    };
+
     auto it = g_inline_chains.find(key);
     if (it == g_inline_chains.end()) {
-        return DobbyDestroy(target) == RT_SUCCESS;
+        return destroyTarget(target);
     }
 
     InlineChain& chain = it->second;
     if (chain.nodes.empty()) {
+        void* raw_target = chain.raw_target ? chain.raw_target : target;
         g_inline_chains.erase(it);
-        return DobbyDestroy(target) == RT_SUCCESS;
+        return destroyTarget(raw_target);
     }
 
     size_t remove_idx = 0;
@@ -771,10 +920,25 @@ bool inlineUnhook(void* target, void* caller_addr) {
 
     void* next_target = __atomic_load_n(chain.nodes[remove_idx].next_slot.data, __ATOMIC_ACQUIRE);
     if (chain.nodes.size() == 1) {
+        // Point head_slot at the relocated trampoline first while raw_target still
+        // holds the detour branch, then restore raw_target's prologue.
         __atomic_store_n(chain.head_slot.data, chain.real_orig, __ATOMIC_RELEASE);
         void* raw_target = chain.raw_target;
+        StubSlot head_slot = chain.head_slot;
+        StubSlot last_next_slot = chain.nodes[0].next_slot;
         g_inline_chains.erase(it);
-        bool ok = DobbyDestroy(raw_target) == RT_SUCCESS;
+        bool ok = destroyTarget(raw_target);
+        if (ok) {
+            // Once raw_target's original instructions are back in place, route any
+            // late callers holding the stub trampolines straight to raw_target.
+            __atomic_store_n(head_slot.data, raw_target, __ATOMIC_RELEASE);
+            if (last_next_slot) {
+                __atomic_store_n(last_next_slot.data, raw_target, __ATOMIC_RELEASE);
+            }
+        } else {
+            LOGW("ZN inlineUnhook %p: prologue restore failed; keeping stub bypassed to %p",
+                 target, head_slot.data ? *head_slot.data : nullptr);
+        }
         LOGI("ZN inlineUnhook %p: removed last hook (destroy=%d)", target, ok ? 1 : 0);
         return ok;
     }
