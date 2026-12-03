@@ -1717,11 +1717,11 @@ fn spawn_config_watcher(work_dir: String) {
 
                 if rearmed {
                     // Close the TOCTOU window between `exclude::init` (or watch loss) and
-                    // `inotify_add_watch`. Skip flushing empty SHM on the very first pass if
-                    // nothing changed yet, though reloading `exclude` is always safe.
+                    // `inotify_add_watch`. Flush SHM on the first pass too because worker
+                    // threads can already cache flags before this background thread arms.
                     exclude::force_reload();
+                    invalidate_process_flag_cache();
                     if !initial_pass {
-                        invalidate_process_flag_cache();
                         debug!("inotify watch re-armed, process flag cache flushed");
                     }
                 } else if !both_armed && exclude::reload_if_changed() {

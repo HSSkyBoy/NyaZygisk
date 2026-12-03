@@ -274,18 +274,9 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
 
     hyosCleanupChildHooks();
 
-    ZnHyosAppSpecializeArgs args = {process_name, package_name, se_info_buf};
-    LOGI("HYOS app specialized: process=%s package=%s se_info=%s", process_name,
-         package_name, se_info_buf);
-
-    for (int i = 0; i < g_hyos_module_count; ++i) {
-        if (g_hyos_modules[i].onAppSpecialized) {
-            g_hyos_modules[i].onAppSpecialized(&args);
-        }
-    }
-
     // If hyos_spawner's own SELinux domain denied execmem on RX segments pre-fork,
-    // re-run anonymization now that the child has transitioned into appdomain.
+    // re-run anonymization now that the child has transitioned into appdomain and
+    // before module callbacks can spawn threads that mutate .data/.bss mid-mremap.
     if (g_hyos_anon_mem) {
         modloader::WithImagesLocked(
             [](void*) {
@@ -294,6 +285,16 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
                 spoof_module_maps(/*clear_write_permission=*/true);
             },
             nullptr);
+    }
+
+    ZnHyosAppSpecializeArgs args = {process_name, package_name, se_info_buf};
+    LOGI("HYOS app specialized: process=%s package=%s se_info=%s", process_name,
+         package_name, se_info_buf);
+
+    for (int i = 0; i < g_hyos_module_count; ++i) {
+        if (g_hyos_modules[i].onAppSpecialized) {
+            g_hyos_modules[i].onAppSpecialized(&args);
+        }
     }
 }
 

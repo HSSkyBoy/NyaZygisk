@@ -12,7 +12,9 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
+#include <set>
 #include <string>
+#include <tuple>
 
 #include <bytehook.h>
 #include <lsplt.hpp>
@@ -46,9 +48,32 @@ bool HasAnyRwxMapping() {
     return rwx;
 }
 
-// Minimal deterministic ByteHook shim backed by LSPlt so the standalone chroot
-// test can exercise zn_hook.cpp's ByteHook single-hook, unhook, and multi-module
-// LSPlt handoff paths without needing ByteHook's full Android shadowhook runtime.
+bool HasProtNoneFileMapping(dev_t dev, ino_t inode) {
+    FILE* fp = fopen("/proc/self/maps", "re");
+    if (!fp) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long lo = 0, hi = 0;
+        char perms[5] = {};
+        unsigned int maj = 0, min = 0;
+        unsigned long ino = 0;
+        if (sscanf(line, "%lx-%lx %4s %*x %x:%x %lu", &lo, &hi, perms, &maj, &min, &ino) != 6) {
+            continue;
+        }
+        if (makedev(maj, min) == dev && static_cast<ino_t>(ino) == inode &&
+            perms[0] == '-' && perms[1] == '-' && perms[2] == '-') {
+            found = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+// Minimal deterministic ByteHook shim backed by LSPlt that enforces real
+// BYTEHOOK_MODE_MANUAL per-symbol uniqueness (rejecting duplicate hooks on the
+// same (dev, inode, sym) until bytehook_unhook releases the active switch).
 struct MockBhRecord {
     dev_t dev = 0;
     ino_t inode = 0;
@@ -56,6 +81,8 @@ struct MockBhRecord {
     void* orig = nullptr;
 };
 
+using MockBhKey = std::tuple<dev_t, ino_t, std::string>;
+std::set<MockBhKey> g_mock_bh_active;
 int g_mock_bh_unhook_calls = 0;
 
 bool FindInodeByPath(const char* path, dev_t* dev_out, ino_t* inode_out) {
@@ -92,11 +119,16 @@ bytehook_stub_t bytehook_hook_single(const char* caller_path_name, const char*,
     if (!caller_path_name || !sym_name || !FindInodeByPath(caller_path_name, &dev, &inode)) {
         return nullptr;
     }
+    MockBhKey key{dev, inode, sym_name};
+    if (g_mock_bh_active.count(key) != 0) {
+        return nullptr;
+    }
     void* backup = nullptr;
     if (!lsplt::RegisterHook(dev, inode, sym_name, new_func, &backup) || !lsplt::CommitHook() ||
         backup == nullptr) {
         return nullptr;
     }
+    g_mock_bh_active.insert(key);
     auto* rec = new MockBhRecord{dev, inode, sym_name, backup};
     if (hooked) {
         hooked(rec, BYTEHOOK_STATUS_CODE_ORIG_ADDR, caller_path_name, sym_name, new_func, backup,
@@ -111,6 +143,7 @@ int bytehook_unhook(bytehook_stub_t stub) {
     if (!stub) return -1;
     ++g_mock_bh_unhook_calls;
     auto* rec = static_cast<MockBhRecord*>(stub);
+    g_mock_bh_active.erase(MockBhKey{rec->dev, rec->inode, rec->sym});
     bool ok = lsplt::RegisterHook(rec->dev, rec->inode, rec->sym.c_str(), rec->orig, nullptr) &&
               lsplt::CommitHook();
     delete rec;
@@ -129,8 +162,8 @@ size_t HookM1(const char* s) { return g_orig_m1(s) + 10; }
 size_t HookM2(const char* s) { return g_orig_m2(s) + 100; }
 
 void ExerciseBackend(const char* label, zn::hook::PltEngine engine, void* lib_base,
-                     int (*call_strlen)(const char*), bool expect_zero_slabs_on_single,
-                     bool expect_clean_active_flag) {
+                     dev_t lib_dev, ino_t lib_inode, int (*call_strlen)(const char*),
+                     bool expect_zero_slabs_on_single, bool expect_clean_active_flag) {
     printf("== PLT hook lifecycle (%s)\n", label);
     zn::hook::setPltEngine(engine);
 
@@ -170,15 +203,21 @@ void ExerciseBackend(const char* label, zn::hook::PltEngine engine, void* lib_ba
     Check("LIFO chain: M2 hook lazily upgrades to StubPool",
           ok && zn::hook::getStubSlabCount() >= 1);
     Check("StubPool slab maintains strict W^X (zero RWX mappings)", !HasAnyRwxMapping());
+    if (engine == zn::hook::PltEngine::kYukiPlt) {
+        Check("YukiPLT multi-module upgrade avoids LSPlt PROT_NONE backup VMA",
+              !HasProtNoneFileMapping(lib_dev, lib_inode));
+    }
     Check("LIFO chain: both M2 and M1 run (+110)", call_strlen("abcd") == 114);
 
     ok = zn::hook::pltHook(lib_base, "strlen", reinterpret_cast<void*>(g_orig_m2), nullptr);
     Check("LIFO chain: unhook M2 first", ok && call_strlen("abcd") == 14);
     ok = zn::hook::pltHook(lib_base, "strlen", reinterpret_cast<void*>(g_orig_m1), nullptr);
     Check("LIFO chain: unhook M1 restores baseline", ok && call_strlen("abcd") == 4);
+    Check("LIFO chain: teardown leaves zero PROT_NONE backup VMAs",
+          !HasProtNoneFileMapping(lib_dev, lib_inode));
 
     // 3. Two-module hook + OUT-OF-ORDER unhook (M1 unhooks while M2 stays active!).
-    const int bh_unhooks_before_handoff = g_mock_bh_unhook_calls;
+    const int bh_unhooks_before_retarget = g_mock_bh_unhook_calls;
     g_orig_m1 = nullptr;
     g_orig_m2 = nullptr;
     ok = zn::hook::pltHook(lib_base, "strlen", reinterpret_cast<void*>(&HookM1),
@@ -187,8 +226,9 @@ void ExerciseBackend(const char* label, zn::hook::PltEngine engine, void* lib_ba
                                  reinterpret_cast<void**>(&g_orig_m2));
     Check("out-of-order chain: M1 + M2 installed", ok && call_strlen("abcd") == 114);
     if (engine == zn::hook::PltEngine::kByteHook) {
-        Check("ByteHook -> LSPlt handoff did not prematurely invoke bytehook_unhook",
-              g_mock_bh_unhook_calls == bh_unhooks_before_handoff);
+        Check("ByteHook retarget released prior switch cleanly before reinstalling",
+              g_mock_bh_unhook_calls == bh_unhooks_before_retarget + 1 &&
+                  g_mock_bh_active.size() == 1);
     }
 
     ok = zn::hook::pltHook(lib_base, "strlen", reinterpret_cast<void*>(g_orig_m1), nullptr);
@@ -197,6 +237,12 @@ void ExerciseBackend(const char* label, zn::hook::PltEngine engine, void* lib_ba
 
     ok = zn::hook::pltHook(lib_base, "strlen", reinterpret_cast<void*>(g_orig_m2), nullptr);
     Check("out-of-order chain: unhook M2 restores baseline", ok && call_strlen("abcd") == 4);
+    Check("out-of-order chain: teardown leaves zero PROT_NONE backup VMAs",
+          !HasProtNoneFileMapping(lib_dev, lib_inode));
+    if (engine == zn::hook::PltEngine::kByteHook) {
+        Check("ByteHook teardown releases all active switches for future hooks",
+              g_mock_bh_active.empty());
+    }
     if (expect_clean_active_flag) {
         Check("hasActiveHooks() returns false after full chain teardown",
               !zn::hook::hasActiveHooks());
@@ -227,19 +273,29 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    dev_t lib_dev = 0;
+    ino_t lib_inode = 0;
+    if (!FindInodeByPath(argv[1], &lib_dev, &lib_inode)) {
+        printf("failed to resolve dev/inode for %s\n", argv[1]);
+        return 1;
+    }
+
     // Run YukiPLT and LSPlt first while getStubSlabCount() == 0 and before ByteHook
     // initializes its sticky global state.
-    ExerciseBackend("YukiPLT", zn::hook::PltEngine::kYukiPlt, info.dli_fbase, call_strlen,
-                    /*expect_zero_slabs_on_single=*/true, /*expect_clean_active_flag=*/true);
+    ExerciseBackend("YukiPLT", zn::hook::PltEngine::kYukiPlt, info.dli_fbase, lib_dev, lib_inode,
+                    call_strlen, /*expect_zero_slabs_on_single=*/true,
+                    /*expect_clean_active_flag=*/true);
 
     // StubPool now has 1 slab from the multi-module test above; LSPlt single-hook
     // still must not allocate a second slab, and hasActiveHooks() still clears.
-    ExerciseBackend("LSPlt", zn::hook::PltEngine::kLsplt, info.dli_fbase, call_strlen,
-                    /*expect_zero_slabs_on_single=*/false, /*expect_clean_active_flag=*/true);
+    ExerciseBackend("LSPlt", zn::hook::PltEngine::kLsplt, info.dli_fbase, lib_dev, lib_inode,
+                    call_strlen, /*expect_zero_slabs_on_single=*/false,
+                    /*expect_clean_active_flag=*/true);
 
     // Finally exercise ByteHook (whose init sets sticky resident state by design).
-    ExerciseBackend("ByteHook", zn::hook::PltEngine::kByteHook, info.dli_fbase, call_strlen,
-                    /*expect_zero_slabs_on_single=*/false, /*expect_clean_active_flag=*/false);
+    ExerciseBackend("ByteHook", zn::hook::PltEngine::kByteHook, info.dli_fbase, lib_dev, lib_inode,
+                    call_strlen, /*expect_zero_slabs_on_single=*/false,
+                    /*expect_clean_active_flag=*/false);
     Check("hasActiveHooks() stays true once ByteHook was initialized (UAF guard)",
           zn::hook::hasActiveHooks());
 
