@@ -58,14 +58,15 @@ void clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded
     }
 }
 
-// True if config.prop contains a line matching exactly "key=value".
-static bool config_line_present(const char *key, const char *value) {
+// Reads the trimmed value of the last `key=...` line in config.prop into `out`.
+bool read_config_value(const char *key, char *out, size_t out_len) {
+    if (key == nullptr || key[0] == '\0' || out == nullptr || out_len == 0) return false;
+    out[0] = '\0';
+
     FILE *fp = fopen(kConfigPath, "re");
     if (fp == nullptr) return false;
 
-    char needle[64];
-    snprintf(needle, sizeof(needle), "%s=%s", key, value);
-
+    const size_t key_len = strlen(key);
     char line[128];
     bool found = false;
     while (fgets(line, sizeof(line), fp) != nullptr) {
@@ -74,13 +75,20 @@ static bool config_line_present(const char *key, const char *value) {
                               end[-1] == '\t')) {
             *--end = '\0';
         }
-        if (strcmp(line, needle) == 0) {
+        if (strncmp(line, key, key_len) == 0 && line[key_len] == '=') {
+            snprintf(out, out_len, "%s", line + key_len + 1);
             found = true;
-            break;
         }
     }
     fclose(fp);
     return found;
+}
+
+// True if config.prop configures `key` to match `value` exactly.
+static bool config_line_present(const char *key, const char *value) {
+    char actual[64];
+    return value != nullptr && read_config_value(key, actual, sizeof(actual)) &&
+           strcmp(actual, value) == 0;
 }
 
 bool is_anonymous_memory_enabled() { return config_line_present("anonymous_memory", "1"); }

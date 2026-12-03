@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 namespace zn::hook {
 
 enum class PltEngine { kYukiPlt, kByteHook, kLsplt };
@@ -7,6 +9,10 @@ enum class PltEngine { kYukiPlt, kByteHook, kLsplt };
 void setPltEngine(PltEngine e);
 void initPltEngineFromConfig();
 PltEngine getPltEngine();
+
+// Number of paired RX/RW tail-jump stub slabs allocated in this process.
+// Single-module PLT hooks use direct GOT patching and allocate zero slabs.
+size_t getStubSlabCount();
 
 // Coordinates YukiPLT's process-owner guard across fork() when YukiPLT was
 // initialized in the parent (e.g. a ZN module hooked a symbol in Zygote).

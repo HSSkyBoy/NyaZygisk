@@ -30,6 +30,7 @@ void clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded
                         bool unload_soinfo, uintptr_t *out_base = nullptr,
                         size_t *out_size = nullptr);
 
+bool read_config_value(const char *key, char *out, size_t out_len);
 bool is_anonymous_memory_enabled();
 bool is_custom_linker_enabled();
 bool is_lsplt_engine_configured();

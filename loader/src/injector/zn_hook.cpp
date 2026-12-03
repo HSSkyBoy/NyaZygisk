@@ -122,6 +122,11 @@ public:
         return slot;
     }
 
+    static size_t slabCount() {
+        std::lock_guard<std::mutex> lk(mutex_);
+        return slabs_.size();
+    }
+
 private:
     struct Slab {
         uintptr_t code_base = 0;
@@ -264,21 +269,26 @@ private:
         __builtin___clear_cache(reinterpret_cast<char*>(code_base),
                                 reinterpret_cast<char*>(code_base + pg));
 
+        bool via_memfd = false;
         if (mprotect(reinterpret_cast<void*>(code_base), pg, PROT_READ | PROT_EXEC) != 0) {
-            // Restricted domains such as system_server deny anonymous execmem; fall back to
-            // a file-backed RX mapping from a closed memfd ("data-code-cache", avoiding
-            // collision with ART's singleton "jit-cache" inode checks) while preserving
-            // the adjacent anonymous RW slot page at code_base + pg.
+            // Restricted domains such as system_server (or MDWE-enforced processes) deny
+            // anonymous RW->RX transitions; fall back to a file-backed RX mapping from a
+            // closed memfd ("data-code-cache", avoiding collision with ART's singleton
+            // "jit-cache" inode checks) while keeping the adjacent anonymous RW slot page.
+            LOGI("ZN hook: anonymous RX stub mprotect denied (%s), falling back to closed memfd",
+                 strerror(errno));
             if (!mapCodeViaMemfd(code_base, pg)) {
                 munmap(mem, pg * 2);
                 return false;
             }
+            via_memfd = true;
         }
 
         register_cfi_unchecked(code_base, pg);
 
         slabs_.push_back(Slab{code_base, data_base, capacity, 0});
-        LOGV("ZN hook: allocated RX/RW stub slab at %p (capacity=%zu)", mem, capacity);
+        LOGV("ZN hook: allocated W^X RX/RW stub slab at %p (capacity=%zu, rx=%s)", mem, capacity,
+             via_memfd ? "memfd" : "anon");
         return true;
     }
 
@@ -685,6 +695,46 @@ bool uninstallPltBackend(const PltKey& key, PltChain& chain) {
     return lspltPatchRaw(key.dev, key.inode, key.symbol.c_str(), chain.real_orig, nullptr);
 }
 
+void trimYukiStorageIfIdleLocked() {
+#ifndef __riscv
+    for (const auto& [_, remaining] : g_plt_chains) {
+        if (remaining.backend == PltEngine::kYukiPlt) {
+            return;
+        }
+    }
+    yukiplt_c_trim_idle_storage();
+#endif
+}
+
+// Rewrites the GOT slot to `new_got_target` via LSPlt and detaches any single-owner
+// backend handle (YukiPLT / ByteHook) without transiently restoring `real_orig`.
+bool handoffPltSlotToLspltLocked(const znn::MapEntry& entry, const char* symbol,
+                                 void* new_got_target, void** prev_got_out, PltChain& chain) {
+#ifndef __riscv
+    if ((chain.backend == PltEngine::kYukiPlt && chain.yuki_handle.token != 0) ||
+        (chain.backend == PltEngine::kByteHook && chain.bh_stub != nullptr)) {
+        if (!lspltPatchRaw(entry.dev, entry.inode, symbol, new_got_target, nullptr)) {
+            return false;
+        }
+        const bool was_yuki =
+            (chain.backend == PltEngine::kYukiPlt && chain.yuki_handle.token != 0);
+        if (was_yuki) {
+            yukiplt_c_abandon(&chain.yuki_handle);
+            chain.yuki_handle.token = 0;
+        } else {
+            // Do not call bytehook_unhook here because it would overwrite GOT back
+            // to real_orig; detach ownership and let LSPlt own final restoration.
+            chain.bh_stub = nullptr;
+        }
+        chain.backend = PltEngine::kLsplt;
+        if (prev_got_out != nullptr) *prev_got_out = chain.nodes.front().handler;
+        if (was_yuki) trimYukiStorageIfIdleLocked();
+        return true;
+    }
+#endif
+    return lspltPatchRaw(entry.dev, entry.inode, symbol, new_got_target, prev_got_out);
+}
+
 }  // namespace
 
 void setPltEngine(PltEngine e) {
@@ -692,38 +742,22 @@ void setPltEngine(PltEngine e) {
     g_plt_engine_initialized.store(true, std::memory_order_release);
 }
 
-#define _ZN_HOOK_STR(x) #x
-#define ZN_HOOK_STR(x) _ZN_HOOK_STR(x)
-#ifdef WORK_DIRECTORY
-constexpr const char* kZnConfigPath = ZN_HOOK_STR(WORK_DIRECTORY) "/config.prop";
-#else
-constexpr const char* kZnConfigPath = "/data/system_de/nyazygisk/config.prop";
-#endif
+size_t getStubSlabCount() {
+    return StubPool::slabCount();
+}
 
 void initPltEngineFromConfig() {
     g_plt_engine_initialized.store(true, std::memory_order_release);
     PltEngine selected = PltEngine::kYukiPlt;
-    FILE* fp = fopen(kZnConfigPath, "re");
-    if (fp) {
-        char line[128];
-        while (fgets(line, sizeof(line), fp)) {
-            char* end = line + strlen(line);
-            while (end > line &&
-                   (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) {
-                *--end = '\0';
-            }
-            if (strcmp(line, "plt_engine=lsplt") == 0) {
-                selected = PltEngine::kLsplt;
-                break;
-            } else if (strcmp(line, "plt_engine=bytehook") == 0) {
-                selected = PltEngine::kByteHook;
-                break;
-            } else if (strcmp(line, "plt_engine=yukiplt") == 0) {
-                selected = PltEngine::kYukiPlt;
-                break;
-            }
+    char engine_val[32] = {};
+    if (read_config_value("plt_engine", engine_val, sizeof(engine_val))) {
+        if (strcmp(engine_val, "lsplt") == 0) {
+            selected = PltEngine::kLsplt;
+        } else if (strcmp(engine_val, "bytehook") == 0) {
+            selected = PltEngine::kByteHook;
+        } else if (strcmp(engine_val, "yukiplt") == 0) {
+            selected = PltEngine::kYukiPlt;
         }
-        fclose(fp);
     }
     g_plt_engine.store(selected, std::memory_order_release);
     LOGI("ZN hook: selected PLT engine: %s", pltEngineName(selected));
@@ -977,8 +1011,10 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
 
         // 1. Check whether this call is an unhook request (hook == previously returned *original).
         for (size_t i = 0; i < chain.nodes.size(); ++i) {
-            const bool matched_stub = chain.uses_stub && chain.nodes[i].next_slot.code == hook;
-            const bool matched_direct = !chain.uses_stub && chain.nodes[i].direct_prev == hook;
+            const bool matched_stub =
+                chain.uses_stub && chain.nodes[i].next_slot && chain.nodes[i].next_slot.code == hook;
+            const bool matched_direct =
+                !chain.nodes[i].next_slot && chain.nodes[i].direct_prev == hook;
             const bool matched_single_orig =
                 chain.nodes.size() == 1 && hook == chain.real_orig;
             if (!matched_stub && !matched_direct && !matched_single_orig) continue;
@@ -991,29 +1027,18 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
                 bool ok = uninstallPltBackend(key, chain);
                 void* orig = chain.real_orig;
                 g_plt_chains.erase(it);
-#ifndef __riscv
                 if (was_yuki) {
-                    bool any_yuki = false;
-                    for (const auto& [_, remaining] : g_plt_chains) {
-                        if (remaining.backend == PltEngine::kYukiPlt) {
-                            any_yuki = true;
-                            break;
-                        }
-                    }
-                    if (!any_yuki) {
-                        yukiplt_c_trim_idle_storage();
-                    }
+                    trimYukiStorageIfIdleLocked();
                 }
-#else
-                (void) was_yuki;
-#endif
                 if (ok && original != nullptr) *original = orig;
                 return ok;
             }
 
             if (chain.uses_stub) {
                 void* next_target =
-                    __atomic_load_n(chain.nodes[i].next_slot.data, __ATOMIC_ACQUIRE);
+                    chain.nodes[i].next_slot
+                        ? __atomic_load_n(chain.nodes[i].next_slot.data, __ATOMIC_ACQUIRE)
+                        : chain.nodes[i].direct_prev;
                 if (i == 0) {
                     __atomic_store_n(chain.head_slot.data, next_target, __ATOMIC_RELEASE);
                 } else {
@@ -1068,34 +1093,34 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
             return true;
         }
 
-        // No-execmem fallback: directly chain GOT via LSPlt.
-#ifndef __riscv
-        if ((chain.backend == PltEngine::kYukiPlt && chain.yuki_handle.token != 0) ||
-            (chain.backend == PltEngine::kByteHook && chain.bh_stub != nullptr)) {
-            // Single-owner backends forbid duplicate hooks on the same slot; hand off cleanly
-            // to LSPlt without rewriting GOT back to real_orig.
-            void* prev_head = chain.nodes.front().handler;
-            if (!lspltPatchRaw(entry->dev, entry->inode, symbol, hook, nullptr)) {
-                return false;
+        // Lazy StubPool upgrade on the 2nd hook: the 1st module keeps its direct
+        // `real_orig` pointer (zero stub pages for single-module hooks), while a
+        // newly allocated stub chain head + M2 next_slot enables arbitrary
+        // out-of-order unhooking across all modules in the chain.
+        if (chain.nodes.size() == 1) {
+            void* first_handler = chain.nodes.front().handler;
+            StubSlot head_slot = StubPool::alloc(hook);
+            StubSlot next_slot = head_slot ? StubPool::alloc(first_handler) : StubSlot{};
+            if (head_slot && next_slot) {
+                void* saved_orig_out = (original != nullptr) ? *original : nullptr;
+                if (original != nullptr) *original = next_slot.code;
+                if (!handoffPltSlotToLspltLocked(*entry, symbol, head_slot.code, nullptr, chain)) {
+                    if (original != nullptr) *original = saved_orig_out;
+                    return false;
+                }
+                chain.uses_stub = true;
+                chain.head_slot = head_slot;
+                chain.nodes.push_front(PltNode{hook, next_slot, nullptr});
+                LOGI("ZN pltHook %s: upgraded direct hook to stub chain for %p (depth=%zu)",
+                     symbol, hook, chain.nodes.size());
+                return true;
             }
-            if (chain.backend == PltEngine::kYukiPlt && chain.yuki_handle.token != 0) {
-                yukiplt_c_abandon(&chain.yuki_handle);
-                chain.yuki_handle.token = 0;
-            } else {
-                // Do not call bytehook_unhook here because it would overwrite GOT back
-                // to real_orig; detach ownership and let LSPlt own final restoration.
-                chain.bh_stub = nullptr;
-            }
-            chain.backend = PltEngine::kLsplt;
-            if (original != nullptr) *original = prev_head;
-            chain.nodes.push_front(PltNode{hook, {}, prev_head});
-            LOGI("ZN pltHook %s: direct-chained handler %p (depth=%zu)", symbol, hook,
-                 chain.nodes.size());
-            return true;
+            LOGW("ZN pltHook %s: stub pool unavailable, falling back to direct GOT chain", symbol);
         }
-#endif
+
+        // No-execmem fallback: directly chain GOT via LSPlt (LIFO unhook only).
         void* prev_got = nullptr;
-        if (!lspltPatchRaw(entry->dev, entry->inode, symbol, hook, &prev_got)) {
+        if (!handoffPltSlotToLspltLocked(*entry, symbol, hook, &prev_got, chain)) {
             return false;
         }
         if (original != nullptr) *original = prev_got;
@@ -1105,36 +1130,21 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
         return true;
     }
 
-    // First hook for this (dev, inode, symbol).
+    // First hook for this (dev, inode, symbol): patch GOT directly without touching
+    // StubPool so single-module PLT hooks allocate zero RX/RW stub pages and incur
+    // no extra indirect branch. A second hook on the same key lazily upgrades above.
     PltChain chain;
-    StubSlot head_slot = StubPool::alloc(hook);
-    StubSlot next_slot = StubPool::alloc(nullptr);
-    if (head_slot && next_slot) {
-        chain.uses_stub = true;
-        chain.head_slot = head_slot;
-        if (original != nullptr) *original = next_slot.code;
-        if (!installPltBackend(*entry, b, symbol, head_slot.code, next_slot.data, chain)) {
-            if (original != nullptr) *original = nullptr;
-            return false;
-        }
-        chain.nodes.push_front(PltNode{hook, next_slot, nullptr});
-        g_plt_chains.emplace(key, std::move(chain));
-        LOGI("ZN pltHook %s: installed stub chain head %p (real_orig=%p)", symbol, hook,
-             chain.real_orig);
-        return true;
-    }
-
-    // No execmem available (e.g. restricted domain): install direct GOT hook without stubs.
     void* direct_orig = nullptr;
     void** orig_slot = (original != nullptr) ? original : &direct_orig;
     *orig_slot = nullptr;
     if (!installPltBackend(*entry, b, symbol, hook, orig_slot, chain)) {
         return false;
     }
+    void* real_orig = chain.real_orig;
     chain.uses_stub = false;
-    chain.nodes.push_front(PltNode{hook, {}, chain.real_orig});
+    chain.nodes.push_front(PltNode{hook, {}, real_orig});
     g_plt_chains.emplace(key, std::move(chain));
-    LOGI("ZN pltHook %s: installed direct hook %p (no execmem)", symbol, hook);
+    LOGI("ZN pltHook %s: installed direct hook %p (real_orig=%p)", symbol, hook, real_orig);
     return true;
 }
 
