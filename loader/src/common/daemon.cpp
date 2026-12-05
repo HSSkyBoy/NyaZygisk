@@ -178,8 +178,14 @@ void CacheMountNamespace(pid_t pid) {
         PLOGE("CacheMountNamespace");
         return;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace);
-    socket_utils::write_u32(fd, (uint32_t) pid);
+    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace) ||
+        !socket_utils::write_u32(fd, (uint32_t) pid)) {
+        PLOGE("CacheMountNamespace: write request");
+        return;
+    }
+    if (socket_utils::read_u8(fd) == 0) {
+        LOGW("CacheMountNamespace: daemon failed to cache mount namespaces for pid %d", pid);
+    }
 }
 
 // Returns the file descriptor >= 0 on success, or -1 on failure.

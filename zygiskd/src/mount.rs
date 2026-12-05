@@ -226,10 +226,25 @@ impl MountNamespaceManager {
                     }
                     libc::close(ns_fd);
 
+                    // Clone a private mount namespace with slave propagation for both `Root`
+                    // and `Clean`:
+                    // - `Root`: isolates the pre-unmount snapshot from `zygote` (which shares
+                    //   `system_server`'s namespace and subsequently detaches root mounts),
+                    //   while still receiving downstream mounts from `init` (e.g. vold).
+                    // - `Clean`: prevents `umount2()` below from propagating back out to
+                    //   `init` / `zygote` on older devices where `/` or `/sbin` is `MS_SHARED`.
+                    if libc::unshare(libc::CLONE_NEWNS) != 0 {
+                        libc::_exit(3);
+                    }
+                    let _ = libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_SLAVE | libc::MS_REC,
+                        std::ptr::null(),
+                    );
+
                     if namespace_type == MountNamespace::Clean {
-                        if libc::unshare(libc::CLONE_NEWNS) != 0 {
-                            libc::_exit(3);
-                        }
                         for target in &unmount_targets {
                             let _ = libc::umount2(target.as_ptr(), libc::MNT_DETACH);
                         }

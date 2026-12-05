@@ -254,13 +254,28 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             // already-specialized app can't poison another pid's cached mount namespace entry.
             if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
                 warn!("CacheMountNamespace: rejecting request from untrusted peer {:?} for pid {}", peer, pid);
+                let _ = stream.write_u8(0);
             } else {
-                context
+                // Snapshot `Root` BEFORE `Clean` and reply synchronously once both are cached,
+                // so Zygote can never detach root mounts from its own namespace before `Root`
+                // has been isolated.
+                let res = context
                     .mount_manager
-                    .save_mount_namespace(pid, MountNamespace::Clean)?;
-                context
-                    .mount_manager
-                    .save_mount_namespace(pid, MountNamespace::Root)?;
+                    .save_mount_namespace(pid, MountNamespace::Root)
+                    .and_then(|_| {
+                        context
+                            .mount_manager
+                            .save_mount_namespace(pid, MountNamespace::Clean)
+                    });
+                match res {
+                    Ok(_) => {
+                        let _ = stream.write_u8(1);
+                    }
+                    Err(e) => {
+                        let _ = stream.write_u8(0);
+                        return Err(e);
+                    }
+                }
             }
         }
         DaemonSocketAction::PingHeartbeat => {

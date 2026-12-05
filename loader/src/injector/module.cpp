@@ -639,6 +639,29 @@ bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_f
         return true;
     }
 
+    // On older Android releases without a separate runtime mount namespace, zygote runs
+    // directly inside init's mount namespace (or holds non-slave MS_SHARED mounts).
+    // Unmounting there would strip root binaries globally; fall back to per-app Clean setns.
+    struct stat self_ns{}, init_ns{};
+    if (stat("/proc/self/ns/mnt", &self_ns) == 0 && stat("/proc/1/ns/mnt", &init_ns) == 0 &&
+        self_ns.st_dev == init_ns.st_dev && self_ns.st_ino == init_ns.st_ino) {
+        LOGV("abort unmounting zygote: shares mount namespace with init");
+        return true;
+    }
+
+    bool has_non_slave_shared = false;
+    for (const auto &trace : traces) {
+        if (trace.vfs_options.find("shared:") != std::string::npos &&
+            trace.vfs_options.find("master:") == std::string::npos) {
+            has_non_slave_shared = true;
+            break;
+        }
+    }
+    if (has_non_slave_shared) {
+        LOGV("abort unmounting zygote: trace mount has non-slave MS_SHARED propagation");
+        return true;
+    }
+
     // Font overlay modules may mount files that the framework needs during early boot.
     // Detaching them from zygote can cause crashes; fall back to per-process setns instead.
     bool has_font_overlay = std::any_of(traces.begin(), traces.end(), [](const mount_info &trace) {
