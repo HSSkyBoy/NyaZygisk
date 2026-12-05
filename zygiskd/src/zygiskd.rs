@@ -38,7 +38,8 @@ use std::{
 };
 
 const AID_SYSTEM: u32 = 1000;
-const WORKER_POOL_SIZE: usize = 16;
+const WORKER_POOL_SIZE: usize = 32;
+const WORKER_STACK_SIZE: usize = 512 * 1024;
 const WORKER_QUEUE_CAPACITY: usize = 128;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const COMPANION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -198,6 +199,7 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
         let worker_ctx = Arc::clone(&context);
         if let Err(e) = thread::Builder::new()
             .name(format!("zygiskd-worker-{}", i))
+            .stack_size(WORKER_STACK_SIZE)
             .spawn(move || loop {
                 let stream = {
                     let guard = worker_rx.lock().unwrap();
@@ -751,7 +753,7 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
 
     trace!("Flags for UID {}: {:?}", uid, flags);
     stream.write_u32(flags.bits())?;
-    if uid >= 0 {
+    if uid >= 0 && root_impl::is_cacheable() {
         cache_process_flags(uid as u32, flags.bits());
     }
     Ok(())
@@ -1561,6 +1563,7 @@ struct InotifyReadBuf([u8; 4096]);
 struct InotifyDrainOutcome {
     config_changed: bool,
     packages_changed: bool,
+    magisk_db_changed: bool,
     overflow: bool,
 }
 
@@ -1580,6 +1583,7 @@ fn drain_inotify_events(
     inotify_fd: RawFd,
     config_wd: &mut Option<libc::c_int>,
     pkg_wd: &mut Option<libc::c_int>,
+    magisk_db_wd: &mut Option<libc::c_int>,
 ) -> InotifyDrainOutcome {
     let mut outcome = InotifyDrainOutcome::default();
     let mut buf = InotifyReadBuf([0u8; 4096]);
@@ -1630,6 +1634,7 @@ fn drain_inotify_events(
 
             let is_config_wd = *config_wd == Some(ev.wd);
             let is_pkg_wd = *pkg_wd == Some(ev.wd);
+            let is_magisk_wd = *magisk_db_wd == Some(ev.wd);
 
             if (ev.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)) != 0 {
                 if (ev.mask & libc::IN_IGNORED) == 0 {
@@ -1643,9 +1648,12 @@ fn drain_inotify_events(
                 if is_pkg_wd {
                     *pkg_wd = None;
                 }
+                if is_magisk_wd {
+                    *magisk_db_wd = None;
+                }
             }
 
-            if name_len > 0 && (is_config_wd || is_pkg_wd) {
+            if name_len > 0 && (is_config_wd || is_pkg_wd || is_magisk_wd) {
                 let raw_name = &buf.0[offset + hdr_size..offset + record_len];
                 let end = raw_name
                     .iter()
@@ -1658,6 +1666,13 @@ fn drain_inotify_events(
                 if is_pkg_wd && name == exclude::PACKAGES_LIST_FILE_NAME.as_bytes() {
                     outcome.packages_changed = true;
                 }
+                if is_magisk_wd
+                    && (name == root_impl::magisk::MAGISK_DB_FILE_NAME.as_bytes()
+                        || name == root_impl::magisk::MAGISK_DB_WAL_FILE_NAME.as_bytes()
+                        || name == root_impl::magisk::MAGISK_DB_JOURNAL_FILE_NAME.as_bytes())
+                {
+                    outcome.magisk_db_changed = true;
+                }
             }
 
             offset += record_len;
@@ -1667,9 +1682,10 @@ fn drain_inotify_events(
     outcome
 }
 
-/// Watches both `config.prop`'s parent directory and `/data/system` (`packages.list`) via
-/// `inotify` so WebUI edits and app installs/reinstalls/UID reassignments immediately
-/// refresh `exclude` and flush the shared-memory `ProcessFlags` cache without 1s polling.
+/// Watches `config.prop`'s parent directory, `/data/system` (`packages.list`), and (under
+/// Magisk) `/data/adb` (`magisk.db`) via `inotify` so WebUI edits, package changes, and
+/// Magisk policy/DenyList updates immediately refresh cached tables and flush the
+/// shared-memory `ProcessFlags` cache only when effective state actually changes.
 fn spawn_config_watcher(work_dir: String) {
     let config_dir = {
         let trimmed = work_dir.trim_end_matches('/');
@@ -1679,9 +1695,11 @@ fn spawn_config_watcher(work_dir: String) {
             trimmed.to_owned()
         }
     };
+    let is_magisk = matches!(root_impl::get(), root_impl::RootImpl::Magisk);
 
     let spawn_res = thread::Builder::new()
         .name("zygiskd-watch".into())
+        .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
             let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
             if raw_fd < 0 {
@@ -1690,11 +1708,18 @@ fn spawn_config_watcher(work_dir: String) {
                     Error::last_os_error()
                 );
                 exclude::set_watcher_active(false);
+                if is_magisk {
+                    root_impl::magisk::set_watcher_active(false);
+                }
                 loop {
                     thread::sleep(Duration::from_secs(2));
-                    if exclude::reload_if_changed() {
+                    let mut changed = exclude::reload_if_changed();
+                    if is_magisk {
+                        changed |= root_impl::magisk::reload_if_changed();
+                    }
+                    if changed {
                         invalidate_process_flag_cache();
-                        debug!("config.prop or packages.list changed (fallback), cache flushed");
+                        debug!("config/packages/magisk.db changed (fallback), cache flushed");
                     }
                 }
             }
@@ -1702,6 +1727,7 @@ fn spawn_config_watcher(work_dir: String) {
             let inotify_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
             let mut config_wd: Option<libc::c_int> = None;
             let mut pkg_wd: Option<libc::c_int> = None;
+            let mut magisk_db_wd: Option<libc::c_int> = None;
             let mut initial_pass = true;
 
             loop {
@@ -1726,22 +1752,48 @@ fn spawn_config_watcher(work_dir: String) {
                         rearmed = true;
                     }
                 }
+                if is_magisk && magisk_db_wd.is_none() {
+                    if let Some(wd) = add_inotify_dir_watch(
+                        inotify_fd.as_raw_fd(),
+                        root_impl::magisk::MAGISK_DB_DIR,
+                        CONFIG_DIR_WATCH_MASK,
+                    ) {
+                        magisk_db_wd = Some(wd);
+                        rearmed = true;
+                    }
+                }
 
-                let both_armed = config_wd.is_some() && pkg_wd.is_some();
-                exclude::set_watcher_active(both_armed);
+                let exclude_armed = config_wd.is_some() && pkg_wd.is_some();
+                let magisk_armed = !is_magisk || (magisk_db_wd.is_some() && pkg_wd.is_some());
+                let all_armed = exclude_armed && magisk_armed;
+                exclude::set_watcher_active(exclude_armed);
+                if is_magisk {
+                    root_impl::magisk::set_watcher_active(magisk_armed);
+                }
 
                 if rearmed {
-                    // Close the TOCTOU window between `exclude::init` (or watch loss) and
-                    // `inotify_add_watch`. Flush SHM on the first pass too because worker
-                    // threads can already cache flags before this background thread arms.
-                    exclude::force_reload();
-                    invalidate_process_flag_cache();
-                    if !initial_pass {
-                        debug!("inotify watch re-armed, process flag cache flushed");
+                    // Close the TOCTOU window between init (or watch loss) and
+                    // `inotify_add_watch`. Flush SHM on the first pass or when effective
+                    // state changed while unarmed.
+                    let mut changed = exclude::force_reload();
+                    if is_magisk {
+                        changed |= root_impl::magisk::force_reload(true, true);
                     }
-                } else if !both_armed && exclude::reload_if_changed() {
-                    invalidate_process_flag_cache();
-                    debug!("config.prop or packages.list changed while watch unarmed, cache flushed");
+                    if initial_pass || changed {
+                        invalidate_process_flag_cache();
+                        if !initial_pass {
+                            debug!("inotify watch re-armed, process flag cache flushed");
+                        }
+                    }
+                } else if !all_armed {
+                    let mut changed = !exclude_armed && exclude::reload_if_changed();
+                    if is_magisk && !magisk_armed {
+                        changed |= root_impl::magisk::reload_if_changed();
+                    }
+                    if changed {
+                        invalidate_process_flag_cache();
+                        debug!("config/packages/magisk.db changed while watch unarmed, cache flushed");
+                    }
                 }
                 initial_pass = false;
 
@@ -1750,7 +1802,7 @@ fn spawn_config_watcher(work_dir: String) {
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let timeout_ms = if both_armed { -1 } else { 2000 };
+                let timeout_ms = if all_armed { -1 } else { 2000 };
                 let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
                 if ret < 0 {
                     let err = Error::last_os_error();
@@ -1770,16 +1822,41 @@ fn spawn_config_watcher(work_dir: String) {
                         inotify_fd.as_raw_fd(),
                         &mut config_wd,
                         &mut pkg_wd,
+                        &mut magisk_db_wd,
                     );
-                    if outcome.config_changed || outcome.packages_changed || outcome.overflow {
-                        // Reload exclusion table BEFORE flushing SHM so any immediate cache
-                        // miss observes the updated package/UID mapping.
-                        exclude::force_reload();
-                        invalidate_process_flag_cache();
-                        debug!(
-                            "inotify flush (config={}, packages_list={}, overflow={})",
-                            outcome.config_changed, outcome.packages_changed, outcome.overflow
-                        );
+                    if outcome.config_changed
+                        || outcome.packages_changed
+                        || outcome.magisk_db_changed
+                        || outcome.overflow
+                    {
+                        // Reload cached tables BEFORE flushing SHM so any immediate cache
+                        // miss observes the updated state. Only wipe SHM when effective
+                        // state actually changed (or on queue overflow), avoiding storm
+                        // flushes on routine PackageManagerService `packages.list` writes.
+                        let mut should_flush = outcome.overflow;
+                        if outcome.config_changed || outcome.packages_changed || outcome.overflow {
+                            should_flush |= exclude::force_reload();
+                        }
+                        if is_magisk
+                            && (outcome.magisk_db_changed
+                                || outcome.packages_changed
+                                || outcome.overflow)
+                        {
+                            should_flush |= root_impl::magisk::force_reload(
+                                outcome.magisk_db_changed || outcome.overflow,
+                                outcome.packages_changed || outcome.overflow,
+                            );
+                        }
+                        if should_flush {
+                            invalidate_process_flag_cache();
+                            debug!(
+                                "inotify flush (config={}, packages_list={}, magisk_db={}, overflow={})",
+                                outcome.config_changed,
+                                outcome.packages_changed,
+                                outcome.magisk_db_changed,
+                                outcome.overflow
+                            );
+                        }
                     }
                 }
             }
@@ -1841,9 +1918,11 @@ mod watcher_tests {
         let base = std::env::temp_dir().join(format!("nyazygisk_inotify_test_{}", std::process::id()));
         let cfg_dir = base.join("work");
         let pkg_dir = base.join("system");
+        let adb_dir = base.join("adb");
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&cfg_dir).unwrap();
         fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&adb_dir).unwrap();
 
         let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         assert!(raw_fd >= 0);
@@ -1859,33 +1938,45 @@ mod watcher_tests {
             pkg_dir.to_str().unwrap(),
             PKG_DIR_WATCH_MASK,
         );
+        let mut adb_wd = add_inotify_dir_watch(
+            inotify_fd.as_raw_fd(),
+            adb_dir.to_str().unwrap(),
+            CONFIG_DIR_WATCH_MASK,
+        );
         assert!(cfg_wd.is_some());
         assert!(pkg_wd.is_some());
+        assert!(adb_wd.is_some());
 
         // Unrelated temporary file in /data/system must not trigger a flush.
         fs::write(pkg_dir.join("packages.xml.tmp"), "ignore").unwrap();
-        let out0 = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd);
-        assert!(!out0.config_changed && !out0.packages_changed);
+        let out0 = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd, &mut adb_wd);
+        assert!(!out0.config_changed && !out0.packages_changed && !out0.magisk_db_changed);
 
         // Atomic WebUI config.prop update via rename.
         let cfg_tmp = cfg_dir.join("config.prop.tmp");
         fs::write(&cfg_tmp, "exclude_apps=com.example.app\n").unwrap();
         fs::rename(&cfg_tmp, cfg_dir.join("config.prop")).unwrap();
-        let out1 = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd);
-        assert!(out1.config_changed && !out1.packages_changed);
+        let out1 = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd, &mut adb_wd);
+        assert!(out1.config_changed && !out1.packages_changed && !out1.magisk_db_changed);
 
         // Atomic PackageManagerService packages.list update via rename.
         let pkg_tmp = pkg_dir.join("packages.list.tmp");
         fs::write(&pkg_tmp, "com.example.app 10150 0 /data/user/0/com.example.app default none\n").unwrap();
         fs::rename(&pkg_tmp, pkg_dir.join("packages.list")).unwrap();
-        let out2 = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd);
-        assert!(!out2.config_changed && out2.packages_changed);
+        let out2 = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd, &mut adb_wd);
+        assert!(!out2.config_changed && out2.packages_changed && !out2.magisk_db_changed);
+
+        // Magisk SQLite WAL update in /data/adb.
+        fs::write(adb_dir.join("magisk.db-wal"), "wal").unwrap();
+        let out3 = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd, &mut adb_wd);
+        assert!(!out3.config_changed && !out3.packages_changed && out3.magisk_db_changed);
 
         // Removing the watched directory clears `cfg_wd` so the watcher can re-arm.
         fs::remove_dir_all(&cfg_dir).unwrap();
-        let _ = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd);
+        let _ = drain_inotify_events(inotify_fd.as_raw_fd(), &mut cfg_wd, &mut pkg_wd, &mut adb_wd);
         assert!(cfg_wd.is_none());
         assert!(pkg_wd.is_some());
+        assert!(adb_wd.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -129,25 +129,29 @@ fn resolve_app_ids(packages: &HashSet<String>, packages_list_path: &str) -> Hash
     }
 }
 
-fn reload_unconditional(state: &mut State) {
+fn reload_unconditional(state: &mut State) -> bool {
     let config_mtime = mtime(&state.config_path);
     let list_mtime = mtime(&state.packages_list_path);
     let (packages, unmount) = match fs::read_to_string(&state.config_path) {
         Ok(text) => parse_config(&text),
         Err(_) => (HashSet::new(), true),
     };
-    state.app_ids = resolve_app_ids(&packages, &state.packages_list_path);
+    let app_ids = resolve_app_ids(&packages, &state.packages_list_path);
+    let effective_changed = !state.loaded || state.app_ids != app_ids || state.unmount != unmount;
+    state.app_ids = app_ids;
     state.packages = packages;
     state.unmount = unmount;
     state.config_mtime = config_mtime;
     state.list_mtime = list_mtime;
     state.loaded = true;
     debug!(
-        "exclude: {} package(s), {} app id(s), unmount={}",
+        "exclude: {} package(s), {} app id(s), unmount={} (changed={})",
         state.packages.len(),
         state.app_ids.len(),
-        state.unmount
+        state.unmount,
+        effective_changed
     );
+    effective_changed
 }
 
 fn reload_if_mtime_changed(state: &mut State) -> bool {
@@ -156,8 +160,7 @@ fn reload_if_mtime_changed(state: &mut State) -> bool {
     if state.loaded && state.config_mtime == config_mtime && state.list_mtime == list_mtime {
         return false;
     }
-    reload_unconditional(state);
-    true
+    reload_unconditional(state)
 }
 
 /// Initializes the exclusion list path from the daemon's work directory and loads once.
@@ -180,10 +183,11 @@ pub fn set_watcher_active(active: bool) {
 }
 
 /// Unconditionally reloads `config.prop` and `packages.list` (used on `inotify` events so
-/// sub-tick timestamp updates are never skipped).
-pub fn force_reload() {
+/// sub-tick timestamp updates are never skipped). Returns `true` when the effective
+/// excluded app-id set or unmount flag changed.
+pub fn force_reload() -> bool {
     let mut guard = STATE.lock().unwrap();
-    reload_unconditional(guard.get_or_insert_with(State::default));
+    reload_unconditional(guard.get_or_insert_with(State::default))
 }
 
 /// Fallback mtime check used only when `inotify` is unavailable or re-arming a watch.

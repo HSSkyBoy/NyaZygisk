@@ -7,7 +7,7 @@
 
 mod apatch;
 mod kernelsu;
-mod magisk;
+pub(crate) mod magisk;
 
 use std::sync::OnceLock;
 
@@ -75,9 +75,13 @@ fn detect_root() -> RootImpl {
 /// Performs the root detection and caches the result.
 /// This must be called once near startup before any other functions in this module are used.
 pub fn setup() {
+    let detected = detect_root();
     ROOT_IMPL
-        .set(detect_root())
+        .set(detected)
         .expect("setup() should only be called once");
+    if detected == RootImpl::Magisk {
+        magisk::init();
+    }
 }
 
 /// Returns a reference to the detected root implementation.
@@ -86,6 +90,15 @@ pub fn get() -> &'static RootImpl {
     ROOT_IMPL
         .get()
         .expect("root_impl::setup() must be called before get()")
+}
+
+/// Returns whether the root backend's current flag query result is authoritative and safe
+/// to persist in shared memory.
+pub fn is_cacheable() -> bool {
+    match get() {
+        RootImpl::Magisk => magisk::is_cacheable(),
+        _ => true,
+    }
 }
 
 /// Checks if a given UID has been granted root privileges by the active root manager.
