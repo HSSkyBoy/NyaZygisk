@@ -4,6 +4,7 @@ const CONFIG_DIR = "/data/system_de/nyazygisk";
 const PACKAGES_LIST_PATH = "/data/system/packages.list";
 const MODULE_MARKER = "@@NZMOD@@ ";
 const LANG_STORAGE_KEY = "nyazygisk.lang";
+const PENDING_STORAGE_KEY = "nyazygisk.pending_restart";
 const GOOD_STATUSES = new Set(["running", "injected", "tracing", "detached"]);
 const BAD_STATUSES = new Set(["stopped", "exited", "crashed", "not_injected"]);
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
@@ -289,16 +290,25 @@ let snapshot = null;
 
 // User apps as { pkg, label, appId }, plus every installed package grouped by app id.
 let userApps = [];
+let appIdByPkg = new Map();
 let appIdGroups = new Map();
 let userPackages = new Set();
 let appsState = "loading";
 let appFilter = "all";
 
-// excludedApps is what the UI shows; savedExcluded is what config.prop holds. initialExcluded
-// is the list when the page opened, used to flag apps that need a restart.
+// excludedApps is what the UI shows; savedExcluded is what config.prop holds.
+// pendingSinceTick maps appId -> kernel starttime tick when config.prop changed while that
+// app had a running process; cleared automatically once old processes exit or restart.
 let excludedApps = new Set();
 let savedExcluded = new Set();
-let initialExcluded = null;
+let savedExcludeUnmount = true;
+let runningOldestStart = new Map();
+let runningNewestStart = new Map();
+let pendingSinceTick = new Map();
+let baselineStateByAppId = new Map();
+let bootId = "";
+let pendingPollTimer = null;
+let procsRefreshing = false;
 
 // Every config.prop write goes through this chain so concurrent toggles cannot clobber the
 // shared temp file or each other's keys.
@@ -374,7 +384,7 @@ document.addEventListener("DOMContentLoaded", () => {
     saveDetachInitToggle(event.target);
   });
   $("exclude-unmount").addEventListener("change", (event) => {
-    saveToggle(event.target, "exclude_unmount");
+    saveExcludeUnmountToggle(event.target);
   });
   $("app-search").addEventListener("input", () => {
     syncSearchClear();
@@ -397,6 +407,18 @@ document.addEventListener("DOMContentLoaded", () => {
     const input = event.target;
     if (input && input.dataset && input.dataset.pkg) {
       toggleApp(input.dataset.pkg, input.checked);
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    syncPendingPollTimer();
+    if (!document.hidden && appsState === "ready") {
+      refreshRunningProcs();
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (appsState === "ready") {
+      refreshRunningProcs();
     }
   });
 
@@ -476,6 +498,10 @@ function setTab(tab) {
     }
   });
   window.scrollTo(0, 0);
+  syncPendingPollTimer();
+  if (tab === "apps" && appsState === "ready") {
+    refreshRunningProcs();
+  }
 }
 
 function parseProp(text) {
@@ -1027,7 +1053,8 @@ async function refresh(showSuccessToast) {
       $("anonymous-memory").checked = config.anonymous_memory === "1";
       $("custom-linker").checked = config.custom_linker === "1";
       $("detach-init").checked = config.detach_init_after_boot === "1";
-      $("exclude-unmount").checked = config.exclude_unmount !== "0";
+      savedExcludeUnmount = config.exclude_unmount !== "0";
+      $("exclude-unmount").checked = savedExcludeUnmount;
       currentPltEngine = ["yukiplt", "bytehook", "lsplt"].includes(config.plt_engine)
         ? config.plt_engine
         : "yukiplt";
@@ -1036,14 +1063,12 @@ async function refresh(showSuccessToast) {
         (config.exclude_apps || "").split(",").map((p) => p.trim()).filter(Boolean),
       );
       excludedApps = new Set(savedExcluded);
-      if (!initialExcluded) {
-        initialExcluded = new Set(savedExcluded);
-      }
     }
 
     if (appsState !== "ready" || showSuccessToast) {
       await loadApps();
     } else {
+      await refreshRunningProcs();
       renderApps();
     }
 
@@ -1109,6 +1134,27 @@ function renderFailure() {
 // ---------------------------------------------------------------------------
 // Config writes
 
+// Emits the current kernel `starttime` tick (from a fresh post-write child) and every
+// running user-app process's `(app_id, starttime)` in the same monotonic clock-tick domain.
+function runningProcsCommand() {
+  return [
+    'sh -c \'read -r _s < /proc/self/stat 2>/dev/null || exit 0; case "$_s" in *") "*) _s=${_s##*) }; set -- $_s; echo "tick=${20}";; esac\'',
+    'while read -r _k _v _; do [ "$_k" = "btime" ] && { echo "btime=$_v"; break; }; done < /proc/stat 2>/dev/null',
+    'for _e in $(stat -c "%u:%n" /proc/[0-9]* 2>/dev/null || true); do',
+    '  _u=${_e%%:*}',
+    '  case "$_u" in ""|*[!0-9]*) continue;; esac',
+    '  _a=$((_u % 100000))',
+    '  if [ "$_a" -ge 10000 ] && [ "$_a" -le 19999 ]; then',
+    '    _d=${_e#*:}',
+    '    if [ -r "$_d/stat" ] && read -r _s < "$_d/stat" 2>/dev/null; then',
+    '      case "$_s" in *") "*) _s=${_s##*) }; set -- $_s; echo "proc=$_a:${20}";; esac',
+    '    fi',
+    '  fi',
+    'done',
+    'true',
+  ].join("\n");
+}
+
 // Writes one key of config.prop atomically, keeping every other key. Callers must pass a
 // value made only of [A-Za-z0-9_.,] so it can sit inside single quotes.
 function setConfigValue(key, value) {
@@ -1116,14 +1162,15 @@ function setConfigValue(key, value) {
   if (!exec || !/^[A-Za-z0-9_.,]*$/.test(value)) {
     return Promise.resolve({ code: 1 });
   }
-  return exec(
+  const withProcs = key === "exclude_apps" || key === "exclude_unmount";
+  const baseCmd =
     `mkdir -p ${CONFIG_DIR} && ` +
     `{ if [ -f ${CONFIG_PATH} ]; then grep -v '^${key}=' ${CONFIG_PATH}; fi; ` +
     `printf '${key}=${value}\\n'; } > ${CONFIG_PATH}.tmp && ` +
     `mv ${CONFIG_PATH}.tmp ${CONFIG_PATH} && chmod 0644 ${CONFIG_PATH} && ` +
     `(chcon u:object_r:system_file:s0 ${CONFIG_PATH} 2>/dev/null || true) && ` +
-    `(chown system:system ${CONFIG_PATH} 2>/dev/null || true)`,
-  );
+    `(chown system:system ${CONFIG_PATH} 2>/dev/null || true)`;
+  return exec(withProcs ? `${baseCmd} && echo "---PROCS---" && {\n${runningProcsCommand()}\n}` : baseCmd);
 }
 
 // Queues a write; getValue runs when the write starts, so it always sees the latest state.
@@ -1143,6 +1190,43 @@ async function saveToggle(input, key) {
     input.checked = !enabled;
     showToast("save_failed", true);
     return;
+  }
+  showToast("saved");
+}
+
+async function saveExcludeUnmountToggle(input) {
+  const enabled = input.checked;
+  const previous = savedExcludeUnmount;
+  userApps.forEach((app) => {
+    if (app.appId !== null && savedExcluded.has(app.pkg) && !isLocked(app)) {
+      ensureAppBaseline(app.appId, app.pkg);
+    }
+  });
+
+  input.disabled = true;
+  const result = await queueConfigWrite("exclude_unmount", () => (enabled ? "1" : "0"));
+  input.disabled = false;
+
+  if (result.code !== 0) {
+    input.checked = previous;
+    showToast("save_failed", true);
+    return;
+  }
+
+  savedExcludeUnmount = enabled;
+  const procSection = String(result.stdout || "").split("---PROCS---")[1] || "";
+  const writeTick = applyRunningProcsOutput(procSection);
+  const affectedPkgs = [];
+  userApps.forEach((app) => {
+    if (app.appId !== null && excludedApps.has(app.pkg) && !isLocked(app)) {
+      affectedPkgs.push(app.pkg);
+      updatePendingForAppId(app.appId, true, enabled, writeTick);
+    }
+  });
+  savePendingStorage();
+  syncPendingPollTimer();
+  if (affectedPkgs.length) {
+    syncAppRows(affectedPkgs);
   }
   showToast("saved");
 }
@@ -1176,13 +1260,202 @@ async function saveDetachInitToggle(input) {
 }
 
 // ---------------------------------------------------------------------------
-// App exclusion
+// App exclusion & live process restart tracking
+
+function loadPendingStorage(currentBootId) {
+  if (!currentBootId) return;
+  try {
+    const raw = localStorage.getItem(PENDING_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.btime !== currentBootId || !Array.isArray(parsed.entries)) {
+      localStorage.removeItem(PENDING_STORAGE_KEY);
+      return;
+    }
+    parsed.entries.forEach((entry) => {
+      if (Array.isArray(entry) && entry.length === 2) {
+        const appId = Number(entry[0]);
+        const tick = Number(entry[1]);
+        if (Number.isFinite(appId) && Number.isFinite(tick)) {
+          const existing = pendingSinceTick.get(appId);
+          if (existing === undefined || tick > existing) {
+            pendingSinceTick.set(appId, tick);
+          }
+        }
+      }
+    });
+  } catch (_) {}
+}
+
+function savePendingStorage() {
+  if (!bootId) return;
+  try {
+    if (!pendingSinceTick.size) {
+      localStorage.removeItem(PENDING_STORAGE_KEY);
+      return;
+    }
+    const entries = [...pendingSinceTick.entries()].filter(([, tick]) => Number.isFinite(tick));
+    localStorage.setItem(PENDING_STORAGE_KEY, JSON.stringify({ btime: bootId, entries }));
+  } catch (_) {}
+}
+
+// Ensures we know what state a currently-running app started with before any in-session toggle.
+function ensureAppBaseline(appId, samplePkg) {
+  if (appId === null || !runningOldestStart.has(appId)) {
+    baselineStateByAppId.delete(appId);
+    return;
+  }
+  if (!baselineStateByAppId.has(appId) && !pendingSinceTick.has(appId)) {
+    baselineStateByAppId.set(appId, {
+      maxTick: runningNewestStart.get(appId),
+      excluded: savedExcluded.has(samplePkg),
+      unmount: savedExcludeUnmount,
+    });
+  }
+}
+
+function updatePendingForAppId(appId, excluded, unmount, writeTick) {
+  if (appId === null || !runningOldestStart.has(appId)) {
+    pendingSinceTick.delete(appId);
+    baselineStateByAppId.delete(appId);
+    return;
+  }
+  const baseline = baselineStateByAppId.get(appId);
+  const newest = runningNewestStart.get(appId);
+  if (
+    baseline &&
+    newest <= baseline.maxTick &&
+    baseline.excluded === excluded &&
+    (!excluded || baseline.unmount === unmount)
+  ) {
+    // Reverted back to the exact config the running process already started with.
+    pendingSinceTick.delete(appId);
+    return;
+  }
+  const tick = Number.isFinite(writeTick) ? writeTick : Infinity;
+  if (runningOldestStart.get(appId) <= tick) {
+    pendingSinceTick.set(appId, tick);
+  } else {
+    pendingSinceTick.delete(appId);
+  }
+}
+
+// Parses output of `runningProcsCommand()`, updates running maps, and prunes apps that
+// have been stopped or restarted since their config change. Returns the captured `tick`.
+function applyRunningProcsOutput(text) {
+  if (!text) return null;
+  let capturedTick = null;
+  let capturedBtime = "";
+  const oldest = new Map();
+  const newest = new Map();
+
+  text.split(/\r?\n/).forEach((rawLine) => {
+    const line = rawLine.trim();
+    if (line.startsWith("tick=")) {
+      const val = Number(line.slice(5));
+      if (Number.isFinite(val)) capturedTick = val;
+    } else if (line.startsWith("btime=")) {
+      capturedBtime = line.slice(6).trim();
+    } else if (line.startsWith("proc=")) {
+      const sep = line.indexOf(":", 5);
+      if (sep > 5) {
+        const appId = Number(line.slice(5, sep));
+        const start = Number(line.slice(sep + 1));
+        if (Number.isFinite(appId) && Number.isFinite(start)) {
+          const prevMin = oldest.get(appId);
+          if (prevMin === undefined || start < prevMin) oldest.set(appId, start);
+          const prevMax = newest.get(appId);
+          if (prevMax === undefined || start > prevMax) newest.set(appId, start);
+        }
+      }
+    }
+  });
+
+  if (capturedTick === null && !capturedBtime) {
+    return null;
+  }
+
+  if (capturedBtime && capturedBtime !== bootId) {
+    const firstBootLoad = !bootId;
+    bootId = capturedBtime;
+    if (!firstBootLoad) {
+      pendingSinceTick.clear();
+      baselineStateByAppId.clear();
+    }
+    loadPendingStorage(bootId);
+  }
+
+  runningOldestStart = oldest;
+  runningNewestStart = newest;
+
+  let changed = false;
+  for (const [appId, changeTick] of [...pendingSinceTick.entries()]) {
+    const minStart = runningOldestStart.get(appId);
+    if (minStart === undefined || (Number.isFinite(changeTick) && minStart > changeTick)) {
+      pendingSinceTick.delete(appId);
+      baselineStateByAppId.delete(appId);
+      changed = true;
+    }
+  }
+  for (const [appId, base] of [...baselineStateByAppId.entries()]) {
+    if (!runningOldestStart.has(appId) || runningOldestStart.get(appId) > base.maxTick) {
+      baselineStateByAppId.delete(appId);
+    }
+  }
+
+  if (changed) {
+    savePendingStorage();
+  }
+  syncPendingPollTimer();
+  return capturedTick;
+}
+
+async function refreshRunningProcs() {
+  if (procsRefreshing) return;
+  const exec = getExec();
+  if (!exec) return;
+  procsRefreshing = true;
+  try {
+    const before = new Set(pendingSinceTick.keys());
+    const result = await exec(runningProcsCommand());
+    if (result && result.stdout) {
+      applyRunningProcsOutput(result.stdout);
+      const affected = [];
+      before.forEach((appId) => {
+        if (!pendingSinceTick.has(appId)) {
+          (appIdGroups.get(appId) || []).forEach((pkg) => affected.push(pkg));
+        }
+      });
+      if (affected.length) {
+        syncAppRows(affected);
+      }
+    }
+  } catch (_) {
+  } finally {
+    procsRefreshing = false;
+  }
+}
+
+function syncPendingPollTimer() {
+  const shouldPoll =
+    currentTab === "apps" && !document.hidden && appsState === "ready" && pendingSinceTick.size > 0;
+  if (shouldPoll && !pendingPollTimer) {
+    pendingPollTimer = setInterval(() => {
+      refreshRunningProcs();
+    }, 2500);
+  } else if (!shouldPoll && pendingPollTimer) {
+    clearInterval(pendingPollTimer);
+    pendingPollTimer = null;
+  }
+}
 
 function appsCommand() {
   return [
     'pm list packages -3 2>/dev/null',
     'echo "---UIDS---"',
     `cut -d' ' -f1,2 ${PACKAGES_LIST_PATH} 2>/dev/null`,
+    'echo "---PROCS---"',
+    runningProcsCommand(),
   ].join("\n");
 }
 
@@ -1220,14 +1493,15 @@ async function loadApps() {
     return;
   }
 
-  const [pmPart, uidPart = ""] = result.stdout.split("---UIDS---");
+  const [pmPart, restPart = ""] = result.stdout.split("---UIDS---");
+  const [uidPart = "", procPart = ""] = restPart.split("---PROCS---");
   const packages = pmPart
     .split(/\r?\n/)
     .map((line) => line.trim().replace(/^package:/, ""))
     .filter((pkg) => PACKAGE_RE.test(pkg));
 
   // Mirror the daemon: packages sharing an app id are excluded together or not at all.
-  const appIdOf = new Map();
+  appIdByPkg = new Map();
   appIdGroups = new Map();
   uidPart.split(/\r?\n/).forEach((line) => {
     const [pkg, uid] = line.trim().split(/\s+/);
@@ -1235,7 +1509,7 @@ async function loadApps() {
     if (!pkg || !Number.isFinite(appId)) {
       return;
     }
-    appIdOf.set(pkg, appId);
+    appIdByPkg.set(pkg, appId);
     if (appId >= 10000 && appId <= 19999) {
       if (!appIdGroups.has(appId)) {
         appIdGroups.set(appId, []);
@@ -1245,13 +1519,16 @@ async function loadApps() {
   });
   userPackages = new Set(packages);
 
+  applyRunningProcsOutput(procPart);
+
   const labels = loadAppLabels(packages);
   userApps = packages.map((pkg) => ({
     pkg,
     label: labels[pkg] || "",
-    appId: appIdOf.has(pkg) ? appIdOf.get(pkg) : null,
+    appId: appIdByPkg.has(pkg) ? appIdByPkg.get(pkg) : null,
   }));
   appsState = "ready";
+  syncPendingPollTimer();
   renderApps();
 }
 
@@ -1274,7 +1551,11 @@ function excludedUserCount() {
 }
 
 function isPending(pkg) {
-  return Boolean(initialExcluded) && excludedApps.has(pkg) !== initialExcluded.has(pkg);
+  const appId = appIdByPkg.has(pkg) ? appIdByPkg.get(pkg) : null;
+  if (appId === null || !pendingSinceTick.has(appId) || !runningOldestStart.has(appId)) {
+    return false;
+  }
+  return runningOldestStart.get(appId) <= pendingSinceTick.get(appId);
 }
 
 function renderAppCounts() {
@@ -1359,10 +1640,15 @@ function syncAppRows(packages) {
 }
 
 async function toggleApp(pkg, excluded) {
-  const app = userApps.find((item) => item.pkg === pkg) || { pkg, appId: null };
+  const app = userApps.find((item) => item.pkg === pkg) || {
+    pkg,
+    appId: appIdByPkg.has(pkg) ? appIdByPkg.get(pkg) : null,
+  };
   if (isLocked(app)) {
     return;
   }
+  ensureAppBaseline(app.appId, pkg);
+
   const group = groupOf(app);
   group.forEach((member) => {
     if (excluded) {
@@ -1371,6 +1657,7 @@ async function toggleApp(pkg, excluded) {
       excludedApps.delete(member);
     }
   });
+  updatePendingForAppId(app.appId, excluded, savedExcludeUnmount, Infinity);
   syncAppRows(group);
 
   // Drop packages that are no longer installed so the list never holds invisible entries.
@@ -1385,10 +1672,17 @@ async function toggleApp(pkg, excluded) {
 
   if (result.code !== 0) {
     excludedApps = new Set(savedExcluded);
+    updatePendingForAppId(app.appId, savedExcluded.has(pkg), savedExcludeUnmount, null);
     renderApps();
     showToast("save_failed", true);
     return;
   }
   savedExcluded = new Set(written ? written.split(",") : []);
+  const procSection = String(result.stdout || "").split("---PROCS---")[1] || "";
+  const writeTick = applyRunningProcsOutput(procSection);
+  updatePendingForAppId(app.appId, savedExcluded.has(pkg), savedExcludeUnmount, writeTick);
+  savePendingStorage();
+  syncPendingPollTimer();
+  syncAppRows(group);
   showToast("saved");
 }
