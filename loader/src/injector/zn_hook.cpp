@@ -51,6 +51,11 @@ bool bytehookInit() {
     std::call_once(g_bytehook_init_once, [] {
         g_bytehook_init_result = bytehook_init(BYTEHOOK_MODE_MANUAL, false);
         if (g_bytehook_init_result == 0) {
+            Dl_info dli{};
+            if (dladdr(reinterpret_cast<const void*>(&bytehookInit), &dli) != 0 &&
+                dli.dli_fname != nullptr && dli.dli_fname[0] != '\0') {
+                bytehook_add_ignore(dli.dli_fname);
+            }
             LOGI("ZN hook: ByteHook engine initialized successfully");
         }
     });

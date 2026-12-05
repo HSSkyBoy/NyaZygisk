@@ -110,6 +110,7 @@ bool FindInodeByPath(const char* path, dev_t* dev_out, ino_t* inode_out) {
 extern "C" {
 
 int bytehook_init(int, bool) { return 0; }
+int bytehook_add_ignore(const char*) { return 0; }
 
 bytehook_stub_t bytehook_hook_single(const char* caller_path_name, const char*,
                                      const char* sym_name, void* new_func,
