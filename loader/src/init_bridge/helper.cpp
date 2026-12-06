@@ -1,0 +1,211 @@
+#include "helper.hpp"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <string_view>
+
+#include "init_bridge_protocol.hpp"
+
+// Linked into the resident init lifecycle bridge; keep IPC and target matching
+// completely syscall-only and allocation-free. Hooks also execute in init's forked
+// children before execve, potentially after dropping privileges or before stdio/heap
+// locks settle.
+namespace {
+
+struct TargetRule {
+    bool is_path;
+    const char *value;
+};
+
+char socket_name_buf[32] = {};
+bool socket_configured = false;
+
+char target_buf[4096] = {};
+TargetRule target_rules[64] = {};
+size_t target_rule_count = 0;
+
+void reload_targets(const char *workdir, size_t workdir_len) {
+    __atomic_store_n(&target_rule_count, size_t{0}, __ATOMIC_RELEASE);
+
+    char targets_path[256] = {};
+    const size_t suffix_len = sizeof(init_bridge::kTargetsFileName) - 1;
+    if (workdir_len == 0 || workdir_len + suffix_len >= sizeof(targets_path)) {
+        return;
+    }
+    memcpy(targets_path, workdir, workdir_len);
+    memcpy(targets_path + workdir_len, init_bridge::kTargetsFileName, suffix_len + 1);
+
+    const int fd = static_cast<int>(
+        syscall(SYS_openat, AT_FDCWD, targets_path, O_RDONLY | O_CLOEXEC, 0));
+    if (fd < 0) return;
+
+    size_t total = 0;
+    while (total < sizeof(target_buf) - 1) {
+        const long n = syscall(SYS_read, fd, target_buf + total, sizeof(target_buf) - 1 - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    syscall(SYS_close, fd);
+    target_buf[total] = '\0';
+
+    size_t count = 0;
+    char *cur = target_buf;
+    char *const end = target_buf + total;
+    while (cur < end && count < (sizeof(target_rules) / sizeof(target_rules[0]))) {
+        char *nl = static_cast<char *>(memchr(cur, '\n', static_cast<size_t>(end - cur)));
+        char *line_end = nl ? nl : end;
+        *line_end = '\0';
+        while (line_end > cur &&
+               (line_end[-1] == '\r' || line_end[-1] == ' ' || line_end[-1] == '\t')) {
+            *--line_end = '\0';
+        }
+        while (*cur == ' ' || *cur == '\t') ++cur;
+        if (strncmp(cur, "name=", 5) == 0 && cur[5] != '\0') {
+            target_rules[count++] = TargetRule{false, cur + 5};
+        } else if (strncmp(cur, "path=", 5) == 0 && cur[5] != '\0') {
+            target_rules[count++] = TargetRule{true, cur + 5};
+        }
+        if (!nl) break;
+        cur = nl + 1;
+    }
+    __atomic_store_n(&target_rule_count, count, __ATOMIC_RELEASE);
+}
+
+int event_socket() {
+    if (!__atomic_load_n(&socket_configured, __ATOMIC_ACQUIRE)) return -1;
+    const int fd = static_cast<int>(
+        syscall(SYS_socket, AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    if (fd < 0) return -1;
+    sockaddr_un local{};
+    local.sun_family = AF_UNIX;
+    // Autobind assigns an abstract reply address without filesystem writes in the child.
+    if (syscall(SYS_bind, fd, &local, sizeof(sa_family_t)) != 0) {
+        syscall(SYS_close, fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool send_frame(int fd, const void *data, size_t size, bool retry = false) {
+    sockaddr_un remote{};
+    remote.sun_family = AF_UNIX;
+    memcpy(remote.sun_path, socket_name_buf, init_bridge::kAbstractSocketNameLen);
+    const socklen_t len =
+        static_cast<socklen_t>(sizeof(sa_family_t) + init_bridge::kAbstractSocketNameLen);
+    for (int attempt = 0;; ++attempt) {
+        if (syscall(SYS_sendto, fd, data, size, MSG_DONTWAIT, &remote, len) ==
+            static_cast<long>(size)) {
+            return true;
+        }
+        // Missing/dead monitors and permission errors never stall init.
+        if (!retry || attempt == 3 || (errno != EAGAIN && errno != ENOBUFS && errno != EINTR)) {
+            return false;
+        }
+        timespec backoff{.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000L};
+        (void) syscall(SYS_nanosleep, &backoff, nullptr);
+    }
+}
+
+bool receive_control(int fd, uint8_t &control, int milliseconds) {
+    timespec now{};
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &now) != 0) return false;
+    const int64_t deadline =
+        static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec +
+        static_cast<int64_t>(milliseconds) * 1000000LL;
+    for (;;) {
+        if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &now) != 0) return false;
+        const int64_t left =
+            deadline - (static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec);
+        if (left <= 0) return false;
+        timespec timeout{.tv_sec = static_cast<time_t>(left / 1000000000LL),
+                         .tv_nsec = static_cast<long>(left % 1000000000LL)};
+        pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+        const long ready = syscall(SYS_ppoll, &pfd, 1, &timeout, nullptr, sizeof(uint64_t));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || !(pfd.revents & POLLIN)) return false;
+        if (syscall(SYS_recvfrom, fd, &control, sizeof(control), MSG_DONTWAIT, nullptr, nullptr) ==
+            1) {
+            return true;
+        }
+        if (errno != EINTR && errno != EAGAIN) return false;
+    }
+}
+
+}  // namespace
+
+extern "C" int sb_helper_configure(const char *workdir) {
+    if (!workdir || workdir[0] == '\0') return 0;
+    const size_t len = strnlen(workdir, 256);
+    if (len >= 256) return 0;
+    init_bridge::format_abstract_socket_name(std::string_view(workdir, len), socket_name_buf);
+    __atomic_store_n(&socket_configured, true, __ATOMIC_RELEASE);
+    reload_targets(workdir, len);
+    return 1;
+}
+
+extern "C" bool sb_helper_is_interesting_exec(const char *file) {
+    if (!file || file[0] == '\0') return false;
+    const char *slash = strrchr(file, '/');
+    const char *base = slash ? slash + 1 : file;
+    if (strcmp(base, "app_process32") == 0 || strcmp(base, "app_process64") == 0 ||
+        strncmp(base, "stub_zygote", 11) == 0 || strcmp(base, "hyos_spawner") == 0) {
+        return true;
+    }
+    const size_t count = __atomic_load_n(&target_rule_count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < count; ++i) {
+        const auto &rule = target_rules[i];
+        if (rule.is_path) {
+            if (strcmp(file, rule.value) == 0) return true;
+        } else {
+            if (strcmp(base, rule.value) == 0) return true;
+        }
+    }
+    return false;
+}
+
+extern "C" void sb_helper_before_exec(const char *file) {
+    const int fd = event_socket();
+    if (fd < 0) return;
+    const int32_t pid = static_cast<int32_t>(syscall(SYS_getpid));
+    init_bridge::Event event{};
+    event.magic = init_bridge::kMagic;
+    event.version = init_bridge::kVersion;
+    event.kind = init_bridge::BeforeExec;
+    event.pid = pid;
+    if (file) {
+        const size_t len = strnlen(file, sizeof(event.path) - 1);
+        memcpy(event.path, file, len);
+    }
+    uint8_t control = init_bridge::Proceed;
+    if (send_frame(fd, &event, sizeof(event), true)) {
+        (void) receive_control(fd, control, 1000);
+    }
+    syscall(SYS_close, fd);
+}
+
+extern "C" void sb_helper_child_reaped(pid_t child, int status) {
+    const int fd = event_socket();
+    if (fd < 0) return;
+    init_bridge::Event event{};
+    event.magic = init_bridge::kMagic;
+    event.version = init_bridge::kVersion;
+    event.kind = init_bridge::ChildReaped;
+    event.pid = static_cast<int32_t>(child);
+    event.status = status;
+    (void) send_frame(fd, &event, sizeof(event));
+    // A wait observer must not stall init if the monitor disappears.
+    syscall(SYS_close, fd);
+}
