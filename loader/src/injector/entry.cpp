@@ -11,9 +11,30 @@
 
 using namespace std;
 
+#include <unistd.h>
+
 extern "C" [[gnu::visibility("default")]]
-void entry(void* addr, size_t size, const char* path, TraceMode mode) {
+int entry(void* addr, size_t size, const char* path, TraceMode mode) {
     LOGI("zygisk library injected, version %s [mode: %d]", ZKSU_VERSION, mode);
+
+    if (mode == TraceMode::ZN_OTHER) {
+        int boot_fd = static_cast<int>(reinterpret_cast<uintptr_t>(path));
+        if (boot_fd >= 0) {
+            zn::loadModulesFromBootstrapFd(boot_fd);
+            close(boot_fd);
+        }
+        clean_linker_trace("libzygisk.so", 1, 0, true);
+        clean_libc_trace();
+        if (is_anonymous_memory_enabled()) {
+            modloader::WithImagesLocked(
+                [](void*) {
+                    spoof_virtual_maps("libzygisk.so", /*private_only=*/true,
+                                       /*clear_write_permission=*/false);
+                },
+                nullptr);
+        }
+        return zn::hasResidentState() ? 1 : 0;
+    }
 
     zygiskd::Init(path);
     zn::initHookEngine();
@@ -33,12 +54,12 @@ void entry(void* addr, size_t size, const char* path, TraceMode mode) {
                 },
                 nullptr);
         }
-        return;
+        return 1;
     }
 
     if (!zygiskd::PingHeartbeat()) {
         LOGE("zygisk daemon is not running");
-        return;
+        return 0;
     }
 
     switch (mode) {
@@ -46,22 +67,22 @@ void entry(void* addr, size_t size, const char* path, TraceMode mode) {
         // No zygote hooks here: system_server never forks an app, and it is already
         // specialized, so the lifecycle is driven directly instead.
         trigger_system_server_hooks();
-        break;
+        return 1;
     case TraceMode::STANDALONE:
-        hook_entry(addr, size);
+        if (!hook_entry(addr, size)) return 0;
         send_seccomp_event_if_needed();
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();
         // A zygote caught at its entry point runs these itself on the way up. One that
         // was already running is past that point, so drive them here.
-        trigger_zygote_hooks();
-        break;
+        if (!trigger_zygote_hooks()) return 0;
+        return 1;
     default:
-        hook_entry(addr, size);
+        if (!hook_entry(addr, size)) return 0;
         send_seccomp_event_if_needed();
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();
-        break;
+        return 1;
     }
 }
 

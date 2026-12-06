@@ -20,7 +20,7 @@ struct mount_info {
     std::string raw_info;
 };
 
-void hook_entry(void *start_addr, size_t block_size);
+bool hook_entry(void *start_addr, size_t block_size);
 
 void hookJniNativeMethods(JNIEnv *env, const char *clz, JNINativeMethod *methods, int numMethods);
 
@@ -31,6 +31,7 @@ void clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded
                         size_t *out_size = nullptr);
 
 bool read_config_value(const char *key, char *out, size_t out_len);
+void set_config_overrides(bool anon_mem, bool custom_linker, bool lsplt_engine);
 bool is_anonymous_memory_enabled();
 bool is_custom_linker_enabled();
 bool is_lsplt_engine_configured();
@@ -59,6 +60,6 @@ void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor)
 
 void send_seccomp_event_if_needed();
 
-void trigger_zygote_hooks();
+bool trigger_zygote_hooks();
 
 std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round);

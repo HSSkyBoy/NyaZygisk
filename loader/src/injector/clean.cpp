@@ -84,6 +84,20 @@ bool read_config_value(const char *key, char *out, size_t out_len) {
     return found;
 }
 
+namespace {
+std::atomic<bool> g_has_config_overrides{false};
+std::atomic<bool> g_override_anon_mem{false};
+std::atomic<bool> g_override_custom_linker{false};
+std::atomic<bool> g_override_lsplt_engine{false};
+}  // namespace
+
+void set_config_overrides(bool anon_mem, bool custom_linker, bool lsplt_engine) {
+    g_override_anon_mem.store(anon_mem, std::memory_order_relaxed);
+    g_override_custom_linker.store(custom_linker, std::memory_order_relaxed);
+    g_override_lsplt_engine.store(lsplt_engine, std::memory_order_relaxed);
+    g_has_config_overrides.store(true, std::memory_order_release);
+}
+
 // True if config.prop configures `key` to match `value` exactly.
 static bool config_line_present(const char *key, const char *value) {
     char actual[64];
@@ -91,15 +105,30 @@ static bool config_line_present(const char *key, const char *value) {
            strcmp(actual, value) == 0;
 }
 
-bool is_anonymous_memory_enabled() { return config_line_present("anonymous_memory", "1"); }
+bool is_anonymous_memory_enabled() {
+    if (g_has_config_overrides.load(std::memory_order_acquire)) {
+        return g_override_anon_mem.load(std::memory_order_relaxed);
+    }
+    return config_line_present("anonymous_memory", "1");
+}
 
 // Opt-in, like anonymous_memory: the custom module loader (loader/src/linker/) is
 // experimental, so a missing config.prop (fresh install) or a config without the key
 // keeps the plain android_dlopen_ext path until the WebUI explicitly turns it on.
-bool is_custom_linker_enabled() { return config_line_present("custom_linker", "1"); }
+bool is_custom_linker_enabled() {
+    if (g_has_config_overrides.load(std::memory_order_acquire)) {
+        return g_override_custom_linker.load(std::memory_order_relaxed);
+    }
+    return config_line_present("custom_linker", "1");
+}
 
 // PLT hook engine for ZN modules: yukiplt (default), bytehook, or lsplt.
-bool is_lsplt_engine_configured() { return config_line_present("plt_engine", "lsplt"); }
+bool is_lsplt_engine_configured() {
+    if (g_has_config_overrides.load(std::memory_order_acquire)) {
+        return g_override_lsplt_engine.load(std::memory_order_relaxed);
+    }
+    return config_line_present("plt_engine", "lsplt");
+}
 
 static size_t page_size() {
     long sz = sysconf(_SC_PAGESIZE);

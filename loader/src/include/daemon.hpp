@@ -83,6 +83,7 @@ enum class SocketAction {
     ReportZnModule,
     RefreshModules,
     RegisterZnCompanionBroker,
+    GetZnFilePlan,
 };
 
 enum class MountNamespace { Clean, Root };
@@ -113,6 +114,9 @@ int ConnectZnCompanionViaBroker(int broker_fd);
 
 std::vector<ZnPlanEntry> GetZnPlan(const std::string& process_name, const std::string& process_path,
                                    uint8_t retry = 1);
+
+std::vector<ZnPlanEntry> GetZnFilePlan(const std::string& process_name,
+                                       const std::string& process_path, uint8_t retry = 1);
 
 // Tells the daemon whether a ZN module's onModuleLoaded ran in this process.
 void ReportZnModule(const std::string& lib_path, bool injected);

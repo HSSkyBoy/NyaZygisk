@@ -72,8 +72,13 @@ pub enum DaemonSocketAction {
     RefreshModules,
     /// Register a `SOCK_DGRAM` broker socketpair end created in `hyos_spawner` so
     /// specialized app children can request ZN companion streams via `SCM_RIGHTS`
-    /// without connecting to `cp64.sock`. Must stay last to match `SocketAction` in `daemon.hpp`.
+    /// without connecting to `cp64.sock`.
     RegisterZnCompanionBroker,
+    /// Same target plan as `GetZnPlan`, but backed by regular files labeled
+    /// `u:object_r:system_file:s0` under `<TMP_PATH>/zn_libs` for non-zygote
+    /// services whose SELinux domain forbids `su:memfd_file`. Must stay last to
+    /// match `SocketAction` in `daemon.hpp`.
+    GetZnFilePlan,
 }
 
 bitflags! {

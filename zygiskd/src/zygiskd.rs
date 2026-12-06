@@ -379,7 +379,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 stream.write_usize(0)?;
                 return Ok(());
             }
-            handle_get_zn_plan(&mut stream, context)?;
+            handle_get_zn_plan(&mut stream, context, true)?;
         }
         DaemonSocketAction::ReportZnModule => {
             if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
@@ -399,6 +399,14 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 return Ok(());
             }
             handle_register_zn_companion_broker(&mut stream, context)?;
+        }
+        DaemonSocketAction::GetZnFilePlan => {
+            if peer != Some(0) {
+                warn!("GetZnFilePlan: rejecting request from non-root peer {:?}", peer);
+                stream.write_usize(0)?;
+                return Ok(());
+            }
+            handle_get_zn_plan(&mut stream, context, false)?;
         }
     }
     Ok(())
@@ -1255,7 +1263,66 @@ fn is_elf_matching_arch(path: &Path) -> bool {
     header[4] == expected_class
 }
 
-fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<Vec<ZnPlanModule>> {
+fn set_system_file_xattr(path: &Path) {
+    let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    const CTX: &[u8] = b"u:object_r:system_file:s0\0";
+    let rc = unsafe {
+        libc::lsetxattr(
+            c_path.as_ptr(),
+            c"security.selinux".as_ptr(),
+            CTX.as_ptr() as *const libc::c_void,
+            CTX.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        let err = Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTSUP)
+            && err.raw_os_error() != Some(libc::EOPNOTSUPP)
+        {
+            warn!("ZN: lsetxattr {} failed: {}", path.display(), err);
+        }
+    }
+}
+
+fn create_staged_library_fd(so_path: &Path, slot_idx: usize) -> Result<OwnedFd> {
+    let tmp = TMP_PATH
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("TMP_PATH not initialized"))?;
+    let dir = PathBuf::from(tmp).join("zn_libs");
+    fs::create_dir_all(&dir)?;
+    if let Ok(c_dir) = CString::new(dir.to_string_lossy().as_bytes()) {
+        unsafe { libc::chmod(c_dir.as_ptr(), 0o555) };
+    }
+    set_system_file_xattr(&dir);
+
+    let file_name = so_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("module.so");
+    let dst = dir.join(format!("{}_{}", slot_idx, file_name));
+    let staging = dir.join(format!("{}_{}.new", slot_idx, file_name));
+
+    fs::copy(so_path, &staging)?;
+    if let Ok(c_staging) = CString::new(staging.to_string_lossy().as_bytes()) {
+        unsafe { libc::chmod(c_staging.as_ptr(), 0o644) };
+    }
+    set_system_file_xattr(&staging);
+    fs::rename(&staging, &dst)?;
+    // Re-apply context after rename for filesystems that evaluate parent rules on link/rename.
+    set_system_file_xattr(&dst);
+
+    let file = fs::File::open(&dst)?;
+    Ok(OwnedFd::from(file))
+}
+
+fn scan_zn_modules_for_target(
+    process_name: &str,
+    process_path: &str,
+    use_memfd: bool,
+) -> Result<Vec<ZnPlanModule>> {
     let mut results = Vec::new();
     let dir = match fs::read_dir(constants::PATH_MODULES_DIR) {
         Ok(d) => d,
@@ -1265,7 +1332,13 @@ fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<
         }
     };
 
+    let canon_proc = if process_path.is_empty() {
+        None
+    } else {
+        fs::canonicalize(process_path).ok()
+    };
     let mut seen_libs = std::collections::HashSet::new();
+    let mut staged_idx = 0usize;
 
     for entry in dir.flatten() {
         let mod_dir = entry.path();
@@ -1300,6 +1373,13 @@ fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<
                 }
             } else if let Some(target_path) = first.strip_prefix("path=") {
                 process_path == target_path
+                    || fs::canonicalize(target_path)
+                        .ok()
+                        .map(|canon_target| {
+                            canon_target.to_string_lossy() == process_path
+                                || canon_proc.as_ref() == Some(&canon_target)
+                        })
+                        .unwrap_or(false)
             } else {
                 false
             };
@@ -1348,11 +1428,19 @@ fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<
                 continue;
             }
 
-            match create_library_fd(&canonical_lib, ZN_MODULE_MEMFD_NAME) {
+            let fd_res = if use_memfd {
+                create_library_fd(&canonical_lib, ZN_MODULE_MEMFD_NAME)
+            } else {
+                let idx = staged_idx;
+                staged_idx += 1;
+                create_staged_library_fd(&canonical_lib, idx)
+            };
+
+            match fd_res {
                 Ok(lib_fd) => {
                     info!(
-                        "ZN: prepared module `{}` for {} (companion={})",
-                        lib_path_str, process_name, companion
+                        "ZN: prepared module `{}` for {} (companion={}, memfd={})",
+                        lib_path_str, process_name, companion, use_memfd
                     );
                     seen_libs.insert(lib_path_str.clone());
                     results.push(ZnPlanModule {
@@ -1362,7 +1450,7 @@ fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<
                     });
                 }
                 Err(e) => {
-                    warn!("Failed to create memfd for ZN module `{}`: {}", lib_path_str, e);
+                    warn!("Failed to prepare FD for ZN module `{}`: {}", lib_path_str, e);
                 }
             }
         }
@@ -1371,12 +1459,19 @@ fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<
     Ok(results)
 }
 
-fn handle_get_zn_plan(stream: &mut UnixStream, _context: &AppContext) -> Result<()> {
+fn handle_get_zn_plan(
+    stream: &mut UnixStream,
+    _context: &AppContext,
+    use_memfd: bool,
+) -> Result<()> {
     let process_name = stream.read_string()?;
     let process_path = stream.read_string()?;
-    debug!("GetZnPlan request for process: name={}, path={}", process_name, process_path);
+    debug!(
+        "GetZnPlan request for process: name={}, path={}, memfd={}",
+        process_name, process_path, use_memfd
+    );
 
-    let matching = scan_zn_modules_for_target(&process_name, &process_path)?;
+    let matching = scan_zn_modules_for_target(&process_name, &process_path, use_memfd)?;
     stream.write_usize(matching.len())?;
 
     for m in matching {
