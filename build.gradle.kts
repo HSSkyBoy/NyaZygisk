@@ -24,7 +24,7 @@ val minKsudVersion by extra(11425)
 val maxKsuVersion by extra(50000)
 val minMagiskVersion by extra(26402)
 val workDirectory by extra("/data/system_de/nyazygisk")
-val updateJson by extra("https://www.nkbe.top/nyazygisk/zygisk.json")
+val updateJson by extra("https://nkbe.top/nyazygisk/zygisk.json")
 
 val androidMinSdkVersion by extra(25)
 val androidTargetSdkVersion by extra(37)

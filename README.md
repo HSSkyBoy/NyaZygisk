@@ -22,7 +22,7 @@ Before NyaZygisk, running both kinds of modules with open-source software meant 
 | HyperOS Runtime API | ✅ | ✅ v1 | ❌ | ❌ | ✅ |
 | Both APIs in one module | ✅ | ✅ | ❌ | ❌ | ❌ |
 
-A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https://www.nkbe.top/posts/zygisk-implementations-compare/).
+A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https://nkbe.top/posts/zygisk-implementations-compare/).
 
 ## Features
 
