@@ -18,7 +18,7 @@ passfd = "0.1"
 procfs = "0.18"
 serde_json = "1.0"
 
-rustix = { git = "https://github.com/JingMatrix/rustix", branch = "main", features = [ "fs", "net", "pipe", "thread" ] }
+rustix = { git = "https://github.com/JingMatrix/rustix", rev = "ad62ff04bc7e762386674048f76c3e95b77b411d", features = ["event", "fs", "net", "pipe", "process", "thread", "time"] }
 
 [profile.dev]
 strip = false
@@ -33,4 +33,4 @@ lto = true
 codegen-units = 1
 
 [patch.crates-io]
-rustix = { git = "https://github.com/JingMatrix/rustix", branch = "main" }
+rustix = { git = "https://github.com/JingMatrix/rustix", rev = "ad62ff04bc7e762386674048f76c3e95b77b411d" }

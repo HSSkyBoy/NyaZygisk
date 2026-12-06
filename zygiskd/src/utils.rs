@@ -12,6 +12,7 @@ use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketType, bind, connect, listen, sendto, socket,
 };
 use rustix::thread as rustix_thread;
+#[cfg(target_os = "android")]
 use std::ffi::{CString, c_char};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -80,6 +81,7 @@ pub fn get_current_attr() -> Result<String> {
 }
 
 /// Retrieves an Android system property value.
+#[cfg(target_os = "android")]
 pub fn get_property(name: &str) -> Result<String> {
     let name = CString::new(name)?;
     let mut buf = vec![0u8; 92]; // PROP_VALUE_MAX
@@ -90,6 +92,44 @@ pub fn get_property(name: &str) -> Result<String> {
     } else {
         Ok(String::new())
     }
+}
+
+/// Non-Android host stub so `cargo build` / integration tests link cleanly on Linux hosts.
+#[cfg(not(target_os = "android"))]
+pub fn get_property(_name: &str) -> Result<String> {
+    Ok(String::new())
+}
+
+/// Atomically writes `data` to `path` via a sibling temporary file and `rename`.
+pub fn atomic_write_file(path: &std::path::Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".{}.tmp.{}", file_name, std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp_path)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(data)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 // --- Unix Socket and IPC Extensions ---
@@ -341,6 +381,7 @@ pub fn recv_fd_cloexec(sockfd: RawFd) -> std::io::Result<OwnedFd> {
 }
 
 // --- FFI for Android System APIs ---
+#[cfg(target_os = "android")]
 unsafe extern "C" {
     fn __system_property_get(name: *const c_char, value: *mut c_char) -> libc::c_int;
     // Other __system_property functions could be declared here if needed.

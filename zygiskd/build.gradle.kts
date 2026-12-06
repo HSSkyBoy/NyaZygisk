@@ -10,6 +10,7 @@ val verCode: Int by rootProject.extra
 val verName: String by rootProject.extra
 val commitHash: String by rootProject.extra
 val androidMinSdkVersion: Int by rootProject.extra
+val workDirectory: String by rootProject.extra
 
 android {
     buildFeatures {
@@ -59,6 +60,7 @@ listOf("Debug", "Release").forEach { variantCap ->
                     environment("MAX_KSU_VERSION", maxKsuVersion.toString())
                     environment("MIN_MAGISK_VERSION", minMagiskVersion.toString())
                     environment("ZKSU_VERSION", "$verName-$verCode-$commitHash-$profileName")
+                    environment("WORK_DIRECTORY", workDirectory)
                     extraEnv.forEach { (k, v) -> environment(k, v) }
                     commandLine(cargoArgs)
                     isIgnoreExitValue = true

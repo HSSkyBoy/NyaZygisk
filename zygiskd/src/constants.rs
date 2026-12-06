@@ -38,6 +38,38 @@ pub const MAX_LOG_LEVEL: LevelFilter = LevelFilter::Info;
 /// or hot install invalidates by renaming the live module directory away.
 pub const PATH_MODULES_DIR: &str = "/data/adb/modules";
 
+/// Default runtime work directory (`/data/system_de/nyazygisk` unless overridden at build time).
+#[allow(dead_code)]
+pub const DEFAULT_WORK_DIR: &str = match option_env!("WORK_DIRECTORY") {
+    Some(v) => v,
+    None => "/data/system_de/nyazygisk",
+};
+
+/// Control socket filename inside the work directory (`<work_dir>/init_monitor`).
+#[allow(dead_code)]
+pub const MONITOR_SOCKET_NAME: &str = "init_monitor";
+/// Exclusive flock filename inside the work directory (`<work_dir>/monitor.lock`).
+#[allow(dead_code)]
+pub const MONITOR_LOCK_NAME: &str = "monitor.lock";
+/// Resident PID 1 lifecycle bridge library filename (`libsys_bridge.so`).
+#[allow(dead_code)]
+pub const BRIDGE_LIB_NAME: &str = "libsys_bridge.so";
+/// Dynamic `zn_modules.txt` target file read by `libsys_bridge.so` (`<work_dir>/init_targets`).
+#[allow(dead_code)]
+pub const INIT_TARGETS_FILE_NAME: &str = "init_targets";
+
+/// Exit codes returned by `zygisk-ptrace{64,32} trace ...`.
+#[allow(dead_code)]
+pub const TRACE_OK: i32 = 0;
+#[allow(dead_code)]
+pub const TRACE_FAILED: i32 = 1;
+#[allow(dead_code)]
+pub const TRACE_MAPPED_ONLY: i32 = 2;
+#[allow(dead_code)]
+pub const TRACE_DEFERRED: i32 = 3;
+#[allow(dead_code)]
+pub const TRACE_ROLLBACK_FAILED: i32 = 4;
+
 // --- IPC Constants ---
 // These are magic numbers used in communication with the controller.
 
@@ -49,6 +81,47 @@ pub const DAEMON_SET_INFO: i32 = 5;
 pub const DAEMON_SET_ERROR_INFO: i32 = 6;
 /// IPC code indicating that the Android system server has started.
 pub const SYSTEM_SERVER_STARTED: i32 = 7;
+
+/// Commands sent over the `init_monitor` UNIX datagram control socket.
+#[allow(dead_code)]
+#[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
+#[repr(i32)]
+pub enum MonitorCommand {
+    Start = 1,
+    Stop = 2,
+    Exit = 3,
+    ZygoteInjected = 4,
+    DaemonSetInfo = 5,
+    DaemonSetErrorInfo = 6,
+    SystemServerStarted = 7,
+    Rearm = 8,
+    /// Legacy `ctl detach` compatibility command.
+    Detach = 9,
+}
+
+/// 1-byte reply returned by `MonitorCommand::Rearm`.
+#[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
+#[repr(u8)]
+pub enum RearmResult {
+    Injecting = 0,
+    AlreadyHooked = 1,
+    NoZygote = 2,
+    Failed = 3,
+    Deferred = 4,
+}
+
+impl RearmResult {
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Injecting => "Injecting",
+            Self::AlreadyHooked => "AlreadyHooked",
+            Self::NoZygote => "NoZygote",
+            Self::Failed => "Failed",
+            Self::Deferred => "Deferred",
+        }
+    }
+}
 
 /// Defines the set of actions that can be requested from the daemon over its main Unix socket.
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]

@@ -513,19 +513,9 @@ fn send_startup_info(modules: &[Module]) -> Result<()> {
                     let disabled = entry.path().join("disable");
                     let remove = entry.path().join("remove");
                     if zn_file.exists() && !disabled.exists() && !remove.exists() {
-                        let mut targets = Vec::new();
-                        let mut has_companion = false;
-                        if let Ok(content) = fs::read_to_string(&zn_file) {
-                            for line in content.lines() {
-                                let parts: Vec<&str> = line.split_whitespace().collect();
-                                if parts.len() >= 2 {
-                                    targets.push(parts[0].to_string());
-                                    if parts.iter().any(|&p| p == "companion") {
-                                        has_companion = true;
-                                    }
-                                }
-                            }
-                        }
+                        let (targets, has_companion) =
+                            crate::zn_config::summarize_module_zn_config(&zn_file)
+                                .unwrap_or_default();
                         module_entries.push(serde_json::json!({
                             "name": name,
                             "type": "next",
@@ -885,49 +875,11 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
     Ok(())
 }
 
-/// Verifies that `canonical_lib` is an active ZN module declared with `companion`
-/// inside `/data/adb/modules/*/zn_modules.txt`. Prevents arbitrary `.so` loading as root.
 fn is_allowed_zn_companion(canonical_lib: &Path) -> bool {
-    let Ok(dir) = fs::read_dir(constants::PATH_MODULES_DIR) else {
-        return false;
-    };
-    for entry in dir.flatten() {
-        let mod_dir = entry.path();
-        if mod_dir.join("disable").exists() || mod_dir.join("remove").exists() {
-            continue;
-        }
-        let zn_file = mod_dir.join("zn_modules.txt");
-        let Ok(content) = fs::read_to_string(&zn_file) else {
-            continue;
-        };
-        let Ok(canonical_mod) = fs::canonicalize(&mod_dir) else {
-            continue;
-        };
-        if !canonical_lib.starts_with(&canonical_mod) || canonical_lib == canonical_mod {
-            continue;
-        }
-        for line in content.lines() {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.len() < 3 {
-                continue;
-            }
-            if !tokens[1..tokens.len() - 1].contains(&"companion") {
-                continue;
-            }
-            let lib_subpath = tokens.last().unwrap();
-            let candidate = if lib_subpath.starts_with('/') {
-                PathBuf::from(lib_subpath)
-            } else {
-                mod_dir.join(lib_subpath)
-            };
-            if let Ok(resolved) = fs::canonicalize(&candidate) {
-                if resolved == canonical_lib {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    crate::zn_config::is_allowed_zn_companion_in(
+        Path::new(constants::PATH_MODULES_DIR),
+        canonical_lib,
+    )
 }
 
 /// Forwards `client_fd` to the ZN companion process for `canonical_lib`, spawning (or
@@ -1324,134 +1276,54 @@ fn scan_zn_modules_for_target(
     use_memfd: bool,
 ) -> Result<Vec<ZnPlanModule>> {
     let mut results = Vec::new();
-    let dir = match fs::read_dir(constants::PATH_MODULES_DIR) {
-        Ok(d) => d,
-        Err(e) => {
-            warn!("Failed to read modules directory for ZN: {}", e);
-            return Ok(results);
-        }
-    };
-
-    let canon_proc = if process_path.is_empty() {
-        None
-    } else {
-        fs::canonicalize(process_path).ok()
-    };
+    let specs = crate::zn_config::scan_matching_zn_specs_in(
+        Path::new(constants::PATH_MODULES_DIR),
+        process_name,
+        process_path,
+    );
     let mut seen_libs = std::collections::HashSet::new();
     let mut staged_idx = 0usize;
 
-    for entry in dir.flatten() {
-        let mod_dir = entry.path();
-        let disabled = mod_dir.join("disable");
-        let remove = mod_dir.join("remove");
-        let zn_file = mod_dir.join("zn_modules.txt");
+    for spec in specs {
+        let canonical_lib = spec.canonical_lib;
+        let companion = spec.companion;
 
-        if !zn_file.exists() || disabled.exists() || remove.exists() {
+        if !is_elf_matching_arch(&canonical_lib) {
+            trace!(
+                "Skipping ZN module lib `{}`: architecture mismatch",
+                canonical_lib.display()
+            );
             continue;
         }
 
-        let content = match fs::read_to_string(&zn_file) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("Failed to read {}: {}", zn_file.display(), e);
-                continue;
-            }
+        let lib_path_str = canonical_lib.to_string_lossy().into_owned();
+        if seen_libs.contains(&lib_path_str) {
+            continue;
+        }
+
+        let fd_res = if use_memfd {
+            create_library_fd(&canonical_lib, ZN_MODULE_MEMFD_NAME)
+        } else {
+            let idx = staged_idx;
+            staged_idx += 1;
+            create_staged_library_fd(&canonical_lib, idx)
         };
 
-        for line in content.lines() {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.len() < 2 {
-                continue;
-            }
-
-            let first = tokens[0];
-            let target_matches = if let Some(target_name) = first.strip_prefix("name=") {
-                if target_name == "zygote" || target_name == "zygote64" || target_name == "zygote32" {
-                    process_name.contains("zygote") || process_name.contains("app_process")
-                } else {
-                    process_name == target_name
-                }
-            } else if let Some(target_path) = first.strip_prefix("path=") {
-                process_path == target_path
-                    || fs::canonicalize(target_path)
-                        .ok()
-                        .map(|canon_target| {
-                            canon_target.to_string_lossy() == process_path
-                                || canon_proc.as_ref() == Some(&canon_target)
-                        })
-                        .unwrap_or(false)
-            } else {
-                false
-            };
-
-            if !target_matches {
-                continue;
-            }
-
-            let companion = tokens[1..tokens.len() - 1].contains(&"companion");
-            let lib_subpath = tokens.last().unwrap();
-
-            let candidate = if lib_subpath.starts_with('/') {
-                PathBuf::from(lib_subpath)
-            } else {
-                mod_dir.join(lib_subpath)
-            };
-
-            let canonical_mod = match fs::canonicalize(&mod_dir) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let canonical_lib = match fs::canonicalize(&candidate) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            if !canonical_lib.starts_with(&canonical_mod) || canonical_lib == canonical_mod {
-                warn!(
-                    "ZN module lib `{}` is outside module dir `{}`",
-                    canonical_lib.display(),
-                    canonical_mod.display()
+        match fd_res {
+            Ok(lib_fd) => {
+                info!(
+                    "ZN: prepared module `{}` for {} (companion={}, memfd={})",
+                    lib_path_str, process_name, companion, use_memfd
                 );
-                continue;
+                seen_libs.insert(lib_path_str.clone());
+                results.push(ZnPlanModule {
+                    lib_path: lib_path_str,
+                    companion,
+                    lib_fd,
+                });
             }
-
-            if !is_elf_matching_arch(&canonical_lib) {
-                trace!(
-                    "Skipping ZN module lib `{}`: architecture mismatch",
-                    canonical_lib.display()
-                );
-                continue;
-            }
-
-            let lib_path_str = canonical_lib.to_string_lossy().into_owned();
-            if seen_libs.contains(&lib_path_str) {
-                continue;
-            }
-
-            let fd_res = if use_memfd {
-                create_library_fd(&canonical_lib, ZN_MODULE_MEMFD_NAME)
-            } else {
-                let idx = staged_idx;
-                staged_idx += 1;
-                create_staged_library_fd(&canonical_lib, idx)
-            };
-
-            match fd_res {
-                Ok(lib_fd) => {
-                    info!(
-                        "ZN: prepared module `{}` for {} (companion={}, memfd={})",
-                        lib_path_str, process_name, companion, use_memfd
-                    );
-                    seen_libs.insert(lib_path_str.clone());
-                    results.push(ZnPlanModule {
-                        lib_path: lib_path_str,
-                        companion,
-                        lib_fd,
-                    });
-                }
-                Err(e) => {
-                    warn!("Failed to prepare FD for ZN module `{}`: {}", lib_path_str, e);
-                }
+            Err(e) => {
+                warn!("Failed to prepare FD for ZN module `{}`: {}", lib_path_str, e);
             }
         }
     }

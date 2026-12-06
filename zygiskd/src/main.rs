@@ -77,10 +77,13 @@ mod companion;
 mod constants;
 mod dl;
 mod exclude;
+mod monitor;
 mod mount;
 mod root_impl;
 mod utils;
 mod zn_companion;
+#[allow(dead_code)]
+mod zn_config;
 mod zygiskd;
 
 use crate::constants::ZKSU_VERSION;
