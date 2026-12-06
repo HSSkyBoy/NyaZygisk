@@ -76,7 +76,6 @@ pub const DAEMON_SET_ERROR_INFO: i32 = 6;
 pub const SYSTEM_SERVER_STARTED: i32 = 7;
 
 /// Commands sent over the `init_monitor` UNIX datagram control socket.
-#[allow(dead_code)]
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
 #[repr(i32)]
 pub enum MonitorCommand {
@@ -88,8 +87,6 @@ pub enum MonitorCommand {
     DaemonSetErrorInfo = 6,
     SystemServerStarted = 7,
     Rearm = 8,
-    /// Legacy `ctl detach` compatibility command.
-    Detach = 9,
 }
 
 /// 1-byte reply returned by `MonitorCommand::Rearm`.

@@ -231,10 +231,10 @@ pub fn send_rearm_command(work_dir: &Path, quiet: bool) -> Option<RearmResult> {
     None
 }
 
-/// Entry point for `ctl <start|stop|detach|exit|rearm|wait>`.
+/// Entry point for `ctl <start|stop|exit|rearm|wait>`.
 pub fn handle_ctl(work_dir: &Path, action: Option<&str>) -> i32 {
     let Some(act) = action else {
-        eprintln!("error: ctl command requires an action (start|stop|detach|exit|rearm|wait)");
+        eprintln!("error: ctl command requires an action (start|stop|exit|rearm|wait)");
         return 1;
     };
 
@@ -253,7 +253,6 @@ pub fn handle_ctl(work_dir: &Path, action: Option<&str>) -> i32 {
     let cmd = match act {
         "start" => MonitorCommand::Start,
         "stop" => MonitorCommand::Stop,
-        "detach" => MonitorCommand::Detach,
         "exit" => MonitorCommand::Exit,
         _ => {
             eprintln!("error: unknown ctl action: '{act}'");

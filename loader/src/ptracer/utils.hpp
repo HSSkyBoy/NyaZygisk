@@ -122,9 +122,6 @@ inline const char *sigabbrev_np(int sig) {
 std::string get_program(int pid);
 void *find_module_return_addr(const std::vector<MapInfo> &info, std::string_view suffix);
 
-/// \brief Returns the module directory, resolved once from /proc/self/exe.
-const std::string &get_module_dir();
-
 /// \brief Reads /proc/<pid>/comm, without the trailing newline.
 std::string get_comm(pid_t pid);
 

@@ -8,8 +8,6 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <string>
 #include <string_view>
 #include <vector>
 
@@ -49,26 +47,8 @@ void print_usage(const char *tool_name) {
     fprintf(stderr, "NyaZygisk Tracer %s\n", ZKSU_VERSION);
     fprintf(stderr,
             "usage: %s trace <pid> [--spawn | --standalone | --recover | --system_server | "
-            "--init-agent | --zn-other] | monitor | ctl <start|stop|detach|exit|rearm|wait> | "
-            "stage <post-fs-data|post-mount|service|hotinstall|late-load|soft-reboot> | status | "
-            "version\n",
+            "--init-agent | --zn-other] | version\n",
             tool_name);
-}
-
-[[noreturn]] void forward_to_zygiskd(int argc, char **argv) {
-    const std::string target =
-        get_module_dir() + (sizeof(void *) == 8 ? "/bin/zygiskd64" : "/bin/zygiskd32");
-    std::vector<char *> exec_argv;
-    exec_argv.reserve(static_cast<size_t>(argc) + 1);
-    exec_argv.push_back(const_cast<char *>(target.c_str()));
-    for (int i = 1; i < argc; ++i) {
-        exec_argv.push_back(argv[i]);
-    }
-    exec_argv.push_back(nullptr);
-
-    execv(target.c_str(), exec_argv.data());
-    fprintf(stderr, "error: failed to exec %s: %s\n", target.c_str(), strerror(errno));
-    _exit(127);
 }
 
 int handle_trace(int argc, char **argv) {
@@ -207,10 +187,6 @@ int main(int argc, char **argv) {
     if (command == "version"sv) {
         printf("NyaZygisk Tracer %s\n", ZKSU_VERSION);
         return EXIT_SUCCESS;
-    }
-    if (command == "monitor"sv || command == "ctl"sv || command == "stage"sv ||
-        command == "status"sv) {
-        forward_to_zygiskd(argc, argv);
     }
 
     fprintf(stderr, "error: unknown command '%s'\n", argv[sub_idx]);

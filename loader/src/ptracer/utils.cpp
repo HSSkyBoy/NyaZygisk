@@ -733,30 +733,6 @@ std::string get_program(int pid) {
 }
 
 /**
- * @brief Returns the module directory, resolved once from /proc/self/exe
- *        ($MODDIR/bin/zygisk-ptrace64 -> $MODDIR).
- */
-const std::string &get_module_dir() {
-    static const std::string dir = [] {
-        char exe_path[PATH_MAX];
-        auto len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-        if (len == -1) {
-            PLOGE("readlink /proc/self/exe");
-            return std::string(".");
-        }
-        exe_path[len] = '\0';
-        constexpr char kDeletedSuffix[] = " (deleted)";
-        constexpr size_t kDeletedLen = sizeof(kDeletedSuffix) - 1;
-        if (static_cast<size_t>(len) > kDeletedLen &&
-            memcmp(exe_path + len - kDeletedLen, kDeletedSuffix, kDeletedLen) == 0) {
-            exe_path[len - kDeletedLen] = '\0';
-        }
-        return std::string(dirname(dirname(exe_path)));
-    }();
-    return dir;
-}
-
-/**
  * @brief Reads /proc/[pid]/comm, without the trailing newline.
  */
 std::string get_comm(pid_t pid) {

@@ -67,8 +67,8 @@ pub fn run_monitor(work_dir: &Path) -> i32 {
     println!("starting monitor mode...");
     log::info!("NyaZygisk {}", ZKSU_VERSION);
 
-    // Cross-version guard: older C++ monitors (v2.6) did not use `monitor.lock`, so check
-    // whether `<work_dir>/init_monitor` already has an active listener before touching files.
+    // Fast non-destructive pre-check before touching `module.prop`, while `init_monitor.lock`
+    // serializes concurrent monitor startups.
     if ctl::monitor_is_running(work_dir) {
         log::info!("another monitor already owns the control socket, exiting");
         return 0;
@@ -960,7 +960,6 @@ impl AppMonitor {
                     match cmd {
                         MonitorCommand::Start => self.request_start(),
                         MonitorCommand::Stop => self.request_stop("user requested"),
-                        MonitorCommand::Detach => self.request_stop("detached after boot"),
                         MonitorCommand::Exit => self.request_exit(),
                         MonitorCommand::Rearm => {
                             let res = self.request_rearm();
