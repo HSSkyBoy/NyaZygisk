@@ -75,6 +75,7 @@
 
 mod companion;
 mod constants;
+mod ctl;
 mod dl;
 mod exclude;
 mod monitor;
@@ -82,13 +83,13 @@ mod mount;
 mod root_impl;
 mod utils;
 mod zn_companion;
-#[allow(dead_code)]
 mod zn_config;
 mod zygiskd;
 
-use crate::constants::ZKSU_VERSION;
+use crate::constants::{DEFAULT_WORK_DIR, ZKSU_VERSION};
 use anyhow::Context;
 use log::error;
+use std::path::Path;
 
 /// Initializes the Android logger with a specific tag.
 fn init_android_logger(tag: &str) {
@@ -99,12 +100,67 @@ fn init_android_logger(tag: &str) {
     );
 }
 
+fn select_log_tag<'a>(process_name: &'a str, subcmd: Option<&str>) -> &'a str {
+    match subcmd {
+        Some("monitor") => lp_select!("zygisk-monitor32", "zygisk-monitor64"),
+        Some("ctl" | "status") => "zygisk-ctl",
+        Some("stage") => "zygisk-stage",
+        _ => process_name,
+    }
+}
+
 /// Parses command-line arguments and dispatches to the correct logic.
-fn start() {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
+    let arg0 = args.first().map(String::as_str).unwrap_or("zygiskd");
+    let process_name = arg0.rsplit('/').next().unwrap_or("zygiskd");
+
+    let (workdir_opt, rest): (Option<&str>, &[String]) =
+        if args.get(1).map(String::as_str) == Some("--workdir") {
+            let Some(dir) = args.get(2).map(String::as_str) else {
+                init_android_logger(process_name);
+                error!(
+                    "Usage: zygiskd [--workdir <path>] [monitor | ctl <action> | status | companion <fd> | zn-companion <lib> <fd> | version | root]"
+                );
+                std::process::exit(1);
+            };
+            (Some(dir), args.get(3..).unwrap_or(&[]))
+        } else {
+            (None, args.get(1..).unwrap_or(&[]))
+        };
+
+    let subcmd = rest.first().map(String::as_str);
+    init_android_logger(select_log_tag(process_name, subcmd));
+
+    let effective_workdir = Path::new(workdir_opt.unwrap_or(DEFAULT_WORK_DIR));
+
+    match subcmd {
+        None => {
+            if let Err(e) = main_daemon_entry(workdir_opt) {
+                error!("Zygiskd daemon failed: {:?}", e);
+            }
+        }
+        Some("monitor") => {
+            let code = monitor::run_monitor(effective_workdir);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some("ctl") => {
+            let action = rest.get(1).map(String::as_str);
+            let code = ctl::handle_ctl(effective_workdir, action);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some("status") => {
+            let code = ctl::handle_status(effective_workdir);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Some("companion") => {
-            if let Some(fd_str) = args.get(2) {
+            if let Some(fd_str) = rest.get(1) {
                 if let Ok(fd) = fd_str.parse() {
                     companion::entry(fd);
                 } else {
@@ -114,42 +170,22 @@ fn start() {
                 error!("Companion: Missing file descriptor argument.");
             }
         }
-        Some("zn-companion") => {
-            match (args.get(2), args.get(3)) {
-                (Some(lib_path), Some(fd_str)) => {
-                    if let Ok(fd) = fd_str.parse() {
-                        zn_companion::entry(lib_path, fd);
-                    } else {
-                        error!("ZN companion: Invalid file descriptor provided.");
-                    }
+        Some("zn-companion") => match (rest.get(1), rest.get(2)) {
+            (Some(lib_path), Some(fd_str)) => {
+                if let Ok(fd) = fd_str.parse() {
+                    zn_companion::entry(lib_path, fd);
+                } else {
+                    error!("ZN companion: Invalid file descriptor provided.");
                 }
-                _ => error!("ZN companion: Missing lib_path or fd argument."),
             }
-        }
+            _ => error!("ZN companion: Missing lib_path or fd argument."),
+        },
         Some("version") => {
             println!("NyaZygisk daemon {}", ZKSU_VERSION);
         }
         Some("root") => {
             root_impl::setup();
             println!("Detected root implementation: {:?}", root_impl::get());
-        }
-        None => {
-            if let Err(e) = main_daemon_entry(None) {
-                error!("Zygiskd daemon failed: {:?}", e);
-            }
-        }
-        Some("--workdir") => {
-            match args.get(2).map(String::as_str) {
-                Some(workdir) if args.len() == 3 => {
-                    if let Err(e) = main_daemon_entry(Some(workdir)) {
-                        error!("Zygiskd daemon failed: {:?}", e);
-                    }
-                }
-                _ => {
-                    error!("Usage: zygiskd [--workdir <path> | companion <fd> | zn-companion <lib> <fd> | version | root]");
-                    std::process::exit(1);
-                }
-            }
         }
         Some(unknown) => {
             error!("Unknown argument '{}'", unknown);
@@ -183,13 +219,4 @@ fn main_daemon_entry(tmp_path: Option<&str>) -> anyhow::Result<()> {
     // performing the same work independently before our namespace policy runs.
     root_impl::take_over_umount();
     zygiskd::main(tmp_path, self_exe)
-}
-
-fn main() {
-    // Use the binary name as the log tag.
-    let arg0 = std::env::args().next().unwrap_or_default();
-    let process_name = arg0.split('/').last().unwrap_or("zygiskd");
-    init_android_logger(process_name);
-
-    start();
 }

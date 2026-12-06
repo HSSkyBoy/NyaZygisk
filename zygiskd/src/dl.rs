@@ -38,6 +38,7 @@ pub struct AndroidDlextinfo {
 }
 
 // --- FFI Function Declarations ---
+#[cfg(target_os = "android")]
 unsafe extern "C" {
     /// The extended `dlopen` function on Android that accepts an `AndroidDlextinfo` struct.
     pub fn android_dlopen_ext(
@@ -45,6 +46,15 @@ unsafe extern "C" {
         flags: libc::c_int,
         extinfo: *const AndroidDlextinfo,
     ) -> *mut c_void;
+}
+
+#[cfg(not(target_os = "android"))]
+pub unsafe fn android_dlopen_ext(
+    filename: *const c_char,
+    flags: libc::c_int,
+    _extinfo: *const AndroidDlextinfo,
+) -> *mut c_void {
+    unsafe { libc::dlopen(filename, flags) }
 }
 
 /// The function signature for `android_create_namespace`, which is not publicly exported

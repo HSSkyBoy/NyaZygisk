@@ -1,0 +1,689 @@
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+//! Single-threaded `signalfd` + `ptrace` state machine for `init`, `stub_zygote`, pre-exec
+//! candidates, and child injector reaping.
+
+use crate::monitor::abi::ZygoteAbiManager;
+use crate::monitor::proc_utils::{
+    get_clean_program, get_program, get_tracer_pid, is_zygote_cmdline, matches_elf_bitness,
+    parse_wait_status, sig_name, spawn_tracer_process,
+};
+use crate::monitor::status::MonitorTracingState;
+use crate::zn_config::{self, ZnTargetRule};
+use rustix::fd::{BorrowedFd, FromRawFd, OwnedFd};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::mem::size_of;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+// Linux/Android ptrace request numbers (`libc` on Android omits SEIZE/INTERRUPT/LISTEN).
+pub const PTRACE_CONT: i32 = 7;
+pub const PTRACE_DETACH: i32 = 17;
+pub const PTRACE_SETOPTIONS: i32 = 0x4200;
+pub const PTRACE_GETEVENTMSG: i32 = 0x4201;
+pub const PTRACE_SEIZE: i32 = 0x4206;
+#[allow(dead_code)]
+pub const PTRACE_INTERRUPT: i32 = 0x4207;
+#[allow(dead_code)]
+pub const PTRACE_LISTEN: i32 = 0x4208;
+
+pub const PTRACE_O_TRACEFORK: usize = 1 << 1;
+pub const PTRACE_O_TRACEEXEC: usize = 1 << 4;
+
+pub const PTRACE_EVENT_FORK: i32 = 1;
+pub const PTRACE_EVENT_EXEC: i32 = 4;
+pub const PTRACE_EVENT_STOP: i32 = 128;
+
+#[inline]
+pub fn sys_ptrace(req: i32, pid: i32, addr: usize, data: usize) -> io::Result<libc::c_long> {
+    // SAFETY: `req as _` adapts to `c_int` (Android bionic) and `c_uint` (`linux-gnu`);
+    // variadic arguments are passed with explicit `pid_t` and pointer width.
+    let ret = unsafe {
+        libc::ptrace(
+            req as _,
+            pid as libc::pid_t,
+            addr as *mut libc::c_void,
+            data as *mut libc::c_void,
+        )
+    };
+    if ret == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
+}
+
+#[inline]
+pub fn wptevent(status: i32) -> i32 {
+    (status >> 16) & 0xffff
+}
+
+#[inline]
+pub fn stopped_with(status: i32, sig: i32, event: i32) -> bool {
+    libc::WIFSTOPPED(status) && ((status >> 8) == (sig | (event << 8)))
+}
+
+/// Blocks `SIGCHLD` on the current (only) monitor thread via `pthread_sigmask` and opens a
+/// non-blocking `signalfd` to receive child and ptrace notifications in `epoll`.
+pub fn block_sigchld_and_open_signalfd() -> io::Result<OwnedFd> {
+    // SAFETY: Single-threaded monitor setup; `sigset_t` initialized via `sigemptyset`.
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut mask) == -1 || libc::sigaddset(&mut mask, libc::SIGCHLD) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// Drains all queued `signalfd_siginfo` records from `signal_fd`, returning `true` if at least
+/// one `SIGCHLD` notification was read.
+pub fn drain_signalfd(signal_fd: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut saw_sigchld = false;
+    let raw_fd = rustix::fd::AsRawFd::as_raw_fd(&signal_fd);
+    loop {
+        let mut fdsi: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+        // SAFETY: Reading exact `signalfd_siginfo` struct from valid `signalfd`.
+        let n = unsafe {
+            libc::read(
+                raw_fd,
+                (&raw mut fdsi).cast::<libc::c_void>(),
+                size_of::<libc::signalfd_siginfo>(),
+            )
+        };
+        if n == -1 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => break,
+                _ => return Err(err),
+            }
+        }
+        if n as usize == size_of::<libc::signalfd_siginfo>()
+            && fdsi.ssi_signo == libc::SIGCHLD as u32
+        {
+            saw_sigchld = true;
+        }
+    }
+    Ok(saw_sigchld)
+}
+
+/// Seizes PID 1 with `PTRACE_O_TRACEFORK`, retrying briefly on `EPERM` in case a previous
+/// monitor's ptrace detachment is still tearing down in the kernel.
+pub fn seize_init_for_ptrace() -> bool {
+    if get_tracer_pid(1) > 0 {
+        return false;
+    }
+    for _attempt in 0..20 {
+        match sys_ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) {
+            Ok(_) => return true,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CandidateStepEffects {
+    pub request_stop: Option<&'static str>,
+    pub schedule_recovery: bool,
+    pub status_changed: bool,
+}
+
+pub struct PtraceBus {
+    pub init_injector: Option<i32>,
+    pub zygote_injectors: BTreeMap<i32, i32>,
+    pub aux_injectors: BTreeSet<i32>,
+    pub candidates: BTreeSet<i32>,
+    pub stub_processes: BTreeSet<i32>,
+    deadlines: BTreeMap<i32, Instant>,
+    detaching: BTreeSet<i32>,
+}
+
+impl PtraceBus {
+    pub fn new() -> Self {
+        Self {
+            init_injector: None,
+            zygote_injectors: BTreeMap::new(),
+            aux_injectors: BTreeSet::new(),
+            candidates: BTreeSet::new(),
+            stub_processes: BTreeSet::new(),
+            deadlines: BTreeMap::new(),
+            detaching: BTreeSet::new(),
+        }
+    }
+
+    pub fn interrupt_all(&self) {
+        let _ = sys_ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+        self.interrupt_candidates_and_stubs();
+    }
+
+    pub fn interrupt_candidates_and_stubs(&self) {
+        for &stub_pid in &self.stub_processes {
+            let _ = sys_ptrace(PTRACE_INTERRUPT, stub_pid, 0, 0);
+        }
+        for &cand_pid in &self.candidates {
+            let _ = sys_ptrace(PTRACE_INTERRUPT, cand_pid, 0, 0);
+        }
+    }
+
+    pub fn adopt_exec_child(&mut self, pid: i32, tracing_state: MonitorTracingState) -> bool {
+        if pid <= 1 || tracing_state != MonitorTracingState::Tracing {
+            return false;
+        }
+        if self.candidates.contains(&pid) || self.stub_processes.contains(&pid) {
+            return true;
+        }
+        if let Err(e) = sys_ptrace(PTRACE_SEIZE, pid, 0, PTRACE_O_TRACEEXEC) {
+            log::error!("init event seize pid {}: {}", pid, e);
+            return false;
+        }
+        self.candidates.insert(pid);
+        self.deadlines
+            .insert(pid, Instant::now() + Duration::from_secs(2));
+        if get_clean_program(pid) != get_clean_program(1)
+            && sys_ptrace(PTRACE_INTERRUPT, pid, 0, 0).is_ok()
+        {
+            self.detaching.insert(pid);
+        }
+        true
+    }
+
+    pub fn sweep_candidates(&mut self, now: Instant) {
+        let expired: Vec<i32> = self
+            .deadlines
+            .iter()
+            .filter_map(|(&pid, &dl)| (now >= dl).then_some(pid))
+            .collect();
+        for pid in expired {
+            match sys_ptrace(PTRACE_INTERRUPT, pid, 0, 0) {
+                Ok(_) => {
+                    self.detaching.insert(pid);
+                    self.deadlines.remove(&pid);
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                    self.candidates.remove(&pid);
+                    self.deadlines.remove(&pid);
+                }
+                Err(_) => {
+                    // Keep deadline so the next 200ms sweep retries.
+                }
+            }
+        }
+    }
+
+    /// Handles events from PID 1 (in `Ptrace` mode) or promoted `stub_zygote` parents.
+    /// Returns `true` if PID 1 was detached during a stop transition.
+    pub fn handle_parent_event(
+        &mut self,
+        pid: i32,
+        status: i32,
+        tracing_state: MonitorTracingState,
+    ) -> bool {
+        if stopped_with(status, libc::SIGTRAP, PTRACE_EVENT_FORK) {
+            let mut child_pid: libc::c_ulong = 0;
+            if sys_ptrace(
+                PTRACE_GETEVENTMSG,
+                pid,
+                0,
+                (&raw mut child_pid) as usize,
+            )
+            .is_ok()
+            {
+                log::trace!("parent {} forked {}", pid, child_pid);
+            } else {
+                log::error!("geteventmsg failed on parent {}", pid);
+            }
+        } else if stopped_with(status, libc::SIGTRAP, PTRACE_EVENT_STOP)
+            && tracing_state != MonitorTracingState::Tracing
+        {
+            if pid == 1 {
+                log::info!("init process safely paused, detaching");
+                if let Err(e) = sys_ptrace(PTRACE_DETACH, 1, 0, 0) {
+                    log::error!("detach init failed: {}", e);
+                }
+                return true;
+            }
+            log::info!("detaching stub process {} on monitor stop", pid);
+            if let Err(e) = sys_ptrace(PTRACE_DETACH, pid, 0, 0) {
+                log::error!("detach stub {} failed: {}", pid, e);
+            }
+            self.stub_processes.remove(&pid);
+            return false;
+        } else if pid != 1 && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            log::info!("stub process {} exited (status: {})", pid, status);
+            self.stub_processes.remove(&pid);
+            return false;
+        }
+
+        if libc::WIFSTOPPED(status) {
+            let mut forward_sig = 0usize;
+            if wptevent(status) == 0 {
+                let sig = libc::WSTOPSIG(status);
+                if matches!(
+                    sig,
+                    libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU
+                ) {
+                    log::warn!(
+                        "suppressing stop signal {} ({}) sent to parent {}",
+                        sig_name(sig),
+                        sig,
+                        pid
+                    );
+                } else if pid != 1 && sig == libc::SIGCHLD {
+                    log::trace!(
+                        "shielding stub process {} from SIGCHLD to prevent native crash",
+                        pid
+                    );
+                } else {
+                    log::warn!(
+                        "passing signal {} ({}) through to parent {}",
+                        sig_name(sig),
+                        sig,
+                        pid
+                    );
+                    forward_sig = sig as usize;
+                }
+            }
+
+            if tracing_state != MonitorTracingState::Tracing {
+                if pid == 1 {
+                    log::info!("detaching init on stop");
+                    if let Err(e) = sys_ptrace(PTRACE_DETACH, 1, 0, forward_sig) {
+                        log::error!("detach init failed: {}", e);
+                    }
+                    return true;
+                }
+                log::info!("detaching stub process {} on stop", pid);
+                if let Err(e) = sys_ptrace(PTRACE_DETACH, pid, 0, forward_sig) {
+                    log::error!("detach stub {} failed: {}", pid, e);
+                }
+                self.stub_processes.remove(&pid);
+                return false;
+            }
+
+            let _ = sys_ptrace(PTRACE_CONT, pid, 0, forward_sig);
+        }
+        false
+    }
+
+    pub fn handle_new_process(
+        &mut self,
+        pid: i32,
+        status: i32,
+        tracing_state: MonitorTracingState,
+    ) {
+        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            log::trace!(
+                "ignoring already-exited unknown process {} ({})",
+                pid,
+                parse_wait_status(status)
+            );
+            return;
+        }
+
+        let mut resume_sig = 0usize;
+        if libc::WIFSTOPPED(status) && wptevent(status) == 0 {
+            let sig = libc::WSTOPSIG(status);
+            if sig != libc::SIGSTOP && sig != libc::SIGTRAP {
+                resume_sig = sig as usize;
+            }
+        }
+
+        if tracing_state != MonitorTracingState::Tracing {
+            if libc::WIFSTOPPED(status) {
+                let _ = sys_ptrace(PTRACE_DETACH, pid, 0, resume_sig);
+            }
+            return;
+        }
+
+        log::trace!("new process {} discovered and attached", pid);
+        self.candidates.insert(pid);
+        self.deadlines
+            .insert(pid, Instant::now() + Duration::from_secs(2));
+
+        if let Err(e) = sys_ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEEXEC) {
+            log::error!("set PTRACE_O_TRACEEXEC on new process {}: {}", pid, e);
+        }
+        let _ = sys_ptrace(PTRACE_CONT, pid, 0, resume_sig);
+    }
+
+    fn handle_late_exec(
+        &mut self,
+        pid: i32,
+        status: i32,
+        abi_program_path: &str,
+    ) -> (bool, bool) {
+        if !libc::WIFSTOPPED(status) {
+            return (false, false);
+        }
+        let clean_prog = get_clean_program(pid);
+        if clean_prog.contains("stub_zygote") {
+            self.stub_processes.insert(pid);
+            if sys_ptrace(
+                PTRACE_SETOPTIONS,
+                pid,
+                0,
+                PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC,
+            )
+            .is_ok()
+                && sys_ptrace(PTRACE_CONT, pid, 0, 0).is_ok()
+            {
+                return (true, false);
+            }
+            self.stub_processes.remove(&pid);
+        } else if clean_prog == abi_program_path && is_zygote_cmdline(pid) {
+            return (false, true);
+        }
+        (false, false)
+    }
+
+    pub fn handle_traced_process(
+        &mut self,
+        pid: i32,
+        status: i32,
+        tracing_state: MonitorTracingState,
+        abi: &mut ZygoteAbiManager,
+        zn_rules: &[ZnTargetRule],
+    ) -> CandidateStepEffects {
+        let mut effects = CandidateStepEffects::default();
+
+        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            self.candidates.remove(&pid);
+            self.deadlines.remove(&pid);
+            self.detaching.remove(&pid);
+            return effects;
+        }
+
+        let exec_event = stopped_with(status, libc::SIGTRAP, PTRACE_EVENT_EXEC);
+        if tracing_state != MonitorTracingState::Tracing
+            || (self.detaching.remove(&pid) && !exec_event)
+        {
+            let (promoted, missed_zygote) = if tracing_state == MonitorTracingState::Tracing {
+                self.handle_late_exec(pid, status, abi.program_path)
+            } else {
+                (false, false)
+            };
+            if missed_zygote {
+                effects.schedule_recovery = true;
+            }
+            self.candidates.remove(&pid);
+            self.deadlines.remove(&pid);
+            self.detaching.remove(&pid);
+            if !promoted && libc::WIFSTOPPED(status) {
+                let mut resume_sig = 0usize;
+                if wptevent(status) == 0 {
+                    let sig = libc::WSTOPSIG(status);
+                    if sig != libc::SIGSTOP && sig != libc::SIGTRAP {
+                        resume_sig = sig as usize;
+                    }
+                }
+                let _ = sys_ptrace(PTRACE_DETACH, pid, 0, resume_sig);
+            }
+            return effects;
+        }
+
+        let mut keep_attached = false;
+
+        if exec_event {
+            self.deadlines.remove(&pid);
+            self.detaching.remove(&pid);
+            keep_attached =
+                self.handle_exec_event(pid, tracing_state, abi, zn_rules, &mut effects);
+        } else if stopped_with(status, libc::SIGTRAP, PTRACE_EVENT_STOP) {
+            log::trace!(
+                "process {} acknowledged auto-attach trap, configuring execve tracking",
+                pid
+            );
+            if let Err(e) = sys_ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEEXEC) {
+                log::error!("set PTRACE_O_TRACEEXEC on process {}: {}", pid, e);
+            }
+            let _ = sys_ptrace(PTRACE_CONT, pid, 0, 0);
+            keep_attached = true;
+        } else if libc::WIFSTOPPED(status) && wptevent(status) == 0 {
+            let sig = libc::WSTOPSIG(status);
+            let forward_sig = if sig == libc::SIGSTOP || sig == libc::SIGTRAP {
+                0usize
+            } else {
+                sig as usize
+            };
+            log::trace!(
+                "forwarding pre-exec signal {} ({}) to traced process {}",
+                sig_name(sig),
+                sig,
+                pid
+            );
+            let _ = sys_ptrace(PTRACE_CONT, pid, 0, forward_sig);
+            keep_attached = true;
+        } else {
+            log::warn!(
+                "traced process {} stopped with unexpected status: {}",
+                pid,
+                parse_wait_status(status)
+            );
+        }
+
+        if keep_attached {
+            if exec_event {
+                self.candidates.remove(&pid);
+                self.deadlines.remove(&pid);
+            }
+            return effects;
+        }
+
+        self.candidates.remove(&pid);
+        self.deadlines.remove(&pid);
+        if libc::WIFSTOPPED(status) {
+            log::trace!("detaching irrelevant process {}", pid);
+            let _ = sys_ptrace(PTRACE_DETACH, pid, 0, 0);
+        }
+        effects
+    }
+
+    fn handle_exec_event(
+        &mut self,
+        pid: i32,
+        tracing_state: MonitorTracingState,
+        abi: &mut ZygoteAbiManager,
+        zn_rules: &[ZnTargetRule],
+        effects: &mut CandidateStepEffects,
+    ) -> bool {
+        let program = get_program(pid);
+        log::trace!("process {} executed program: {}", pid, program);
+        effects.status_changed = true;
+
+        if program.contains("stub_zygote") {
+            log::info!("detected stub zygote at {}, promoting to parent monitor", pid);
+            self.stub_processes.insert(pid);
+            let _ = sys_ptrace(
+                PTRACE_SETOPTIONS,
+                pid,
+                0,
+                PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC,
+            );
+            let _ = sys_ptrace(PTRACE_CONT, pid, 0, 0);
+            return true;
+        }
+
+        if tracing_state != MonitorTracingState::Tracing {
+            log::warn!(
+                "ignoring potential target {} because tracing state is not TRACING",
+                pid
+            );
+            return false;
+        }
+
+        let clean_prog = get_clean_program(pid);
+        let is_zygote = clean_prog == abi.program_path && is_zygote_cmdline(pid);
+        #[cfg(target_pointer_width = "64")]
+        let is_hyos_spawner = clean_prog == "/system_ext/bin/hyos_spawner"
+            || clean_prog.ends_with("/hyos_spawner");
+        #[cfg(target_pointer_width = "32")]
+        let is_hyos_spawner = false;
+
+        let is_zn_other = !is_zygote
+            && !is_hyos_spawner
+            && zn_config::matches_zn_target(zn_rules, &clean_prog)
+            && matches_elf_bitness(pid);
+
+        if !(is_zygote || is_hyos_spawner || is_zn_other) {
+            return false;
+        }
+
+        let tracer_path: PathBuf = if is_hyos_spawner || is_zn_other {
+            let Some(p) = abi.prepare_aux_injection() else {
+                log::error!(
+                    "daemon unavailable, skipping {} {}",
+                    if is_hyos_spawner {
+                        "hyos_spawner"
+                    } else {
+                        "native target"
+                    },
+                    pid
+                );
+                return false;
+            };
+            p.to_path_buf()
+        } else {
+            match abi.check_and_prepare_injection() {
+                Ok(p) => p.to_path_buf(),
+                Err(stop_reason) => {
+                    log::error!(
+                        "failed to prepare injector for zygote {} ({})",
+                        pid,
+                        stop_reason
+                    );
+                    effects.request_stop = Some(stop_reason);
+                    return false;
+                }
+            }
+        };
+
+        let target_label = if is_hyos_spawner {
+            "hyos_spawner"
+        } else if is_zn_other {
+            "zn_target"
+        } else {
+            "zygote"
+        };
+        log::info!(
+            "intercepted {} {} ({}), halting for injector hand-off",
+            target_label,
+            pid,
+            clean_prog
+        );
+
+        // SAFETY: `pid` is currently stopped at `PTRACE_EVENT_EXEC` under our trace.
+        unsafe {
+            libc::kill(pid, libc::SIGSTOP);
+        }
+        let _ = sys_ptrace(PTRACE_CONT, pid, 0, 0);
+
+        let mut halt_status: libc::c_int = 0;
+        loop {
+            // SAFETY: Synchronous wait on the specific tracee `pid` for the `SIGSTOP` we just sent.
+            let waited = unsafe { libc::waitpid(pid, &mut halt_status, libc::__WALL) };
+            if waited == -1 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if stopped_with(halt_status, libc::SIGSTOP, 0) {
+                break;
+            }
+            if libc::WIFEXITED(halt_status) || libc::WIFSIGNALED(halt_status) {
+                break;
+            }
+            if libc::WIFSTOPPED(halt_status) {
+                let mut sig = if wptevent(halt_status) == 0 {
+                    libc::WSTOPSIG(halt_status)
+                } else {
+                    0
+                };
+                if sig == libc::SIGSTOP || sig == libc::SIGTRAP {
+                    sig = 0;
+                }
+                log::trace!(
+                    "forwarding intermediate stop {} while halting target {}",
+                    parse_wait_status(halt_status),
+                    pid
+                );
+                let _ = sys_ptrace(PTRACE_CONT, pid, 0, sig as usize);
+                continue;
+            }
+            break;
+        }
+
+        if stopped_with(halt_status, libc::SIGSTOP, 0) {
+            log::trace!(
+                "target {} halted, detaching monitor to allow injector seize",
+                pid
+            );
+            if let Err(e) = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGSTOP as usize) {
+                log::error!("detach target {}: {}", pid, e);
+            }
+
+            if is_hyos_spawner || is_zn_other {
+                let mode = is_zn_other.then_some("--zn-other");
+                match spawn_tracer_process(&tracer_path, pid, mode, false) {
+                    Ok(child_pid) => {
+                        self.aux_injectors.insert(child_pid);
+                    }
+                    Err(e) => {
+                        log::error!("spawn aux injector for {}: {}", pid, e);
+                        // SAFETY: Target was parked in `SIGSTOP` by us; resume so boot never hangs.
+                        unsafe {
+                            libc::kill(pid, libc::SIGCONT);
+                        }
+                    }
+                }
+            } else {
+                match spawn_tracer_process(&tracer_path, pid, Some("--spawn"), false) {
+                    Ok(child_pid) => {
+                        self.zygote_injectors.insert(child_pid, pid);
+                        abi.begin_injection(pid);
+                    }
+                    Err(e) => {
+                        log::error!("spawn zygote injector for {}: {}", pid, e);
+                        // SAFETY: Resume Zygote uninjected rather than hanging boot.
+                        unsafe {
+                            libc::kill(pid, libc::SIGCONT);
+                        }
+                        effects.schedule_recovery = true;
+                    }
+                }
+            }
+            true
+        } else {
+            log::error!(
+                "target {} failed to enter SIGSTOP, status: {}; detaching to avoid hang",
+                pid,
+                parse_wait_status(halt_status)
+            );
+            let _ = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGCONT as usize);
+            if is_zygote {
+                effects.schedule_recovery = true;
+            }
+            false
+        }
+    }
+}

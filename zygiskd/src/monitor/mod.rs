@@ -5,11 +5,987 @@
     clippy::panic
 )]
 
-//! Single-threaded `init` lifecycle monitor submodules.
+//! Single-threaded `init` lifecycle monitor (`zygiskd monitor`).
 
-#[allow(dead_code)]
+pub mod abi;
 pub mod init_bridge;
-#[allow(dead_code)]
+pub mod proc_utils;
+pub mod ptrace_bus;
 pub mod recovery;
-#[allow(dead_code)]
 pub mod status;
+
+use crate::constants::{
+    BRIDGE_LIB_NAME, INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME, MONITOR_SOCKET_NAME,
+    MonitorCommand, PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY, TRACE_OK, ZKSU_VERSION,
+};
+use crate::ctl;
+use crate::monitor::abi::ZygoteAbiManager;
+use crate::monitor::init_bridge::{
+    RecvPoll, VerifiedInitEvent, ack_proceed, bind_abstract_event_socket, recv_verified_event,
+};
+use crate::monitor::proc_utils::{
+    get_ppid, get_tracer_pid, has_library_mapped, is_init_agent_enabled, is_zygote_idle,
+    parse_wait_status, resolve_module_dir, spawn_tracer_process, sweep_orphaned_stopped_targets,
+};
+use crate::monitor::ptrace_bus::{
+    PtraceBus, block_sigchld_and_open_signalfd, drain_signalfd, seize_init_for_ptrace,
+};
+use crate::monitor::recovery::ZygoteRecovery;
+use crate::monitor::status::{MonitorBackendKind, MonitorTracingState, StatusTracker};
+use crate::utils::atomic_write_file;
+use crate::zn_config::{self, ZnTargetRule};
+use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
+use rustix::fd::{AsFd, OwnedFd};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use rustix::net::{
+    AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, SocketAddrUnix,
+    SocketFlags, SocketType, bind, recvmsg, sendto, socket_with,
+};
+use rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+    timerfd_settime,
+};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, IoSliceMut};
+use std::mem::MaybeUninit;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const TOKEN_SIGNAL: u64 = 1;
+const TOKEN_TIMER: u64 = 2;
+const TOKEN_INIT_EVENT: u64 = 3;
+const TOKEN_CTL_SOCK: u64 = 4;
+
+const MAX_CTL_PAYLOAD_LEN: usize = 65536;
+const CTL_HEADER_LEN: usize = 8;
+
+/// Entry point for `zygiskd [--workdir <dir>] monitor`.
+/// Must run on the main thread with zero background threads spawned.
+pub fn run_monitor(work_dir: &Path) -> i32 {
+    println!("starting monitor mode...");
+    log::info!("NyaZygisk {}", ZKSU_VERSION);
+
+    // Cross-version guard: older C++ monitors (v2.6) did not use `monitor.lock`, so check
+    // whether `<work_dir>/init_monitor` already has an active listener before touching files.
+    if ctl::monitor_is_running(work_dir) {
+        log::info!("another monitor already owns the control socket, exiting");
+        return 0;
+    }
+
+    // Pin `$MODDIR` from `/proc/self/exe` before releasing any inherited working directory.
+    let module_dir = resolve_module_dir();
+    let _ = std::env::set_current_dir("/");
+
+    let mut app = match AppMonitor::prepare(work_dir, &module_dir) {
+        Ok(m) => m,
+        Err(e) => {
+            log::error!("failed to prepare monitor environment: {}", e);
+            return 1;
+        }
+    };
+
+    app.run();
+    log::info!("exit");
+    0
+}
+
+struct AppMonitor {
+    work_dir: PathBuf,
+    epoll_fd: OwnedFd,
+    signal_fd: OwnedFd,
+    timer_fd: OwnedFd,
+    init_event_fd: Option<OwnedFd>,
+    ctl_sock_fd: Option<OwnedFd>,
+    ctl_buf: Vec<u8>,
+    ptrace_bus: PtraceBus,
+    abi: ZygoteAbiManager,
+    recovery: ZygoteRecovery,
+    status_tracker: StatusTracker,
+    zn_targets: Vec<ZnTargetRule>,
+    last_targets_blob: String,
+    targets_synced_once: bool,
+    tracing_state: MonitorTracingState,
+    backend: MonitorBackendKind,
+    stop_reason: String,
+    should_exit: bool,
+    // Declared last so Rust drops `ownership_lock` after closing every socket and handler fd.
+    _ownership_lock: OwnedFd,
+}
+
+impl Drop for AppMonitor {
+    fn drop(&mut self) {
+        // Close the abstract event receiver before `_ownership_lock` is released.
+        if let Some(ref ev_fd) = self.init_event_fd {
+            let _ = epoll::delete(&self.epoll_fd, ev_fd);
+        }
+        self.init_event_fd = None;
+    }
+}
+
+fn acquire_monitor_lock(work_dir: &Path) -> io::Result<OwnedFd> {
+    let lock_path = work_dir.join(MONITOR_LOCK_NAME);
+    let fd = open(
+        &lock_path,
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(io::Error::from)?;
+    flock(&fd, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
+    Ok(fd)
+}
+
+fn create_sweep_timer() -> io::Result<OwnedFd> {
+    let tfd = timerfd_create(
+        TimerfdClockId::Monotonic,
+        TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
+    )
+    .map_err(io::Error::from)?;
+    let period = Timespec {
+        tv_sec: 0,
+        tv_nsec: 200_000_000,
+    };
+    let spec = Itimerspec {
+        it_interval: period,
+        it_value: period,
+    };
+    timerfd_settime(&tfd, TimerfdTimerFlags::empty(), &spec).map_err(io::Error::from)?;
+    Ok(tfd)
+}
+
+fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
+    let sock_path = work_dir.join(MONITOR_SOCKET_NAME);
+    match fs::remove_file(&sock_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::warn!(
+                "unlink stale control socket {}: {}",
+                sock_path.display(),
+                e
+            );
+        }
+    }
+    let addr = SocketAddrUnix::new(&sock_path).map_err(io::Error::from)?;
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    bind(&sock, &addr).map_err(io::Error::from)?;
+    if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
+        log::warn!("chmod 0600 {}: {}", sock_path.display(), e);
+    }
+    Ok(sock)
+}
+
+impl AppMonitor {
+    fn prepare(work_dir: &Path, module_dir: &Path) -> io::Result<Self> {
+        let ownership_lock = acquire_monitor_lock(work_dir)?;
+
+        #[cfg(target_pointer_width = "64")]
+        const IS_64BIT: bool = true;
+        #[cfg(target_pointer_width = "32")]
+        const IS_64BIT: bool = false;
+
+        let mut status_tracker = StatusTracker::load(work_dir, module_dir, IS_64BIT)?;
+        let abi = ZygoteAbiManager::new(module_dir, work_dir, IS_64BIT);
+        status_tracker.update(
+            MonitorTracingState::Tracing,
+            MonitorBackendKind::Bootstrapping,
+            "",
+            abi.status(),
+        );
+
+        let signal_fd = block_sigchld_and_open_signalfd()?;
+        let epoll_fd = epoll::create(CreateFlags::CLOEXEC).map_err(io::Error::from)?;
+        let timer_fd = create_sweep_timer()?;
+
+        epoll::add(
+            &epoll_fd,
+            &signal_fd,
+            EventData::new_u64(TOKEN_SIGNAL),
+            EventFlags::IN,
+        )
+        .map_err(io::Error::from)?;
+        epoll::add(
+            &epoll_fd,
+            &timer_fd,
+            EventData::new_u64(TOKEN_TIMER),
+            EventFlags::IN,
+        )
+        .map_err(io::Error::from)?;
+
+        Ok(Self {
+            work_dir: work_dir.to_path_buf(),
+            epoll_fd,
+            signal_fd,
+            timer_fd,
+            init_event_fd: None,
+            ctl_sock_fd: None,
+            ctl_buf: vec![0u8; CTL_HEADER_LEN + MAX_CTL_PAYLOAD_LEN],
+            ptrace_bus: PtraceBus::new(),
+            abi,
+            recovery: ZygoteRecovery::new(),
+            status_tracker,
+            zn_targets: Vec::new(),
+            last_targets_blob: String::new(),
+            targets_synced_once: false,
+            tracing_state: MonitorTracingState::Tracing,
+            backend: MonitorBackendKind::Bootstrapping,
+            stop_reason: String::new(),
+            should_exit: false,
+            _ownership_lock: ownership_lock,
+        })
+    }
+
+    fn sync_status(&mut self) {
+        self.status_tracker.update(
+            self.tracing_state,
+            self.backend,
+            &self.stop_reason,
+            self.abi.status(),
+        );
+    }
+
+    fn sync_zn_targets(&mut self) -> bool {
+        let (rules, targets_blob) = zn_config::collect_init_targets_in(Path::new(PATH_MODULES_DIR));
+        self.zn_targets = rules;
+        let changed_since_first =
+            self.targets_synced_once && (targets_blob != self.last_targets_blob);
+        if !self.targets_synced_once || targets_blob != self.last_targets_blob {
+            let targets_path = self.work_dir.join(INIT_TARGETS_FILE_NAME);
+            if let Err(e) = atomic_write_file(&targets_path, targets_blob.as_bytes(), 0o644) {
+                log::warn!("failed to write {}: {}", targets_path.display(), e);
+            } else {
+                self.last_targets_blob = targets_blob;
+                self.targets_synced_once = true;
+            }
+        }
+        changed_since_first
+    }
+
+    fn publish_ready(&mut self) -> bool {
+        if self.ctl_sock_fd.is_some() {
+            self.sync_status();
+            return true;
+        }
+        let sock = match bind_control_socket(&self.work_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("bind control socket failed: {}", e);
+                return false;
+            }
+        };
+        if let Err(e) = epoll::add(
+            &self.epoll_fd,
+            &sock,
+            EventData::new_u64(TOKEN_CTL_SOCK),
+            EventFlags::IN,
+        ) {
+            log::error!(
+                "register control socket in epoll failed: {}",
+                io::Error::from(e)
+            );
+            return false;
+        }
+        self.ctl_sock_fd = Some(sock);
+        self.sync_status();
+        true
+    }
+
+    fn close_init_event_receiver(&mut self) {
+        if let Some(ref fd) = self.init_event_fd {
+            let _ = epoll::delete(&self.epoll_fd, fd);
+        }
+        self.init_event_fd = None;
+    }
+
+    fn enter_ptrace_fallback(
+        &mut self,
+        reason: &str,
+        attempted_agent: bool,
+        allow_mapped_fallback: bool,
+    ) -> bool {
+        self.close_init_event_receiver();
+        if !allow_mapped_fallback && has_library_mapped(1, BRIDGE_LIB_NAME) {
+            log::error!("cannot fall back to ptrace while init bridge remains mapped");
+            return false;
+        }
+        if !seize_init_for_ptrace() {
+            log::error!("cannot enter init ptrace backend after: {}", reason);
+            return false;
+        }
+        self.backend = MonitorBackendKind::Ptrace;
+        if attempted_agent {
+            log::warn!("init bridge fallback to ptrace: {}", reason);
+        } else {
+            log::info!("using init ptrace backend: {}", reason);
+        }
+        self.publish_ready()
+    }
+
+    fn run(&mut self) {
+        self.sync_zn_targets();
+        let _resumed_orphan =
+            sweep_orphaned_stopped_targets(self.abi.program_path, &self.zn_targets);
+
+        #[cfg(target_pointer_width = "64")]
+        let bridge_sub = "lib64";
+        #[cfg(target_pointer_width = "32")]
+        let bridge_sub = "lib";
+
+        let bridge_path = self.work_dir.join(bridge_sub).join(BRIDGE_LIB_NAME);
+        let bridge_mapped_in_init = has_library_mapped(1, BRIDGE_LIB_NAME);
+
+        if !is_init_agent_enabled(&self.work_dir) && !bridge_mapped_in_init {
+            if self.enter_ptrace_fallback("init_agent=0 in config.prop", false, false) {
+                self.event_loop();
+            }
+            return;
+        }
+        if !bridge_path.is_file() {
+            if self.enter_ptrace_fallback("bridge library unavailable", false, false) {
+                self.event_loop();
+            }
+            return;
+        }
+
+        let work_dir_str = self.work_dir.to_string_lossy();
+        match bind_abstract_event_socket(&work_dir_str) {
+            Ok(ev_sock) => {
+                if let Err(e) = epoll::add(
+                    &self.epoll_fd,
+                    &ev_sock,
+                    EventData::new_u64(TOKEN_INIT_EVENT),
+                    EventFlags::IN,
+                ) {
+                    log::error!("register init event socket: {}", io::Error::from(e));
+                    if self.enter_ptrace_fallback("init event epoll registration failed", true, false)
+                    {
+                        self.event_loop();
+                    }
+                    return;
+                }
+                log::info!("init event receiver listening");
+                self.init_event_fd = Some(ev_sock);
+            }
+            Err(e) => {
+                log::error!("bind init event socket: {}", e);
+                if self.enter_ptrace_fallback("init event receiver unavailable", true, false) {
+                    self.event_loop();
+                }
+                return;
+            }
+        }
+
+        match spawn_tracer_process(self.abi.tracer_path(), 1, Some("--init-agent"), false) {
+            Ok(child_pid) => {
+                self.ptrace_bus.init_injector = Some(child_pid);
+                self.event_loop();
+            }
+            Err(e) => {
+                log::error!("spawn init lifecycle injector: {}", e);
+                if self.enter_ptrace_fallback("spawn init injector failed", true, false) {
+                    self.event_loop();
+                }
+            }
+        }
+    }
+
+    fn event_loop(&mut self) {
+        let mut events = [MaybeUninit::<epoll::Event>::uninit(); 8];
+        while !self.should_exit {
+            let ready_tokens: Vec<u64> = match epoll::wait(&self.epoll_fd, &mut events, None) {
+                Ok((init_slice, _)) => init_slice.iter().map(|ev| ev.data.u64()).collect(),
+                Err(err) if err == rustix::io::Errno::INTR => continue,
+                Err(err) => {
+                    log::error!("epoll_wait failed: {}", io::Error::from(err));
+                    break;
+                }
+            };
+
+            for token in ready_tokens {
+                if self.should_exit {
+                    break;
+                }
+                match token {
+                    TOKEN_SIGNAL => self.on_signal_ready(),
+                    TOKEN_TIMER => self.on_timer_ready(),
+                    TOKEN_INIT_EVENT => self.drain_init_events(),
+                    TOKEN_CTL_SOCK => self.drain_control_socket(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn on_signal_ready(&mut self) {
+        if let Err(e) = drain_signalfd(self.signal_fd.as_fd()) {
+            log::error!("read signalfd: {}", e);
+            return;
+        }
+        loop {
+            let mut status: libc::c_int = 0;
+            // SAFETY: Single-threaded monitor central child/tracee reaper.
+            let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::__WALL | libc::WNOHANG) };
+            if pid > 0 {
+                self.handle_waited_pid(pid, status);
+            } else {
+                if pid == -1 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if err.raw_os_error() != Some(libc::ECHILD)
+                        && self.tracing_state != MonitorTracingState::Stopped
+                    {
+                        log::error!("waitpid(-1): {}", err);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn reap_finished_injectors(&mut self) {
+        let tracked_zygote: Vec<i32> = self.ptrace_bus.zygote_injectors.keys().copied().collect();
+        for injector in tracked_zygote {
+            let mut status: libc::c_int = 0;
+            let done = loop {
+                // SAFETY: Non-blocking reap check on known injector child.
+                let r = unsafe {
+                    libc::waitpid(injector, &raw mut status, libc::WNOHANG | libc::__WALL)
+                };
+                if r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break r;
+            };
+            if done == injector {
+                self.handle_waited_pid(injector, status);
+            }
+        }
+
+        let tracked_aux: Vec<i32> = self.ptrace_bus.aux_injectors.iter().copied().collect();
+        for injector in tracked_aux {
+            let mut status: libc::c_int = 0;
+            let done = unsafe {
+                libc::waitpid(injector, &raw mut status, libc::WNOHANG | libc::__WALL)
+            };
+            if done == injector && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+                self.ptrace_bus.aux_injectors.remove(&injector);
+            }
+        }
+    }
+
+    fn handle_waited_pid(&mut self, pid: i32, status: i32) {
+        // Role 1: Bootstrap & Zygote/Aux injector children.
+        if self.ptrace_bus.init_injector == Some(pid) {
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.ptrace_bus.init_injector = None;
+                self.finish_bootstrap(status);
+            }
+            return;
+        }
+        if self.ptrace_bus.zygote_injectors.contains_key(&pid) {
+            if (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
+                && let Some(target_pid) = self.ptrace_bus.zygote_injectors.remove(&pid)
+            {
+                self.abi.finish_injection(target_pid, status);
+                if !self.abi.status().zygote_injected {
+                    self.schedule_recovery();
+                }
+                self.sync_status();
+            }
+            return;
+        }
+        if self.ptrace_bus.aux_injectors.contains(&pid) {
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.ptrace_bus.aux_injectors.remove(&pid);
+            }
+            return;
+        }
+
+        // Role 2: Process factories (PID 1 in Ptrace mode, or stub_zygote).
+        if (pid == 1 && self.backend == MonitorBackendKind::Ptrace)
+            || self.ptrace_bus.stub_processes.contains(&pid)
+        {
+            if self
+                .ptrace_bus
+                .handle_parent_event(pid, status, self.tracing_state)
+            {
+                self.notify_init_detached();
+            }
+            return;
+        }
+
+        // Role 3: ABI `zygiskd` daemon exit.
+        if self.abi.handle_daemon_exit_if_match(pid, status) {
+            self.sync_status();
+            return;
+        }
+
+        // Role 4 & 5: Traced pre-exec candidates and newly discovered forked children.
+        if self.ptrace_bus.candidates.contains(&pid) {
+            let effects = self.ptrace_bus.handle_traced_process(
+                pid,
+                status,
+                self.tracing_state,
+                &mut self.abi,
+                &self.zn_targets,
+            );
+            if let Some(reason) = effects.request_stop {
+                self.request_stop(reason);
+            }
+            if effects.schedule_recovery {
+                self.schedule_recovery();
+            }
+            if effects.status_changed {
+                self.sync_status();
+            }
+        } else if libc::WIFSTOPPED(status) {
+            self.ptrace_bus
+                .handle_new_process(pid, status, self.tracing_state);
+        } else {
+            log::trace!(
+                "ignoring terminal event for untracked process {} ({})",
+                pid,
+                parse_wait_status(status)
+            );
+        }
+    }
+
+    fn finish_bootstrap(&mut self, status: i32) {
+        let exited_ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_OK;
+        if !exited_ok {
+            let allow_mapped_fallback =
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_MAPPED_ONLY;
+            let reason = format!("bootstrap {}", parse_wait_status(status));
+            if !self.enter_ptrace_fallback(&reason, true, allow_mapped_fallback) {
+                self.should_exit = true;
+            }
+            return;
+        }
+        if get_tracer_pid(1) > 0 {
+            log::error!("bootstrap exited but PID 1 is still traced; refusing readiness");
+            self.should_exit = true;
+            return;
+        }
+        self.backend = MonitorBackendKind::Agent;
+        if !self.publish_ready() {
+            self.should_exit = true;
+            return;
+        }
+        log::info!("init lifecycle bridge installed and PID 1 detached");
+        self.schedule_recovery();
+    }
+
+    fn schedule_recovery(&mut self) {
+        if self.backend == MonitorBackendKind::Agent
+            && self.tracing_state == MonitorTracingState::Tracing
+            && self.recovery.schedule(Instant::now())
+        {
+            log::info!("watching for a missed zygote in a bounded recovery window");
+        }
+    }
+
+    fn on_timer_ready(&mut self) {
+        let mut buf = [0u8; 8];
+        while rustix::io::read(&self.timer_fd, &mut buf).is_ok() {}
+        self.ptrace_bus.sweep_candidates(Instant::now());
+        self.sweep_recovery();
+    }
+
+    fn sweep_recovery(&mut self) {
+        if self.backend != MonitorBackendKind::Agent
+            || self.tracing_state != MonitorTracingState::Tracing
+        {
+            self.recovery.cancel();
+            return;
+        }
+        let now = Instant::now();
+        if !self.recovery.active(now) {
+            return;
+        }
+        self.reap_finished_injectors();
+        let candidates = self.abi.recovery_candidates();
+        if candidates.is_empty() {
+            if !self.abi.has_pending_injections() {
+                self.recovery.cancel();
+            }
+            return;
+        }
+        let mut idle = BTreeSet::new();
+        for pid in candidates {
+            if is_zygote_idle(pid) {
+                idle.insert(pid);
+            }
+        }
+        let Some(attempt) = self.recovery.observe(now, idle) else {
+            return;
+        };
+
+        log::info!("bare idle zygote observed twice; attempting recovery attach");
+        let mut temp_aux = BTreeSet::new();
+        let init_ev_fd_raw = self
+            .init_event_fd
+            .as_ref()
+            .map(rustix::fd::AsRawFd::as_raw_fd);
+        let tracing_state = self.tracing_state;
+        let ptrace_bus = &mut self.ptrace_bus;
+        let mut reaped_during_wait = Vec::new();
+
+        let result = {
+            let mut poll_step = || {
+                if let Some(raw_fd) = init_ev_fd_raw {
+                    // SAFETY: `raw_fd` belongs to `self.init_event_fd`, which lives across `rearm`.
+                    let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(raw_fd) };
+                    loop {
+                        match recv_verified_event(borrowed, get_ppid) {
+                            Ok(RecvPoll::Empty) | Err(_) => break,
+                            Ok(RecvPoll::Ignored) => continue,
+                            Ok(RecvPoll::Event(VerifiedInitEvent::BeforeExec {
+                                pid,
+                                path,
+                                peer,
+                            })) => {
+                                if tracing_state == MonitorTracingState::Tracing {
+                                    let attached = ptrace_bus.adopt_exec_child(pid, tracing_state);
+                                    log::info!(
+                                        "init bridge reported pre-exec pid {} ({}), attach={}",
+                                        pid,
+                                        path,
+                                        attached
+                                    );
+                                }
+                                if let Some(ref p) = peer {
+                                    ack_proceed(borrowed, p);
+                                }
+                            }
+                            Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, .. })) => {
+                                reaped_during_wait.push(pid);
+                            }
+                        }
+                    }
+                }
+            };
+            self.abi.rearm(true, &mut temp_aux, &mut poll_step)
+        };
+        self.ptrace_bus.aux_injectors.extend(temp_aux);
+        for reaped_pid in reaped_during_wait {
+            let _ = self.abi.notify_reaped(reaped_pid);
+        }
+
+        self.sync_status();
+        self.reap_finished_injectors();
+        let still_pending =
+            !self.abi.recovery_candidates().is_empty() || self.abi.has_pending_injections();
+        self.recovery
+            .complete(attempt, result, still_pending, Instant::now());
+    }
+
+    fn drain_init_events(&mut self) {
+        loop {
+            let Some(ref ev_sock) = self.init_event_fd else {
+                break;
+            };
+            let polled = recv_verified_event(ev_sock.as_fd(), get_ppid);
+            match polled {
+                Ok(RecvPoll::Empty) => break,
+                Ok(RecvPoll::Ignored) => continue,
+                Ok(RecvPoll::Event(VerifiedInitEvent::BeforeExec { pid, path, peer })) => {
+                    if self.tracing_state == MonitorTracingState::Tracing {
+                        let attached = self.ptrace_bus.adopt_exec_child(pid, self.tracing_state);
+                        log::info!(
+                            "init bridge reported pre-exec pid {} ({}), attach={}",
+                            pid,
+                            path,
+                            attached
+                        );
+                    }
+                    if let (Some(sock), Some(peer_addr)) = (&self.init_event_fd, &peer) {
+                        ack_proceed(sock, peer_addr);
+                    }
+                }
+                Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, status })) => {
+                    let was_injected = self.abi.status().zygote_injected;
+                    if self.abi.notify_reaped(pid) {
+                        if was_injected && !self.abi.status().zygote_injected {
+                            self.schedule_recovery();
+                        }
+                        self.sync_status();
+                    }
+                    log::trace!("init bridge reaped pid {} status {}", pid, status);
+                }
+                Err(e) => {
+                    log::error!("receive init event: {}", e);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn request_start(&mut self) {
+        if self.tracing_state == MonitorTracingState::Stopping {
+            self.tracing_state = MonitorTracingState::Tracing;
+            self.stop_reason.clear();
+        } else if self.tracing_state == MonitorTracingState::Stopped {
+            if self.backend == MonitorBackendKind::Ptrace && !seize_init_for_ptrace() {
+                log::error!("seize init failed on start");
+                return;
+            }
+            log::info!("start monitoring init");
+            self.tracing_state = MonitorTracingState::Tracing;
+            self.stop_reason.clear();
+        }
+        self.sync_status();
+    }
+
+    fn request_stop(&mut self, reason: &str) {
+        self.recovery.cancel();
+        if self.tracing_state == MonitorTracingState::Tracing {
+            log::info!("stop tracing requested ({})", reason);
+            self.tracing_state = MonitorTracingState::Stopping;
+            self.stop_reason = reason.to_string();
+            if self.backend == MonitorBackendKind::Ptrace {
+                self.ptrace_bus.interrupt_all();
+            } else {
+                self.ptrace_bus.interrupt_candidates_and_stubs();
+                self.tracing_state = MonitorTracingState::Stopped;
+            }
+            self.sync_status();
+        }
+    }
+
+    fn request_exit(&mut self) {
+        log::info!("prepare for exit ...");
+        self.recovery.cancel();
+        let sock_path = self.work_dir.join(MONITOR_SOCKET_NAME);
+        let _ = fs::remove_file(sock_path);
+        self.tracing_state = MonitorTracingState::Exiting;
+        self.stop_reason = "user requested".to_string();
+        self.sync_status();
+        self.should_exit = true;
+    }
+
+    fn request_rearm(&mut self) -> RearmResult {
+        log::info!("rearm requested");
+
+        let targets_changed = self.sync_zn_targets();
+        if targets_changed
+            && self.backend == MonitorBackendKind::Agent
+            && self.ptrace_bus.init_injector.is_none()
+            && get_tracer_pid(1) <= 0
+            && has_library_mapped(1, BRIDGE_LIB_NAME)
+            && let Ok(child_pid) =
+                spawn_tracer_process(self.abi.tracer_path(), 1, Some("--init-agent"), true)
+        {
+            self.ptrace_bus.aux_injectors.insert(child_pid);
+        }
+
+        if self.tracing_state != MonitorTracingState::Tracing {
+            self.request_start();
+        }
+
+        self.reap_finished_injectors();
+
+        // Drain init events during bounded attach waits using full `adopt_exec_child` + `notify_reaped`.
+        let mut temp_aux = BTreeSet::new();
+        let init_ev_fd_raw = self
+            .init_event_fd
+            .as_ref()
+            .map(rustix::fd::AsRawFd::as_raw_fd);
+        let tracing_state = self.tracing_state;
+        let ptrace_bus = &mut self.ptrace_bus;
+        let mut reaped_during_wait = Vec::new();
+
+        let result = {
+            let mut poll_step = || {
+                if let Some(raw_fd) = init_ev_fd_raw {
+                    // SAFETY: `raw_fd` belongs to `self.init_event_fd`, which lives across `rearm`.
+                    let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(raw_fd) };
+                    loop {
+                        match recv_verified_event(borrowed, get_ppid) {
+                            Ok(RecvPoll::Empty) | Err(_) => break,
+                            Ok(RecvPoll::Ignored) => continue,
+                            Ok(RecvPoll::Event(VerifiedInitEvent::BeforeExec {
+                                pid,
+                                path,
+                                peer,
+                            })) => {
+                                if tracing_state == MonitorTracingState::Tracing {
+                                    let attached = ptrace_bus.adopt_exec_child(pid, tracing_state);
+                                    log::info!(
+                                        "init bridge reported pre-exec pid {} ({}), attach={}",
+                                        pid,
+                                        path,
+                                        attached
+                                    );
+                                }
+                                if let Some(ref p) = peer {
+                                    ack_proceed(borrowed, p);
+                                }
+                            }
+                            Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, .. })) => {
+                                reaped_during_wait.push(pid);
+                            }
+                        }
+                    }
+                }
+            };
+            self.abi.rearm(false, &mut temp_aux, &mut poll_step)
+        };
+        self.ptrace_bus.aux_injectors.extend(temp_aux);
+        for reaped_pid in reaped_during_wait {
+            let _ = self.abi.notify_reaped(reaped_pid);
+        }
+
+        if result == RearmResult::Failed {
+            self.request_stop("rearm failed");
+            return result;
+        }
+
+        self.sync_status();
+        result
+    }
+
+    fn notify_init_detached(&mut self) {
+        self.tracing_state = MonitorTracingState::Stopped;
+        log::info!("stop tracing init");
+        self.sync_status();
+    }
+
+    fn drain_control_socket(&mut self) {
+        loop {
+            let recv_outcome = {
+                let Some(ref sock) = self.ctl_sock_fd else {
+                    break;
+                };
+                let mut iov = [IoSliceMut::new(&mut self.ctl_buf)];
+                let mut anc = RecvAncillaryBuffer::default();
+                recvmsg(
+                    sock,
+                    &mut iov,
+                    &mut anc,
+                    RecvFlags::DONTWAIT | RecvFlags::TRUNC,
+                )
+            };
+
+            let msg = match recv_outcome {
+                Ok(m) => m,
+                Err(err) if err == rustix::io::Errno::INTR => continue,
+                Err(err) if err == rustix::io::Errno::AGAIN => break,
+                Err(err) => {
+                    log::error!("control socket recvmsg: {}", io::Error::from(err));
+                    break;
+                }
+            };
+
+            if msg.flags.contains(ReturnFlags::TRUNC) || msg.bytes < 4 {
+                log::error!(
+                    "SocketHandler: invalid or truncated datagram (bytes={}, flags={:?})",
+                    msg.bytes,
+                    msg.flags
+                );
+                continue;
+            }
+
+            let Some(cmd_slice) = self.ctl_buf.get(0..4) else {
+                continue;
+            };
+            let cmd_bytes: [u8; 4] = match cmd_slice.try_into() {
+                Ok(arr) => arr,
+                Err(_) => continue,
+            };
+            let raw_cmd = i32::from_ne_bytes(cmd_bytes);
+            let Ok(cmd) = MonitorCommand::try_from(raw_cmd) else {
+                log::error!("SocketHandler: unknown command code {}", raw_cmd);
+                continue;
+            };
+
+            match cmd {
+                MonitorCommand::DaemonSetInfo | MonitorCommand::DaemonSetErrorInfo => {
+                    if msg.bytes < CTL_HEADER_LEN {
+                        log::error!(
+                            "SocketHandler: short header for {:?} ({} bytes)",
+                            cmd,
+                            msg.bytes
+                        );
+                        continue;
+                    }
+                    let Some(len_slice) = self.ctl_buf.get(4..8) else {
+                        continue;
+                    };
+                    let Ok(len_arr) = <[u8; 4]>::try_from(len_slice) else {
+                        continue;
+                    };
+                    let declared_len = i32::from_ne_bytes(len_arr);
+                    if declared_len < 0
+                        || declared_len as usize > MAX_CTL_PAYLOAD_LEN
+                        || CTL_HEADER_LEN + (declared_len as usize) != msg.bytes
+                    {
+                        log::error!(
+                            "SocketHandler: length mismatch for {:?} (declared={}, total={})",
+                            cmd,
+                            declared_len,
+                            msg.bytes
+                        );
+                        continue;
+                    }
+                    let payload = self
+                        .ctl_buf
+                        .get(CTL_HEADER_LEN..msg.bytes)
+                        .unwrap_or(&[]);
+                    let text = String::from_utf8_lossy(payload).into_owned();
+                    if cmd == MonitorCommand::DaemonSetInfo {
+                        self.abi.set_daemon_info(&text);
+                    } else {
+                        self.abi.set_daemon_crashed(&text);
+                    }
+                    self.sync_status();
+                }
+                _ => {
+                    if msg.bytes != 4 {
+                        log::error!(
+                            "SocketHandler: expected 4 bytes for {:?}, got {}",
+                            cmd,
+                            msg.bytes
+                        );
+                        continue;
+                    }
+                    match cmd {
+                        MonitorCommand::Start => self.request_start(),
+                        MonitorCommand::Stop => self.request_stop("user requested"),
+                        MonitorCommand::Detach => self.request_stop("detached after boot"),
+                        MonitorCommand::Exit => self.request_exit(),
+                        MonitorCommand::Rearm => {
+                            let res = self.request_rearm();
+                            if let (Some(sock), Some(peer)) = (&self.ctl_sock_fd, &msg.address)
+                                && let Err(e) =
+                                    sendto(sock, &[res as u8], SendFlags::DONTWAIT, peer)
+                            {
+                                log::warn!(
+                                    "SocketHandler: sendto rearm reply failed: {}",
+                                    io::Error::from(e)
+                                );
+                            }
+                        }
+                        MonitorCommand::ZygoteInjected => {
+                            self.abi.notify_injected();
+                            self.sync_status();
+                        }
+                        MonitorCommand::SystemServerStarted => {
+                            self.abi.notify_system_server_started();
+                            log::trace!("system server started, crash-loop counter cleared");
+                        }
+                        MonitorCommand::DaemonSetInfo | MonitorCommand::DaemonSetErrorInfo => {}
+                    }
+                }
+            }
+        }
+    }
+}

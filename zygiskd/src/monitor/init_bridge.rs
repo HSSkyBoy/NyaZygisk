@@ -101,6 +101,8 @@ pub fn format_abstract_socket_bytes(workdir: &str) -> [u8; ABSTRACT_SOCKET_NAME_
 }
 
 /// Binds the non-blocking abstract `AF_UNIX` `SOCK_DGRAM` event receiver with `SO_PASSCRED`.
+/// On SELinux-enabled Android systems, labels the socket `u:r:init:s0` via `sockcreate` so
+/// PID 1 and its pre-exec children can `sendto` it without requiring custom SEPolicy rules.
 pub fn bind_abstract_event_socket(workdir: &str) -> io::Result<OwnedFd> {
     let raw_name = format_abstract_socket_bytes(workdir);
     // `new_abstract_name` prepends the leading NUL byte itself (`offsetof + 1 + 22` -> 23 sun_path bytes).
@@ -108,13 +110,32 @@ pub fn bind_abstract_event_socket(workdir: &str) -> io::Result<OwnedFd> {
         .get(1..ABSTRACT_SOCKET_NAME_LEN)
         .unwrap_or(&[]);
     let addr = SocketAddrUnix::new_abstract_name(name_no_nul).map_err(io::Error::from)?;
-    let sock = socket_with(
+
+    let mut sockcreate_file = None;
+    if std::path::Path::new("/sys/fs/selinux/enforce").exists() {
+        let tid = rustix::thread::gettid().as_raw_nonzero();
+        let fallback = format!("/proc/self/task/{tid}/attr/sockcreate");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/thread-self/attr/sockcreate")
+            .or_else(|_| std::fs::OpenOptions::new().write(true).open(&fallback))?;
+        io::Write::write_all(&mut f, b"u:r:init:s0")?;
+        sockcreate_file = Some(f);
+    }
+
+    let sock_res = socket_with(
         AddressFamily::UNIX,
         SocketType::DGRAM,
         SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
         None,
     )
-    .map_err(io::Error::from)?;
+    .map_err(io::Error::from);
+
+    if let Some(mut f) = sockcreate_file {
+        io::Write::write_all(&mut f, b"\n")?;
+    }
+
+    let sock = sock_res?;
     sockopt::set_socket_passcred(&sock, true).map_err(io::Error::from)?;
     bind(&sock, &addr).map_err(io::Error::from)?;
     Ok(sock)
