@@ -1,0 +1,825 @@
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+//! Boot-stage (`post-fs-data`, `post-mount`, `service`), `hotinstall`, `late-load`, and
+//! `soft-reboot` orchestration (`zygiskd stage <name>`).
+
+use crate::constants::{
+    BRIDGE_LIB_NAME, DEFAULT_WORK_DIR, MONITOR_LOCK_NAME, MonitorCommand, RearmResult,
+};
+use crate::ctl;
+use crate::monitor::proc_utils::{
+    clear_sigmask_in_child, find_zygotes, get_tracer_pid, has_library_mapped, iter_proc_pids,
+    read_cmdline_opt, resolve_module_dir, resolve_self_exe, strip_deleted_suffix,
+};
+use rustix::fd::{AsRawFd, FromRawFd, OwnedFd};
+use rustix::fs::{Access, FlockOperation, Mode, OFlags, access, flock, open};
+use std::env;
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+const AID_ROOT: libc::uid_t = 0;
+const GID_ROOT: libc::gid_t = 0;
+const AID_SYSTEM: libc::uid_t = 1000;
+const GID_SYSTEM: libc::gid_t = 1000;
+const SYSTEM_FILE_CONTEXT: &[u8] = b"u:object_r:system_file:s0\0";
+
+fn caller_fans_out() -> bool {
+    env::var_os("KSU").is_some_and(|v| !v.is_empty())
+        || env::var_os("APATCH").is_some_and(|v| !v.is_empty())
+}
+
+fn find_on_path(binary: &str) -> Option<PathBuf> {
+    let path_env = env::var("PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/system/bin:/vendor/bin".to_string());
+    for dir in path_env.split(':').filter(|d| !d.is_empty()) {
+        let cand = Path::new(dir).join(binary);
+        if access(&cand, Access::EXEC_OK).is_ok() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn on_path(binary: &str) -> bool {
+    find_on_path(binary).is_some()
+}
+
+fn resolve_busybox() -> Option<PathBuf> {
+    if env::var_os("KSU").is_some_and(|v| !v.is_empty()) {
+        let ksu_bb = Path::new("/data/adb/ksu/bin/busybox");
+        if access(ksu_bb, Access::EXEC_OK).is_ok() {
+            return Some(ksu_bb.to_path_buf());
+        }
+    }
+    if env::var_os("APATCH").is_some_and(|v| !v.is_empty()) {
+        let ap_bb = Path::new("/data/adb/ap/bin/busybox");
+        if access(ap_bb, Access::EXEC_OK).is_ok() {
+            return Some(ap_bb.to_path_buf());
+        }
+    }
+    for cand in [
+        "/data/adb/magisk/busybox",
+        "/data/adb/ksu/bin/busybox",
+        "/data/adb/ap/bin/busybox",
+    ] {
+        let p = Path::new(cand);
+        if access(p, Access::EXEC_OK).is_ok() {
+            return Some(p.to_path_buf());
+        }
+    }
+    find_on_path("busybox")
+}
+
+/// Stand down only for Magisk's built-in Zygisk (`ZYGISK_ENABLED` set without `KSU`/`APATCH`).
+fn should_stand_down() -> bool {
+    env::var_os("ZYGISK_ENABLED").is_some_and(|v| !v.is_empty())
+        && !caller_fans_out()
+        && on_path("magisk")
+}
+
+fn set_selinux_context(path: &Path) {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let Ok(attr_name) = CString::new("security.selinux") else {
+        return;
+    };
+    // SAFETY: `c_path`, `attr_name`, and `SYSTEM_FILE_CONTEXT` (NUL-terminated) are valid buffers.
+    let rc = unsafe {
+        libc::lsetxattr(
+            c_path.as_ptr(),
+            attr_name.as_ptr(),
+            SYSTEM_FILE_CONTEXT.as_ptr().cast::<libc::c_void>(),
+            SYSTEM_FILE_CONTEXT.len(),
+            0,
+        )
+    };
+    if rc == -1 {
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+            log::warn!(
+                "stage: lsetxattr {} -> system_file failed: {}",
+                path.display(),
+                err
+            );
+        }
+    }
+}
+
+fn chown_path(path: &Path, uid: libc::uid_t, gid: libc::gid_t) {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    if unsafe { libc::chown(c_path.as_ptr(), uid, gid) } == -1 {
+        let err = io::Error::last_os_error();
+        // Inside unprivileged user namespaces on host tests `chown(1000, 1000)` returns `EINVAL`.
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            log::warn!(
+                "stage: chown {}:{} {} failed: {}",
+                uid,
+                gid,
+                path.display(),
+                err
+            );
+        }
+    }
+}
+
+/// Ensures `dir` exists with `0550`, `u:object_r:system_file:s0`, and `system:system` (`1000:1000`).
+fn create_sys_perm(dir: &Path) -> bool {
+    if let Err(e) = fs::create_dir_all(dir) {
+        log::error!("stage: mkdir {}: {}", dir.display(), e);
+        return false;
+    }
+    if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o550)) {
+        log::warn!("stage: chmod 0550 {} failed: {}", dir.display(), e);
+    }
+    set_selinux_context(dir);
+    chown_path(dir, AID_SYSTEM, GID_SYSTEM);
+    dir.is_dir()
+}
+
+fn copy_file_mode(src: &Path, dst: &Path, mode: u32) -> bool {
+    if let Err(e) = fs::copy(src, dst) {
+        log::error!(
+            "stage: copy {} -> {} failed: {}",
+            src.display(),
+            dst.display(),
+            e
+        );
+        let _ = fs::remove_file(dst);
+        return false;
+    }
+    if let Err(e) = fs::set_permissions(dst, fs::Permissions::from_mode(mode)) {
+        log::warn!("stage: chmod {:o} {} failed: {}", mode, dst.display(), e);
+    }
+    true
+}
+
+/// Atomically installs `src` over `dst` (`0644`, `system_file`, `system:system`) via `<dst>.new`.
+fn install_lib(src: &Path, dst: &Path) -> bool {
+    if !src.is_file() {
+        return true;
+    }
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    if !create_sys_perm(parent) {
+        return false;
+    }
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(".new");
+    let tmp = PathBuf::from(tmp_os);
+
+    if !copy_file_mode(src, &tmp, 0o644) {
+        return false;
+    }
+    set_selinux_context(&tmp);
+    chown_path(&tmp, AID_SYSTEM, GID_SYSTEM);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        log::error!(
+            "stage: rename {} -> {} failed: {}",
+            tmp.display(),
+            dst.display(),
+            e
+        );
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn detach_stdio_in_child() {
+    // SAFETY: Called only inside forked grandchild before `exec`.
+    unsafe {
+        let Ok(devnull) = CString::new("/dev/null") else {
+            return;
+        };
+        let fd = libc::open(devnull.as_ptr(), libc::O_RDWR);
+        if fd >= 0 {
+            libc::dup2(fd, libc::STDIN_FILENO);
+            libc::dup2(fd, libc::STDOUT_FILENO);
+            libc::dup2(fd, libc::STDERR_FILENO);
+            if fd > libc::STDERR_FILENO {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// Double-forks a detached background child, reaping the intermediate process immediately.
+fn spawn_detached<F>(f: F) -> bool
+where
+    F: FnOnce() -> !,
+{
+    // SAFETY: `stage` is single-threaded; intermediate child exits immediately via `_exit`.
+    unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            log::error!("stage: fork failed: {}", io::Error::last_os_error());
+            return false;
+        }
+        if pid > 0 {
+            let mut st: libc::c_int = 0;
+            while libc::waitpid(pid, &raw mut st, libc::__WALL) == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {}
+            return libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+        }
+        let grand = libc::fork();
+        if grand < 0 {
+            libc::_exit(1);
+        }
+        if grand > 0 {
+            libc::_exit(0);
+        }
+        clear_sigmask_in_child();
+        f()
+    }
+}
+
+fn build_busybox_env_path(bb_path: &Path) -> Option<String> {
+    let bb_dir = bb_path.parent()?.to_str().filter(|s| !s.is_empty())?;
+    let cur_path = env::var("PATH").unwrap_or_default();
+    if cur_path.is_empty() {
+        Some(format!("{bb_dir}:/system/bin:/vendor/bin"))
+    } else {
+        Some(format!("{bb_dir}:{cur_path}"))
+    }
+}
+
+fn configure_shell_command(
+    shell_bin: &Path,
+    is_busybox: bool,
+    cwd: &Path,
+    script: &Path,
+    arg: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(shell_bin);
+    cmd.arg0("sh").arg(script);
+    if let Some(a) = arg {
+        cmd.arg(a);
+    }
+    if !cwd.as_os_str().is_empty() {
+        cmd.current_dir(cwd);
+    }
+    if is_busybox {
+        cmd.env("ASH_STANDALONE", "1");
+        if let Some(new_path) = build_busybox_env_path(shell_bin) {
+            cmd.env("PATH", new_path);
+        }
+    } else {
+        cmd.env_remove("ASH_STANDALONE");
+    }
+    // SAFETY: Async-signal-safe sigmask reset.
+    unsafe {
+        cmd.pre_exec(|| {
+            clear_sigmask_in_child();
+            Ok(())
+        });
+    }
+    cmd
+}
+
+fn run_shell_script(cwd: &Path, script: &Path, arg: Option<&str>, async_exec: bool) {
+    let bb_opt = resolve_busybox();
+
+    if async_exec {
+        let cwd_buf = cwd.to_path_buf();
+        let script_buf = script.to_path_buf();
+        let arg_owned = arg.map(str::to_string);
+        let _ = spawn_detached(move || {
+            detach_stdio_in_child();
+            if let Some(ref bb) = bb_opt {
+                let mut cmd =
+                    configure_shell_command(bb, true, &cwd_buf, &script_buf, arg_owned.as_deref());
+                let _ = cmd.exec();
+            }
+            let mut fallback = configure_shell_command(
+                Path::new("/system/bin/sh"),
+                false,
+                &cwd_buf,
+                &script_buf,
+                arg_owned.as_deref(),
+            );
+            let _ = fallback.exec();
+            let mut host_sh = configure_shell_command(
+                Path::new("/bin/sh"),
+                false,
+                &cwd_buf,
+                &script_buf,
+                arg_owned.as_deref(),
+            );
+            let _ = host_sh.exec();
+            // SAFETY: Exit grandchild immediately on exec failure.
+            unsafe { libc::_exit(127) }
+        });
+        return;
+    }
+
+    if let Some(ref bb) = bb_opt {
+        let mut cmd = configure_shell_command(bb, true, cwd, script, arg);
+        match cmd.status() {
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!(
+                    "stage: busybox sh {} ({}) failed: {}, falling back to /system/bin/sh",
+                    bb.display(),
+                    script.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    let sh_path = if Path::new("/system/bin/sh").exists() {
+        Path::new("/system/bin/sh")
+    } else {
+        Path::new("/bin/sh")
+    };
+    let mut fallback = configure_shell_command(sh_path, false, cwd, script, arg);
+    if let Err(e) = fallback.status() {
+        log::error!("stage: exec sh {} failed: {}", script.display(), e);
+    }
+}
+
+fn run_spoof_props(moddir: &Path, stage_arg: &str, async_exec: bool) {
+    let script = moddir.join("spoof-props.sh");
+    if !script.is_file() {
+        return;
+    }
+    run_shell_script(moddir, &script, Some(stage_arg), async_exec);
+}
+
+fn fan_out_modules(moddir: &Path, script_name: &str, async_exec: bool) {
+    let Some(modules_dir) = moddir.parent() else {
+        return;
+    };
+    let Some(self_name) = moddir.file_name() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(modules_dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_lossy = name.to_string_lossy();
+        if name_lossy.starts_with('.') || name == self_name {
+            continue;
+        }
+        let mod_path = entry.path();
+        if !mod_path.is_dir() || !mod_path.join("zygisk").is_dir() {
+            continue;
+        }
+        if mod_path.join("disable").exists() || mod_path.join("remove").exists() {
+            continue;
+        }
+        let script_path = mod_path.join(script_name);
+        if !script_path.is_file() {
+            continue;
+        }
+        log::info!(
+            "Manually trigger {} for {}",
+            script_name,
+            mod_path.display()
+        );
+        run_shell_script(&mod_path, &script_path, None, async_exec);
+    }
+}
+
+fn bootstrap_monitor(moddir: &Path, work_dir: &Path) -> bool {
+    let first_init = !work_dir.is_dir();
+    if !create_sys_perm(work_dir) {
+        return false;
+    }
+
+    let dst_spoof = work_dir.join("spoof.prop");
+    let src_spoof = moddir.join("spoof.prop");
+    if first_init && !dst_spoof.is_file() && src_spoof.is_file() {
+        let _ = copy_file_mode(&src_spoof, &dst_spoof, 0o600);
+    }
+    if dst_spoof.is_file() {
+        let _ = fs::set_permissions(&dst_spoof, fs::Permissions::from_mode(0o600));
+        set_selinux_context(&dst_spoof);
+        chown_path(&dst_spoof, AID_ROOT, GID_ROOT);
+    }
+
+    let _ = install_lib(
+        &moddir.join("lib64/libzygisk.so"),
+        &work_dir.join("lib64/libzygisk.so"),
+    );
+    let _ = install_lib(
+        &moddir.join("lib/libzygisk.so"),
+        &work_dir.join("lib/libzygisk.so"),
+    );
+
+    if !has_library_mapped(1, BRIDGE_LIB_NAME) {
+        for sub in ["lib64", "lib"] {
+            let src = moddir.join(sub).join(BRIDGE_LIB_NAME);
+            let dst = work_dir.join(sub).join(BRIDGE_LIB_NAME);
+            if src.exists() {
+                let _ = install_lib(&src, &dst);
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+    }
+
+    let Some(raw_self_exe) = resolve_self_exe() else {
+        log::error!("stage: failed to read /proc/self/exe");
+        return false;
+    };
+    let clean_self_str = strip_deleted_suffix(&raw_self_str_owned(&raw_self_exe)).to_string();
+    let self_exe = PathBuf::from(clean_self_str);
+    let work_dir_buf = work_dir.to_path_buf();
+
+    let spawned = spawn_detached(move || {
+        detach_stdio_in_child();
+        let mut cmd = Command::new(&self_exe);
+        #[cfg(debug_assertions)]
+        cmd.env("RUST_BACKTRACE", "1");
+        if work_dir_buf != Path::new(DEFAULT_WORK_DIR) {
+            cmd.arg("--workdir").arg(&work_dir_buf);
+        }
+        cmd.arg("monitor");
+        let _ = cmd.exec();
+        // SAFETY: Exit grandchild immediately if `exec` fails.
+        unsafe { libc::_exit(1) }
+    });
+    if !spawned {
+        return false;
+    }
+
+    if !ctl::wait_for_monitor(work_dir) {
+        log::warn!("stage: timed out waiting for monitor control socket");
+    }
+    true
+}
+
+fn raw_self_str_owned(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Checks whether a stripped `/proc/<pid>/exe` path belongs to our module's `bin/` directory
+/// or a KernelSU `/hot_install_trash/` copy (`zygiskd*` or legacy `zygisk-ptrace*`).
+pub fn matches_our_binary_path(clean_exe: &str, moddir: &Path) -> bool {
+    let mod_bin_prefix = format!("{}/bin/", moddir.to_string_lossy());
+    if let Some(rest) = clean_exe.strip_prefix(&mod_bin_prefix) {
+        return rest.starts_with("zygiskd") || rest.starts_with("zygisk-ptrace");
+    }
+    clean_exe.contains("/hot_install_trash/")
+        && (clean_exe.contains("/bin/zygiskd") || clean_exe.contains("/bin/zygisk-ptrace"))
+}
+
+/// Checks whether a parsed `/proc/<pid>/cmdline` argv corresponds to a `monitor` process
+/// (and NOT `zygiskd` daemon, `companion`, `zn-companion`, `trace`, or `stage`).
+pub fn is_monitor_argv(argv: &[String]) -> bool {
+    if argv.get(1).map(String::as_str) == Some("monitor") {
+        return true;
+    }
+    argv.get(1).map(String::as_str) == Some("--workdir")
+        && argv.get(3).map(String::as_str) == Some("monitor")
+}
+
+fn is_our_monitor_process(pid: i32, moddir: &Path) -> bool {
+    let Ok(exe_link) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let raw_exe = exe_link.to_string_lossy();
+    let clean_exe = strip_deleted_suffix(&raw_exe);
+    if !matches_our_binary_path(clean_exe, moddir) {
+        return false;
+    }
+    // Unreadable or empty cmdline is treated conservatively as NOT ours.
+    let Some(argv) = read_cmdline_opt(pid) else {
+        return false;
+    };
+    is_monitor_argv(&argv)
+}
+
+/// Finds all live `monitor` processes belonging to `moddir` or `/hot_install_trash/`.
+pub fn find_other_monitors(moddir: &Path) -> Vec<i32> {
+    let self_pid = unsafe { libc::getpid() };
+    let mut found = Vec::new();
+    for pid in iter_proc_pids() {
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        if is_our_monitor_process(pid, moddir) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+/// Sends `raw_sig` to `pid` via `SYS_pidfd_open` + `SYS_pidfd_send_signal` after re-verifying
+/// identity so PID reuse can never kill an unrelated process.
+fn signal_monitor_pid_safely(pid: i32, moddir: &Path, raw_sig: i32) {
+    if pid <= 1 {
+        return;
+    }
+    // SAFETY: Direct Linux/Android syscall (`SYS_pidfd_open` = 434); returns a new CLOEXEC fd.
+    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if raw_fd >= 0 {
+        // SAFETY: `raw_fd` is a freshly opened pidfd owned exclusively here.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
+        if is_our_monitor_process(pid, moddir) {
+            // SAFETY: Valid `pidfd` + null `siginfo_t*` + flags = 0.
+            let _ = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    raw_sig,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                )
+            };
+        }
+        return;
+    }
+
+    if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+        && is_our_monitor_process(pid, moddir)
+    {
+        // SAFETY: Fallback for pre-5.3 kernels after re-verifying process identity.
+        unsafe {
+            libc::kill(pid, raw_sig);
+        }
+    }
+}
+
+fn monitor_lock_is_free(work_dir: &Path) -> bool {
+    let lock_path = work_dir.join(MONITOR_LOCK_NAME);
+    let fd = match open(
+        &lock_path,
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(f) => f,
+        Err(err) => return err == rustix::io::Errno::NOENT,
+    };
+    flock(&fd, FlockOperation::NonBlockingLockExclusive).is_ok()
+}
+
+fn monitor_fully_stopped(moddir: &Path, work_dir: &Path) -> bool {
+    !ctl::monitor_is_running(work_dir)
+        && monitor_lock_is_free(work_dir)
+        && find_other_monitors(moddir).is_empty()
+        && get_tracer_pid(1) <= 0
+}
+
+/// Stops any previous monitor cleanly (`EXIT` -> `SIGTERM` -> `SIGKILL` via `pidfd`).
+pub fn stop_monitor(moddir: &Path, work_dir: &Path, max_wait_ms: u64) {
+    let _ = ctl::send_control_command(work_dir, MonitorCommand::Exit, true);
+
+    const POLL_STEP_MS: u64 = 20;
+    let mut waited = 0u64;
+    while waited < max_wait_ms {
+        if monitor_fully_stopped(moddir, work_dir) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(POLL_STEP_MS));
+        waited = waited.saturating_add(POLL_STEP_MS);
+    }
+
+    let remaining = find_other_monitors(moddir);
+    if remaining.is_empty() && monitor_lock_is_free(work_dir) && !ctl::monitor_is_running(work_dir)
+    {
+        return;
+    }
+
+    for pid in remaining {
+        signal_monitor_pid_safely(pid, moddir, libc::SIGTERM);
+    }
+
+    let mut term_waited = 0u64;
+    while term_waited < 500 {
+        if monitor_fully_stopped(moddir, work_dir) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(POLL_STEP_MS));
+        term_waited = term_waited.saturating_add(POLL_STEP_MS);
+    }
+
+    for pid in find_other_monitors(moddir) {
+        signal_monitor_pid_safely(pid, moddir, libc::SIGKILL);
+    }
+
+    let mut kill_waited = 0u64;
+    while kill_waited < 200 {
+        if monitor_fully_stopped(moddir, work_dir) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(POLL_STEP_MS));
+        kill_waited = kill_waited.saturating_add(POLL_STEP_MS);
+    }
+}
+
+fn stage_post_fs_data(moddir: &Path, work_dir: &Path) -> i32 {
+    if !bootstrap_monitor(moddir, work_dir) {
+        return 1;
+    }
+    if !caller_fans_out() && on_path("magisk") {
+        fan_out_modules(moddir, "post-fs-data.sh", false);
+    }
+    0
+}
+
+fn stage_post_mount(work_dir: &Path) -> i32 {
+    if find_zygotes().is_empty() {
+        return 0;
+    }
+    log::info!("post-mount: system already running, arming NyaZygisk");
+    let Some(result) = ctl::send_rearm_command(work_dir, true) else {
+        log::error!("post-mount: no monitor answered, injection not armed");
+        return 1;
+    };
+    log::info!("post-mount: rearm result = {}", result.as_str());
+    if result == RearmResult::Failed {
+        1
+    } else {
+        0
+    }
+}
+
+fn stage_service(moddir: &Path, work_dir: &Path, allow_rearm: bool) -> i32 {
+    run_spoof_props(moddir, "late", true);
+
+    if !caller_fans_out() {
+        fan_out_modules(moddir, "service.sh", true);
+    }
+
+    // Skip duplicate rearm when `caller_fans_out()` (KSU/APatch already run `post-mount`).
+    if allow_rearm && !caller_fans_out() && !find_zygotes().is_empty() {
+        match ctl::send_rearm_command(work_dir, true) {
+            Some(result) => log::info!("service: rearm result = {}", result.as_str()),
+            None => log::warn!("service: no monitor answered rearm"),
+        }
+    }
+    0
+}
+
+fn stage_hotinstall(moddir: &Path, work_dir: &Path) -> i32 {
+    if moddir.join("disable").exists() {
+        return 0;
+    }
+
+    if ctl::monitor_is_running(work_dir) || get_tracer_pid(1) > 0 {
+        println!("- Stopping the previous monitor");
+        let _ = io::stdout().flush();
+    }
+    stop_monitor(moddir, work_dir, 4000);
+
+    println!("- Starting the new monitor");
+    let _ = io::stdout().flush();
+    if !bootstrap_monitor(moddir, work_dir) {
+        println!("! Failed to start the new monitor, NyaZygisk will start on the next boot");
+        return 1;
+    }
+
+    match ctl::send_rearm_command(work_dir, true) {
+        Some(res) if res != RearmResult::Failed => {
+            println!(
+                "- The new monitor is armed; zygote keeps the running injector until it restarts"
+            );
+            0
+        }
+        _ => {
+            println!("! The new monitor did not answer, NyaZygisk will start on the next boot");
+            1
+        }
+    }
+}
+
+fn stage_late_load(moddir: &Path, work_dir: &Path) -> i32 {
+    log::info!("late-load: bootstrapping NyaZygisk on a running system");
+    if !bootstrap_monitor(moddir, work_dir) {
+        return 1;
+    }
+    let rc = stage_post_mount(work_dir);
+    if !caller_fans_out() {
+        log::info!("late-load: no root framework, running the service stage");
+        let _ = stage_service(moddir, work_dir, false);
+    }
+    rc
+}
+
+fn stage_soft_reboot(moddir: &Path, work_dir: &Path) -> i32 {
+    stop_monitor(moddir, work_dir, 4000);
+    0
+}
+
+/// Entry point for `zygiskd [--workdir <dir>] stage <name>`.
+pub fn handle_stage(work_dir: &Path, stage_name: Option<&str>) -> i32 {
+    let Some(stage) = stage_name else {
+        eprintln!(
+            "error: stage command requires a stage name (post-fs-data|post-mount|service|hotinstall|late-load|soft-reboot)"
+        );
+        return 1;
+    };
+
+    let moddir = resolve_module_dir();
+
+    if stage == "soft-reboot" {
+        return stage_soft_reboot(&moddir, work_dir);
+    }
+
+    if should_stand_down() {
+        return 0;
+    }
+
+    match stage {
+        "post-fs-data" => stage_post_fs_data(&moddir, work_dir),
+        "post-mount" => stage_post_mount(work_dir),
+        "service" => stage_service(&moddir, work_dir, true),
+        "hotinstall" => stage_hotinstall(&moddir, work_dir),
+        "late-load" => stage_late_load(&moddir, work_dir),
+        _ => {
+            eprintln!("error: unknown stage '{stage}'");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_monitor_binary_paths_and_excludes_non_monitor_argv() {
+        let moddir = Path::new("/data/adb/modules/zygisksu");
+        assert!(matches_our_binary_path(
+            "/data/adb/modules/zygisksu/bin/zygiskd64",
+            moddir
+        ));
+        assert!(matches_our_binary_path(
+            "/data/adb/modules/zygisksu/bin/zygisk-ptrace64",
+            moddir
+        ));
+        assert!(matches_our_binary_path(
+            "/data/adb/ksu/hot_install_trash/1/bin/zygiskd64",
+            moddir
+        ));
+        assert!(matches_our_binary_path(
+            "/data/adb/ksu/hot_install_trash/1/bin/zygisk-ptrace32",
+            moddir
+        ));
+        assert!(!matches_our_binary_path(
+            "/data/adb/modules/other_mod/bin/zygiskd64",
+            moddir
+        ));
+
+        let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|v| (*v).to_string()).collect() };
+        assert!(is_monitor_argv(&s(&["zygiskd64", "monitor"])));
+        assert!(is_monitor_argv(&s(&["zygisk-ptrace64", "monitor"])));
+        assert!(is_monitor_argv(&s(&[
+            "zygiskd64",
+            "--workdir",
+            "/tmp/w",
+            "monitor"
+        ])));
+        // Must NEVER match daemon, companion, zn-companion, trace, or stage!
+        assert!(!is_monitor_argv(&s(&[
+            "zygiskd64",
+            "--workdir",
+            "/data/system_de/nyazygisk"
+        ])));
+        assert!(!is_monitor_argv(&s(&["zygiskd64-lsposed", "companion", "7"])));
+        assert!(!is_monitor_argv(&s(&[
+            "zygiskd64",
+            "zn-companion",
+            "/data/adb/modules/m/lib.so",
+            "8"
+        ])));
+        assert!(!is_monitor_argv(&s(&[
+            "zygisk-ptrace64",
+            "trace",
+            "1234",
+            "--spawn"
+        ])));
+        assert!(!is_monitor_argv(&s(&["zygiskd64", "stage", "hotinstall"])));
+    }
+}

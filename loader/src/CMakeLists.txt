@@ -34,8 +34,11 @@ else()
     target_link_libraries(zygisk rv64hook-static)
 endif()
 
-aux_source_directory(ptracer PTRACER_SRC_LIST)
-add_executable(libzygisk_ptrace.so ${PTRACER_SRC_LIST})
+add_executable(libzygisk_ptrace.so
+    ptracer/main.cpp
+    ptracer/ptracer.cpp
+    ptracer/utils.cpp
+)
 target_include_directories(libzygisk_ptrace.so PRIVATE include)
 target_link_libraries(libzygisk_ptrace.so log common)
 # Keep both hash formats for compatibility with Android 17's linker.

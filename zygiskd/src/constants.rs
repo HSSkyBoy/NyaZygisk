@@ -39,33 +39,26 @@ pub const MAX_LOG_LEVEL: LevelFilter = LevelFilter::Info;
 pub const PATH_MODULES_DIR: &str = "/data/adb/modules";
 
 /// Default runtime work directory (`/data/system_de/nyazygisk` unless overridden at build time).
-#[allow(dead_code)]
 pub const DEFAULT_WORK_DIR: &str = match option_env!("WORK_DIRECTORY") {
     Some(v) => v,
     None => "/data/system_de/nyazygisk",
 };
 
 /// Control socket filename inside the work directory (`<work_dir>/init_monitor`).
-#[allow(dead_code)]
 pub const MONITOR_SOCKET_NAME: &str = "init_monitor";
-/// Exclusive flock filename inside the work directory (`<work_dir>/monitor.lock`).
-#[allow(dead_code)]
-pub const MONITOR_LOCK_NAME: &str = "monitor.lock";
+/// Exclusive flock filename inside the work directory (`<work_dir>/init_monitor.lock`),
+/// matching `init_bridge::kLockName` for seamless hotinstall interoperability with v2.7.
+pub const MONITOR_LOCK_NAME: &str = "init_monitor.lock";
 /// Resident PID 1 lifecycle bridge library filename (`libsys_bridge.so`).
-#[allow(dead_code)]
 pub const BRIDGE_LIB_NAME: &str = "libsys_bridge.so";
 /// Dynamic `zn_modules.txt` target file read by `libsys_bridge.so` (`<work_dir>/init_targets`).
-#[allow(dead_code)]
 pub const INIT_TARGETS_FILE_NAME: &str = "init_targets";
 
 /// Exit codes returned by `zygisk-ptrace{64,32} trace ...`.
-#[allow(dead_code)]
 pub const TRACE_OK: i32 = 0;
 #[allow(dead_code)]
 pub const TRACE_FAILED: i32 = 1;
-#[allow(dead_code)]
 pub const TRACE_MAPPED_ONLY: i32 = 2;
-#[allow(dead_code)]
 pub const TRACE_DEFERRED: i32 = 3;
 #[allow(dead_code)]
 pub const TRACE_ROLLBACK_FAILED: i32 = 4;

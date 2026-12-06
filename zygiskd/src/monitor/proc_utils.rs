@@ -35,7 +35,6 @@ pub fn resolve_module_dir() -> PathBuf {
 }
 
 /// Resolves `/proc/self/exe` raw link target.
-#[allow(dead_code)]
 pub fn resolve_self_exe() -> Option<PathBuf> {
     fs::read_link("/proc/self/exe").ok()
 }
@@ -187,7 +186,6 @@ pub fn find_processes_by_exe(expected_exe: &str) -> Vec<i32> {
 }
 
 /// Finds all running Android Zygote processes (64-bit and 32-bit) spawned by `init` (`ppid == 1`).
-#[allow(dead_code)]
 pub fn find_zygotes() -> Vec<i32> {
     let mut zygotes = Vec::new();
     for exe in ["/system/bin/app_process64", "/system/bin/app_process32"] {

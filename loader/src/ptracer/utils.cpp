@@ -617,48 +617,6 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
 // --- Process Management ---
 
 /**
- * @brief Creates a fully detached daemon process using a double-fork.
- *
- * A double-fork ensures the final process is not a child of the original process,
- * but rather a child of init (PID 1). This prevents it from becoming a zombie
- * if the original parent exits without waiting for it.
- *
- * @return This function has different return values depending on which process is running:
- *         - In the **original parent process**, it returns the PID of the first child (> 0).
- *         - In the **final daemon (grandchild) process**, it returns 0.
- *         - On an initial fork error, it returns -1.
- */
-int fork_dont_care() {
-    pid_t pid = fork();
-    if (pid < 0) {
-        PLOGE("fork child");
-        return -1;  // Return -1 on the first fork failure.
-    }
-
-    if (pid > 0) {
-        // --- Original Parent Process ---
-        int status = 0;
-        while (waitpid(pid, &status, __WALL) == -1 && errno == EINTR) {}
-        return pid;
-    }
-
-    // --- First Child Process ---
-    // Use _exit() so parent stdio buffers and C++ destructors are never duplicated/flushed.
-    pid_t grandchild_pid = fork();
-    if (grandchild_pid < 0) {
-        PLOGE("fork grandchild");
-        _exit(1);
-    }
-
-    if (grandchild_pid > 0) {
-        _exit(0);
-    }
-
-    // --- Second Child (Grandchild / Daemon) Process ---
-    return 0;
-}
-
-/**
  * @brief Skips the currently trapped syscall for a tracee.
  */
 static bool tracee_skip_syscall(int pid) {
@@ -774,44 +732,9 @@ std::string get_program(int pid) {
     return buf;
 }
 
-bool atomic_write_file(const std::string &path, const std::string &data) {
-    std::string tmp_path = path + ".tmp";
-    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd == -1) {
-        PLOGE("open %s", tmp_path.c_str());
-        return false;
-    }
-    ssize_t written = write(fd, data.c_str(), data.size());
-    if (written == -1 || static_cast<size_t>(written) != data.size()) {
-        PLOGE("write %s", tmp_path.c_str());
-        close(fd);
-        unlink(tmp_path.c_str());
-        return false;
-    }
-    if (fsync(fd) == -1) {
-        PLOGE("fsync %s", tmp_path.c_str());
-        close(fd);
-        unlink(tmp_path.c_str());
-        return false;
-    }
-    close(fd);
-    if (rename(tmp_path.c_str(), path.c_str()) == -1) {
-        PLOGE("rename %s to %s", tmp_path.c_str(), path.c_str());
-        unlink(tmp_path.c_str());
-        return false;
-    }
-    return true;
-}
-
 /**
  * @brief Returns the module directory, resolved once from /proc/self/exe
  *        ($MODDIR/bin/zygisk-ptrace64 -> $MODDIR).
- *
- * Nothing the monitor needs may be named relative to the working directory. A hot install
- * renames the live module directory into ksud's trash, so a monitor that inherited it keeps
- * resolving to the retired copy until the next boot deletes it; the late-load entry point is
- * a root shell, whose working directory is wherever the user happened to be. Pinned on first
- * use so the answer stays the path the running binary was started from.
  */
 const std::string &get_module_dir() {
     static const std::string dir = [] {
@@ -822,8 +745,12 @@ const std::string &get_module_dir() {
             return std::string(".");
         }
         exe_path[len] = '\0';
-        // .../bin/zygisk-ptrace64 -> .../bin -> $MODDIR. Nesting is safe: bionic's dirname()
-        // returns a buffer it owns and accepts one back as input.
+        constexpr char kDeletedSuffix[] = " (deleted)";
+        constexpr size_t kDeletedLen = sizeof(kDeletedSuffix) - 1;
+        if (static_cast<size_t>(len) > kDeletedLen &&
+            memcmp(exe_path + len - kDeletedLen, kDeletedSuffix, kDeletedLen) == 0) {
+            exe_path[len - kDeletedLen] = '\0';
+        }
         return std::string(dirname(dirname(exe_path)));
     }();
     return dir;
@@ -956,21 +883,6 @@ std::vector<pid_t> find_processes_by_exe(std::string_view exe) {
     }
 
     return found;
-}
-
-/**
- * @brief Finds all running Android Zygote processes (64-bit and 32-bit) spawned by init.
- */
-std::vector<pid_t> find_zygotes() {
-    std::vector<pid_t> zygotes;
-    for (std::string_view exe : {"/system/bin/app_process64", "/system/bin/app_process32"}) {
-        for (auto pid : find_processes_by_exe(exe)) {
-            if (get_ppid(pid) == 1 && is_zygote_cmdline(pid)) {
-                zygotes.push_back(pid);
-            }
-        }
-    }
-    return zygotes;
 }
 
 /**

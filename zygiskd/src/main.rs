@@ -81,6 +81,7 @@ mod exclude;
 mod monitor;
 mod mount;
 mod root_impl;
+mod stage;
 mod utils;
 mod zn_companion;
 mod zn_config;
@@ -120,7 +121,7 @@ fn main() {
             let Some(dir) = args.get(2).map(String::as_str) else {
                 init_android_logger(process_name);
                 error!(
-                    "Usage: zygiskd [--workdir <path>] [monitor | ctl <action> | status | companion <fd> | zn-companion <lib> <fd> | version | root]"
+                    "Usage: zygiskd [--workdir <path>] [monitor | stage <name> | ctl <action> | status | companion <fd> | zn-companion <lib> <fd> | version | root]"
                 );
                 std::process::exit(1);
             };
@@ -142,6 +143,13 @@ fn main() {
         }
         Some("monitor") => {
             let code = monitor::run_monitor(effective_workdir);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some("stage") => {
+            let stage_name = rest.get(1).map(String::as_str);
+            let code = stage::handle_stage(effective_workdir, stage_name);
             if code != 0 {
                 std::process::exit(code);
             }
