@@ -1,3 +1,5 @@
+#include <android/dlext.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -6,33 +8,172 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/system_properties.h>
+#include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "daemon.hpp"
+#include "init_bridge_protocol.hpp"
 #include "logging.hpp"
 #include "main.hpp"
 #include "misc.hpp"
+#include "socket_utils.hpp"
 #include "utils.hpp"
 
+namespace {
+
+bool read_local_config_value(const char *key, std::string &out) {
+    out.clear();
+    const std::string path = zygiskd::GetTmpPath() + "/config.prop";
+    FILE *fp = fopen(path.c_str(), "re");
+    if (!fp) return false;
+    const size_t key_len = strlen(key);
+    char line[256];
+    bool found = false;
+    while (fgets(line, sizeof(line), fp) != nullptr) {
+        char *end = line + strlen(line);
+        while (end > line &&
+               (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) {
+            *--end = '\0';
+        }
+        if (strncmp(line, key, key_len) == 0 && line[key_len] == '=') {
+            out = line + key_len + 1;
+            found = true;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+std::string read_proc_selinux_ctx(pid_t pid) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/attr/current";
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    char buf[256] = {};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return {};
+    while (n > 0 && (buf[n - 1] == '\0' || buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+        --n;
+    }
+    return std::string(buf, static_cast<size_t>(n));
+}
+
+bool set_thread_sockcreate(const char *ctx) {
+    const char *val = (ctx && ctx[0] != '\0') ? ctx : "\n";
+    const size_t len = (ctx && ctx[0] != '\0') ? strlen(ctx) : 1;
+    int fd = open("/proc/thread-self/attr/sockcreate", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const std::string fallback =
+            "/proc/self/task/" + std::to_string(gettid()) + "/attr/sockcreate";
+        fd = open(fallback.c_str(), O_WRONLY | O_CLOEXEC);
+    }
+    if (fd < 0) return false;
+    ssize_t wrote = write(fd, val, len);
+    close(fd);
+    return wrote == static_cast<ssize_t>(len);
+}
+
+bool create_socketpair_in_ctx(int domain, int type, int sv[2], const std::string &ctx) {
+    const bool selinux_on = !ctx.empty() && access("/sys/fs/selinux/enforce", F_OK) == 0;
+    bool set_ctx = selinux_on && set_thread_sockcreate(ctx.c_str());
+    int rc = socketpair(domain, type, 0, sv);
+    int saved = errno;
+    if (set_ctx) (void) set_thread_sockcreate(nullptr);
+    errno = saved;
+    if (rc == 0) return true;
+    if (set_ctx) {
+        return socketpair(domain, type, 0, sv) == 0;
+    }
+    return false;
+}
+
+class ScopedThreadQuiesce {
+public:
+    explicit ScopedThreadQuiesce(pid_t leader) : leader_(leader) {
+        const std::string task_dir = "/proc/" + std::to_string(leader) + "/task";
+        DIR *dir = opendir(task_dir.c_str());
+        if (!dir) return;
+        struct dirent *de = nullptr;
+        while ((de = readdir(dir)) != nullptr) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            char *end = nullptr;
+            long val = strtol(de->d_name, &end, 10);
+            if (!end || *end != '\0' || val <= 0) continue;
+            const pid_t tid = static_cast<pid_t>(val);
+            if (tid == leader_) continue;
+            if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) continue;
+            if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0) {
+                ptrace(PTRACE_DETACH, tid, 0, 0);
+                continue;
+            }
+            bool stopped = false;
+            int st = 0;
+            for (;;) {
+                if (waitpid(tid, &st, __WALL) == -1) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (WIFEXITED(st) || WIFSIGNALED(st)) break;
+                if (WIFSTOPPED(st)) {
+                    if ((st >> 16) == PTRACE_EVENT_STOP || WSTOPSIG(st) == SIGSTOP) {
+                        stopped = true;
+                        break;
+                    }
+                    int sig = (st >> 16) == 0 ? WSTOPSIG(st) : 0;
+                    if (sig == SIGSTOP || sig == SIGTRAP) sig = 0;
+                    if (ptrace(PTRACE_CONT, tid, 0, sig) != 0) break;
+                }
+            }
+            if (stopped) {
+                paused_.push_back(tid);
+            } else {
+                ptrace(PTRACE_DETACH, tid, 0, 0);
+            }
+        }
+        closedir(dir);
+    }
+
+    ~ScopedThreadQuiesce() {
+        for (pid_t tid : paused_) {
+            ptrace(PTRACE_DETACH, tid, 0, 0);
+        }
+    }
+
+    ScopedThreadQuiesce(const ScopedThreadQuiesce &) = delete;
+    ScopedThreadQuiesce &operator=(const ScopedThreadQuiesce &) = delete;
+
+private:
+    pid_t leader_;
+    std::vector<pid_t> paused_;
+};
+
+}  // namespace
+
 /**
- * @brief Shared logic to remotely load and initialize the injector library.
+ * @brief Shared logic to remotely load and initialize the injected library.
  */
 static bool execute_remote_injection(int pid, struct user_regs_struct &regs, const char *lib_path,
-                                     TraceMode mode) {
+                                     TraceMode mode, bool *hooked) {
     struct RemoteStackCleaner {
         int pid;
         std::vector<std::pair<uintptr_t, size_t>> regions;
@@ -40,6 +181,14 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         uintptr_t push(struct user_regs_struct &target_regs, const char *str) {
             const size_t len = strlen(str) + 1;
             const uintptr_t addr = push_string(pid, target_regs, str);
+            if (addr != 0) {
+                regions.emplace_back(addr, len);
+            }
+            return addr;
+        }
+
+        uintptr_t push_raw(struct user_regs_struct &target_regs, const void *data, size_t len) {
+            const uintptr_t addr = push_bytes(pid, target_regs, data, len);
             if (addr != 0) {
                 regions.emplace_back(addr, len);
             }
@@ -70,10 +219,6 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     regs.pstate &= ~(3ULL << 10);
 #endif
 
-    // Reserve red-zone/scratch slack below the interrupted frame before pushing arguments.
-    regs.REG_SP = (regs.REG_SP - 256) & ~uintptr_t{0xf};
-    RemoteStackCleaner stack_cleaner{pid, {}};
-
     auto map = MapInfo::Scan(std::to_string(pid));
     auto local_map = MapInfo::Scan();
     auto libc_return_addr = find_module_return_addr(map, "libc.so");
@@ -81,21 +226,294 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         libc_return_addr = reinterpret_cast<void *>(0xdead0000);
     }
 
-    // Remotely call dlopen(lib_path, RTLD_NOW)
-    LOGV("executing remote call to dlopen(\"%s\")", lib_path);
-    auto dlopen_addr = find_func_addr(local_map, map, "libdl.so", "dlopen");
-    if (dlopen_addr == nullptr) {
-        LOGE("could not find address of dlopen in the target process");
-        return false;
+    bool init_bridge_resident = false;
+    std::string mapped_bridge_path;
+    if (mode == TraceMode::INIT_AGENT) {
+        if (find_module_base(map, "libc.so") == nullptr ||
+            (find_module_base(map, "libdl.so") == nullptr &&
+             find_func_addr(local_map, map, "libdl.so", "dlopen") == nullptr)) {
+            LOGW("PID %d lacks dynamic libc/libdl (static init?); cannot install PLT bridge", pid);
+            return false;
+        }
+        const std::string bridge_suffix = std::string("/") + init_bridge::kBridgeLibName;
+        const std::string deleted_suffix = bridge_suffix + " (deleted)";
+        for (const auto &info : map) {
+            if (info.path.ends_with(bridge_suffix)) {
+                init_bridge_resident = true;
+                mapped_bridge_path = info.path;
+                break;
+            }
+            if (info.path.ends_with(deleted_suffix)) {
+                init_bridge_resident = true;
+                mapped_bridge_path =
+                    info.path.substr(0, info.path.size() - strlen(" (deleted)"));
+                break;
+            }
+        }
     }
-    std::vector<long> args;
-    auto remote_lib_path = stack_cleaner.push(regs, lib_path);
-    if (remote_lib_path == 0) return false;
-    args.push_back((long) remote_lib_path);
-    args.push_back((long) RTLD_NOW);
-    auto remote_handle =
-        remote_call(pid, regs, (uintptr_t) dlopen_addr, (uintptr_t) libc_return_addr, args);
 
+    // State prepared upfront for TraceMode::ZN_OTHER before modifying target stack/regs.
+    std::vector<zygiskd::ZnPlanEntry> zn_plan;
+    std::vector<UniqueFd> zn_broker_fds;
+    UniqueFd local_lib_fd;
+    UniqueFd boot_host_fd;
+    UniqueFd boot_remote_fd;
+
+    if (mode == TraceMode::ZN_OTHER) {
+        std::string proc_path = get_program(pid);
+        constexpr std::string_view kDeleted = " (deleted)";
+        if (proc_path.size() > kDeleted.size() &&
+            proc_path.compare(proc_path.size() - kDeleted.size(), kDeleted.size(), kDeleted) == 0) {
+            proc_path.resize(proc_path.size() - kDeleted.size());
+        }
+        const auto slash = proc_path.rfind('/');
+        const std::string proc_name =
+            (slash == std::string::npos) ? proc_path : proc_path.substr(slash + 1);
+
+        zn_plan = zygiskd::GetZnFilePlan(proc_name, proc_path, 5);
+        if (zn_plan.empty()) {
+            LOGI("ZN_OTHER: no matching ZN modules for pid %d (%s), skipping", pid,
+                 proc_path.c_str());
+            if (hooked) *hooked = false;
+            return true;
+        }
+
+        if (find_module_base(map, "libc.so") == nullptr ||
+            find_func_addr(local_map, map, "libdl.so", "android_dlopen_ext") == nullptr ||
+            find_func_addr(local_map, map, "libdl.so", "dlsym") == nullptr) {
+            LOGE("ZN_OTHER: target pid %d lacks required libc/libdl symbols", pid);
+            return false;
+        }
+
+        local_lib_fd = UniqueFd(open(lib_path, O_RDONLY | O_CLOEXEC));
+        if (local_lib_fd.get() < 0) {
+            PLOGE("ZN_OTHER: open %s", lib_path);
+            return false;
+        }
+
+        const std::string target_ctx = read_proc_selinux_ctx(pid);
+        int boot_sv[2] = {-1, -1};
+        if (!create_socketpair_in_ctx(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, boot_sv, target_ctx)) {
+            PLOGE("ZN_OTHER: socketpair bootstrap");
+            return false;
+        }
+        boot_host_fd = UniqueFd(boot_sv[0]);
+        boot_remote_fd = UniqueFd(boot_sv[1]);
+
+        zn_broker_fds.reserve(zn_plan.size());
+        for (const auto &entry : zn_plan) {
+            int broker_client = -1;
+            if (entry.companion) {
+                int bsv[2] = {-1, -1};
+                if (create_socketpair_in_ctx(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, bsv, target_ctx)) {
+                    struct timeval tv{.tv_sec = 3, .tv_usec = 0};
+                    setsockopt(bsv[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                    if (zygiskd::RegisterZnCompanionBroker(entry.lib_path, bsv[1])) {
+                        broker_client = bsv[0];
+                    } else {
+                        close(bsv[0]);
+                    }
+                    close(bsv[1]);
+                }
+            }
+            zn_broker_fds.emplace_back(broker_client);
+        }
+    }
+
+    // Reserve red-zone/scratch slack below the interrupted frame before pushing arguments.
+    regs.REG_SP = (regs.REG_SP - 256) & ~uintptr_t{0xf};
+    RemoteStackCleaner stack_cleaner{pid, {}};
+
+    uintptr_t remote_handle = 0;
+    int remote_boot_fd = -1;
+
+    if (mode == TraceMode::ZN_OTHER) {
+        auto socket_fn = find_func_addr(local_map, map, "libc.so", "socket");
+        auto bind_fn = find_func_addr(local_map, map, "libc.so", "bind");
+        auto recvmsg_fn = find_func_addr(local_map, map, "libc.so", "recvmsg");
+        auto close_fn = find_func_addr(local_map, map, "libc.so", "close");
+        auto android_dlopen_ext_fn =
+            find_func_addr(local_map, map, "libdl.so", "android_dlopen_ext");
+        if (!socket_fn || !bind_fn || !recvmsg_fn || !close_fn || !android_dlopen_ext_fn) {
+            LOGE("ZN_OTHER: missing required remote syscall/dl symbols");
+            return false;
+        }
+
+        std::vector<long> args{AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0};
+        bool call_ok = false;
+        auto rsock_ret = remote_call(pid, regs, reinterpret_cast<uintptr_t>(socket_fn),
+                                     reinterpret_cast<uintptr_t>(libc_return_addr), args, &call_ok);
+        if (!call_ok || static_cast<int>(rsock_ret) < 0) {
+            LOGE("ZN_OTHER: remote socket() failed");
+            return false;
+        }
+        const int rsock = static_cast<int>(rsock_ret);
+        auto close_remote_fd = [&](int rfd) {
+            if (rfd < 0) return;
+            std::vector<long> cargs{rfd};
+            (void) remote_call(pid, regs, reinterpret_cast<uintptr_t>(close_fn),
+                               reinterpret_cast<uintptr_t>(libc_return_addr), cargs);
+        };
+
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const int nlen = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
+                                  "nyazygisk_zn_%d_%d", getpid(), pid);
+        const socklen_t addrlen = static_cast<socklen_t>(sizeof(sa_family_t) + 1 + nlen);
+        auto remote_addr = stack_cleaner.push_raw(regs, &addr, sizeof(addr));
+        if (!remote_addr) {
+            close_remote_fd(rsock);
+            return false;
+        }
+        args = {rsock, static_cast<long>(remote_addr), static_cast<long>(addrlen)};
+        call_ok = false;
+        auto bind_ret = remote_call(pid, regs, reinterpret_cast<uintptr_t>(bind_fn),
+                                    reinterpret_cast<uintptr_t>(libc_return_addr), args, &call_ok);
+        if (!call_ok || static_cast<int>(bind_ret) != 0) {
+            LOGE("ZN_OTHER: remote bind() failed");
+            close_remote_fd(rsock);
+            return false;
+        }
+
+        int lsock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (lsock < 0) {
+            PLOGE("ZN_OTHER: local socket");
+            close_remote_fd(rsock);
+            return false;
+        }
+        uint8_t send_byte = 1;
+        struct iovec siov{.iov_base = &send_byte, .iov_len = sizeof(send_byte)};
+        union {
+            char buf[CMSG_SPACE(sizeof(int) * 2)];
+            struct cmsghdr align;
+        } sctrl{};
+        struct msghdr smsg{};
+        smsg.msg_name = &addr;
+        smsg.msg_namelen = addrlen;
+        smsg.msg_iov = &siov;
+        smsg.msg_iovlen = 1;
+        smsg.msg_control = sctrl.buf;
+        smsg.msg_controllen = sizeof(sctrl.buf);
+        auto *scmsg = CMSG_FIRSTHDR(&smsg);
+        scmsg->cmsg_level = SOL_SOCKET;
+        scmsg->cmsg_type = SCM_RIGHTS;
+        scmsg->cmsg_len = CMSG_LEN(sizeof(int) * 2);
+        const int fds_to_send[2] = {local_lib_fd.get(), boot_remote_fd.get()};
+        memcpy(CMSG_DATA(scmsg), fds_to_send, sizeof(fds_to_send));
+        smsg.msg_controllen = scmsg->cmsg_len;
+        ssize_t sent = sendmsg(lsock, &smsg, 0);
+        int send_errno = errno;
+        close(lsock);
+        local_lib_fd = UniqueFd();
+        boot_remote_fd = UniqueFd();
+        if (sent != static_cast<ssize_t>(sizeof(send_byte))) {
+            errno = send_errno;
+            PLOGE("ZN_OTHER: sendmsg SCM_RIGHTS");
+            close_remote_fd(rsock);
+            return false;
+        }
+
+        uint32_t dummy_rx = 0;
+        auto remote_dummy = stack_cleaner.push_raw(regs, &dummy_rx, sizeof(dummy_rx));
+        struct iovec riov{.iov_base = reinterpret_cast<void *>(remote_dummy), .iov_len = sizeof(dummy_rx)};
+        auto remote_iov = stack_cleaner.push_raw(regs, &riov, sizeof(riov));
+        std::array<char, CMSG_SPACE(sizeof(int) * 2)> rctrl{};
+        auto remote_cmsg = stack_cleaner.push_raw(regs, rctrl.data(), rctrl.size());
+        struct msghdr rmsg{};
+        rmsg.msg_iov = reinterpret_cast<struct iovec *>(remote_iov);
+        rmsg.msg_iovlen = 1;
+        rmsg.msg_control = reinterpret_cast<void *>(remote_cmsg);
+        rmsg.msg_controllen = rctrl.size();
+        auto remote_rmsg = stack_cleaner.push_raw(regs, &rmsg, sizeof(rmsg));
+        if (!remote_dummy || !remote_iov || !remote_cmsg || !remote_rmsg) {
+            close_remote_fd(rsock);
+            return false;
+        }
+
+        args = {rsock, static_cast<long>(remote_rmsg), MSG_CMSG_CLOEXEC};
+        call_ok = false;
+        auto recvd = remote_call(pid, regs, reinterpret_cast<uintptr_t>(recvmsg_fn),
+                                 reinterpret_cast<uintptr_t>(libc_return_addr), args, &call_ok);
+        close_remote_fd(rsock);
+        if (!call_ok || static_cast<ssize_t>(recvd) != 1) {
+            LOGE("ZN_OTHER: remote recvmsg() failed (ret=%zd)", static_cast<ssize_t>(recvd));
+            return false;
+        }
+
+        struct msghdr out_msg{};
+        if (read_proc(pid, remote_rmsg, &out_msg, sizeof(out_msg)) !=
+                static_cast<ssize_t>(sizeof(out_msg)) ||
+            read_proc(pid, remote_cmsg, rctrl.data(), rctrl.size()) !=
+                static_cast<ssize_t>(rctrl.size())) {
+            return false;
+        }
+        out_msg.msg_control = rctrl.data();
+        out_msg.msg_controllen =
+            std::min(static_cast<size_t>(out_msg.msg_controllen), rctrl.size());
+        auto *rcmsg = CMSG_FIRSTHDR(&out_msg);
+        int passed_fds[2] = {-1, -1};
+        if (!rcmsg || rcmsg->cmsg_level != SOL_SOCKET || rcmsg->cmsg_type != SCM_RIGHTS ||
+            rcmsg->cmsg_len < CMSG_LEN(sizeof(int) * 2)) {
+            LOGE("ZN_OTHER: target failed to receive SCM_RIGHTS descriptors (flags=0x%x)",
+                 out_msg.msg_flags);
+            return false;
+        }
+        memcpy(passed_fds, CMSG_DATA(rcmsg), sizeof(passed_fds));
+        const int remote_lib_fd = passed_fds[0];
+        remote_boot_fd = passed_fds[1];
+        if (remote_lib_fd < 0 || remote_boot_fd < 0) {
+            close_remote_fd(remote_lib_fd);
+            close_remote_fd(remote_boot_fd);
+            return false;
+        }
+
+        auto remote_lib_name = stack_cleaner.push(regs, "libzygisk.so");
+        android_dlextinfo dlext{};
+        dlext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+        dlext.library_fd = remote_lib_fd;
+        auto remote_dlext = stack_cleaner.push_raw(regs, &dlext, sizeof(dlext));
+        if (!remote_lib_name || !remote_dlext) {
+            close_remote_fd(remote_lib_fd);
+            close_remote_fd(remote_boot_fd);
+            return false;
+        }
+        args = {static_cast<long>(remote_lib_name), RTLD_NOW, static_cast<long>(remote_dlext)};
+        remote_handle =
+            remote_call(pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
+                        reinterpret_cast<uintptr_t>(libc_return_addr), args);
+        close_remote_fd(remote_lib_fd);
+        if (remote_handle == 0) {
+            close_remote_fd(remote_boot_fd);
+            remote_boot_fd = -1;
+        }
+    } else {
+        auto dlopen_addr = find_func_addr(local_map, map, "libdl.so", "dlopen");
+        if (dlopen_addr == nullptr) {
+            LOGE("could not find address of dlopen in the target process");
+            return false;
+        }
+        if (init_bridge_resident && !mapped_bridge_path.empty()) {
+            auto remote_resident_path = stack_cleaner.push(regs, mapped_bridge_path.c_str());
+            if (remote_resident_path != 0) {
+                std::vector<long> noload_args{static_cast<long>(remote_resident_path),
+                                              RTLD_NOLOAD | RTLD_NOW};
+                remote_handle =
+                    remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlopen_addr),
+                                reinterpret_cast<uintptr_t>(libc_return_addr), noload_args);
+            }
+        }
+        if (remote_handle == 0) {
+            LOGV("executing remote call to dlopen(\"%s\")", lib_path);
+            auto remote_lib_path = stack_cleaner.push(regs, lib_path);
+            if (remote_lib_path == 0) return false;
+            std::vector<long> args{static_cast<long>(remote_lib_path), RTLD_NOW};
+            remote_handle =
+                remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlopen_addr),
+                            reinterpret_cast<uintptr_t>(libc_return_addr), args);
+        }
+    }
+
+    std::vector<long> args;
     if (remote_handle == 0) {
         LOGE("remote call to dlopen failed, retrieving error message with dlerror");
 
@@ -108,7 +526,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         // Remotely call dlerror() (takes no arguments)
         args.clear();
         auto dlerror_str_addr =
-            remote_call(pid, regs, (uintptr_t) dlerror_addr, (uintptr_t) libc_return_addr, args);
+            remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlerror_addr),
+                        reinterpret_cast<uintptr_t>(libc_return_addr), args);
 
         if (dlerror_str_addr == 0) {
             LOGE("remote call to dlerror returned null");
@@ -125,7 +544,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         args.clear();
         args.push_back(dlerror_str_addr);
         auto dlerror_len =
-            remote_call(pid, regs, (uintptr_t) strlen_addr, (uintptr_t) libc_return_addr, args);
+            remote_call(pid, regs, reinterpret_cast<uintptr_t>(strlen_addr),
+                        reinterpret_cast<uintptr_t>(libc_return_addr), args);
 
         if (dlerror_len == 0 || dlerror_len > 4096) {
             LOGE("dlerror string length is invalid (%" PRIuPTR ")", dlerror_len);
@@ -167,16 +587,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     map = MapInfo::Scan(std::to_string(pid));
     void *start_addr = nullptr;
     size_t block_size = 0;
-    // Use the pathname only to identify the library once, then collect its mappings by
-    // device and inode. A substring test is not a safe key for the collection pass: a
-    // "(deleted)" suffix on a replaced file, or any second mapping whose path merely
-    // contains the same basename, would be folded into the range we later unmap.
-    // dev+inode names the file itself, and it also excludes anonymous mappings, whose
-    // inode is zero.
     dev_t lib_dev = 0;
     ino_t lib_inode = 0;
+    const char *lib_basename = strrchr(lib_path, '/');
+    lib_basename = lib_basename ? lib_basename + 1 : lib_path;
     for (const auto &info : map) {
-        if (info.inode != 0 && info.path.find("libzygisk.so") != std::string::npos) {
+        if (info.inode != 0 && info.path.find(lib_basename) != std::string::npos) {
             lib_dev = info.dev;
             lib_inode = info.inode;
             break;
@@ -198,7 +614,78 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     LOGV("found injected library mapped from %p with total size %zu [dev %u:%u inode %lu]",
          start_addr, block_size, major(lib_dev), minor(lib_dev), (unsigned long) lib_inode);
 
-    // Remotely call our entry(start_addr, block_size, path) function
+    if (mode == TraceMode::ZN_OTHER) {
+        std::string cfg_val;
+        const uint8_t anon_mem =
+            (read_local_config_value("anonymous_memory", cfg_val) && cfg_val == "1") ? 1 : 0;
+        const uint8_t custom_linker =
+            (read_local_config_value("custom_linker", cfg_val) && cfg_val == "1") ? 1 : 0;
+        uint8_t plt_engine = 0;
+        if (read_local_config_value("plt_engine", cfg_val)) {
+            if (cfg_val == "lsplt") {
+                plt_engine = 2;
+            } else if (cfg_val == "bytehook") {
+                plt_engine = 1;
+            }
+        }
+
+        std::thread boot_thread([&]() {
+            const int bfd = boot_host_fd.get();
+            const uint8_t hdr[3] = {anon_mem, custom_linker, plt_engine};
+            if (socket_utils::xwrite(bfd, hdr, sizeof(hdr)) != sizeof(hdr) ||
+                !socket_utils::write_usize(bfd, zn_plan.size())) {
+                return;
+            }
+            for (size_t i = 0; i < zn_plan.size(); ++i) {
+                const auto &item = zn_plan[i];
+                if (!socket_utils::write_string(bfd, item.lib_path) ||
+                    !socket_utils::write_u8(bfd, item.companion ? 1 : 0) ||
+                    !socket_utils::send_fd(bfd, item.lib_fd.get())) {
+                    return;
+                }
+                if (item.companion) {
+                    const bool has_broker = zn_broker_fds[i].get() >= 0;
+                    if (!socket_utils::write_u8(bfd, has_broker ? 1 : 0)) return;
+                    if (has_broker && !socket_utils::send_fd(bfd, zn_broker_fds[i].get())) return;
+                }
+            }
+            for (size_t i = 0; i < zn_plan.size(); ++i) {
+                std::string reported_path = socket_utils::read_string(bfd);
+                if (reported_path.empty()) break;
+                uint8_t loaded = socket_utils::read_u8(bfd);
+                zygiskd::ReportZnModule(reported_path, loaded != 0);
+            }
+        });
+
+        args.clear();
+        args.push_back(reinterpret_cast<uintptr_t>(start_addr));
+        args.push_back(block_size);
+        args.push_back(static_cast<long>(static_cast<uintptr_t>(remote_boot_fd)));
+        args.push_back(mode);
+        bool entry_returned = false;
+        auto reported = remote_call(pid, regs, injector_entry,
+                                    reinterpret_cast<uintptr_t>(libc_return_addr), args,
+                                    &entry_returned);
+        if (!entry_returned) {
+            shutdown(boot_host_fd.get(), SHUT_RDWR);
+            auto close_fn = find_func_addr(local_map, map, "libc.so", "close");
+            if (close_fn && remote_boot_fd >= 0) {
+                std::vector<long> cargs{remote_boot_fd};
+                (void) remote_call(pid, regs, reinterpret_cast<uintptr_t>(close_fn),
+                                   reinterpret_cast<uintptr_t>(libc_return_addr), cargs);
+            }
+            boot_thread.join();
+            LOGE("ZN_OTHER: injector entry did not return cleanly in pid %d", pid);
+            return false;
+        }
+        boot_thread.join();
+        if (hooked != nullptr) {
+            *hooked = static_cast<uint32_t>(reported) != 0;
+        }
+        return true;
+    }
+
+    // Remotely call our entry(start_addr, block_size, path, mode) function
     LOGI("calling the injector's entry function to initialize NyaZygisk");
     args.clear();
     args.push_back((uintptr_t) start_addr);
@@ -207,52 +694,45 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     if (remote_tmp_path == 0) return false;
     args.push_back((long) remote_tmp_path);
     args.push_back(mode);
-    // entry() returns void, so only `ok` tells a clean return from a crash inside it. A
-    // crash there has already damaged the target -- it ran our code on its own stack -- but
-    // reporting success would hide that behind an injected process that misbehaves later.
+
+    uintptr_t reported = 0;
     bool entry_returned = false;
-    remote_call(pid, regs, injector_entry, (uintptr_t) libc_return_addr, args, &entry_returned);
+    if (mode == TraceMode::INIT_AGENT) {
+        ScopedThreadQuiesce quiesce(pid);
+        reported =
+            remote_call(pid, regs, injector_entry, (uintptr_t) libc_return_addr, args,
+                        &entry_returned);
+    } else {
+        reported =
+            remote_call(pid, regs, injector_entry, (uintptr_t) libc_return_addr, args,
+                        &entry_returned);
+    }
     if (!entry_returned) {
         LOGE("the injector's entry function did not return cleanly in process %d", pid);
         return false;
     }
 
+    if (mode == TraceMode::INIT_AGENT && static_cast<uint32_t>(reported) == 0 &&
+        !init_bridge_resident) {
+        if (auto dlclose_addr = find_func_addr(local_map, map, "libdl.so", "dlclose")) {
+            args = {static_cast<long>(remote_handle)};
+            (void) remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlclose_addr),
+                               reinterpret_cast<uintptr_t>(libc_return_addr), args);
+        }
+        if (hooked != nullptr) *hooked = false;
+        return true;
+    }
+
+    if (hooked != nullptr) {
+        *hooked = static_cast<uint32_t>(reported) != 0;
+        if (!*hooked) LOGW("pid %d has our library mapped but got no hooks", pid);
+    }
     return true;
 }
 
-/**
- * @brief Injects a shared library into a running process at its main entry point.
- *
- * This function orchestrates the core injection logic. It attaches to the target process,
- * intercepts its execution just before the first instruction, and uses this opportunity
- * to load a shared library (`libzygisk.so`) into the process's address space.
- *
- * The strategy is as follows:
- * 1.  **Parse Kernel Argument Block**: Read the process's stack to find the location of program
- *     arguments, environment variables, and the ELF Auxiliary Vector (auxv).
- * 2.  **Find Entry Point**: From the auxv, extract the `AT_ENTRY` value, which is the memory
- *     address of the program's first executable instruction. The dynamic linker has already
- *     run at this stage, making libraries like `libdl.so` available.
- * 3.  **Hijack Execution**: Overwrite the `AT_ENTRY` value in the process's memory with a
- *     deliberately invalid address. When the process is resumed, it will immediately trigger a
- *     segmentation fault (`SIGSEGV`), which we, as the tracer, can catch. This is a reliable
- *     way to pause the process at the perfect moment.
- * 4.  **execute_remote_injection**: Once the process is paused, we restore the original entry
- * point. We then use `ptrace` to execute functions within the target process's context.
- *     - Remotely call `dlopen()` to load our library.
- *     - Remotely call `dlsym()` to find the address of our library's `entry` function.
- *     - Remotely call our `entry` function to initialize NeoZygisk.
- * 5.  **Restore State**: After injection, restore all CPU registers, which allows the original
- *     entry point to be called when the process is fully resumed.
- *
- * @param pid The Process ID of the target (e.g., Zygote).
- * @param lib_path The absolute path to the shared library to be injected.
- * @return True on successful injection, false otherwise.
- */
-bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
+bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
     LOGI("starting early library injection for PID: %d, library: %s", pid, lib_path);
 
-    // Backup of the target's registers, to be restored before detaching.
     struct user_regs_struct regs{}, backup{};
     auto map = MapInfo::Scan(std::to_string(pid));
     if (!get_regs(pid, regs)) {
@@ -260,11 +740,6 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
         return false;
     }
 
-    // --- Step 1 & 2: Parse Kernel Argument Block to Find Entry Point ---
-    // The stack pointer (SP) at process startup points to the Kernel Argument Block.
-    // We parse this structure to locate argc, argv, envp, and the auxiliary vector (auxv).
-    // Ref:
-    // https://cs.android.com/android/platform/superproject/main/+/main:bionic/libc/private/KernelArgumentBlock.h
     LOGV("reading kernel argument block from stack pointer: 0x%lx", (unsigned long) regs.REG_SP);
     auto sp = static_cast<uintptr_t>(regs.REG_SP);
 
@@ -279,8 +754,6 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
     auto argv = reinterpret_cast<char **>(sp + sizeof(uintptr_t));
     auto envp = argv + argc + 1;
 
-    // Iterate past the environment variables to find the start of the auxiliary vector.
-    // The end of envp is marked by a null pointer.
     auto p = envp;
     bool found_env_end = false;
     for (size_t i = 0; i < 4096; ++i) {
@@ -300,12 +773,10 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
         LOGE("envp terminator not found within limit for PID %d", pid);
         return false;
     }
-    p++;  // Skip the final null pointer to get to auxv.
+    p++;
     auto auxv = reinterpret_cast<ElfW(auxv_t) *>(p);
     LOGV("parsed process startup info: argc=%d, argv=%p, envp=%p, auxv=%p", argc, argv, envp, auxv);
 
-    // Now, scan the auxiliary vector to find AT_ENTRY. This gives us the program's
-    // entry address, which is where execution will begin.
     uintptr_t entry_addr = 0;
     uintptr_t addr_of_entry_addr = 0;
     auto v = auxv;
@@ -316,7 +787,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
             return false;
         }
         if (buf.a_type == AT_NULL) {
-            break;  // End of auxiliary vector.
+            break;
         }
         if (buf.a_type == AT_ENTRY) {
             entry_addr = (uintptr_t) buf.a_un.a_val;
@@ -333,10 +804,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
     }
     LOGI("found program entry point at 0x%" PRIxPTR, entry_addr);
 
-    // --- Step 3: Intercept Entry Point ---
-    // Temporarily replace AT_ENTRY with a sentinel address so the process traps at entry.
     LOGV("setting entry point breakpoint to intercept execution");
-    // For arm32 compatibility, we set the last bit to the same as the entry address.
     uintptr_t break_addr = (-0x05ec1cff & ~1) | (entry_addr & 1);
     if (write_proc(pid, addr_of_entry_addr, &break_addr, sizeof(break_addr)) !=
         static_cast<ssize_t>(sizeof(break_addr))) {
@@ -376,7 +844,6 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
             } else if (sig == SIGSTOP) {
                 continue;
             } else {
-                // Forward non-fatal async signals (e.g. SIGCHLD) instead of aborting early.
                 LOGV("forwarding pre-entry signal %d to PID %d", sig, pid);
                 forward_sig = sig;
                 continue;
@@ -384,12 +851,10 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
         }
     }
 
-    // Verify we are truly at the trap
     if (!get_regs(pid, regs)) {
         LOGE("failed to get registers after SIGSEGV for PID %d", pid);
         return false;
     }
-    // Sanity check: ensure we stopped at our invalid address.
     if (static_cast<uintptr_t>(regs.REG_IP & ~1) != (break_addr & ~1)) {
         LOGE("process stopped at unexpected address 0x%lx, expected ~0x%" PRIxPTR,
              (unsigned long) regs.REG_IP, break_addr);
@@ -398,8 +863,6 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
 
     LOGI("successfully intercepted process %d at its entry point", pid);
 
-    // --- Step 4: Remote Code Execution ---
-    // First, restore the original entry point in memory.
     entry_guard.active = false;
     if (write_proc(pid, addr_of_entry_addr, &entry_addr, sizeof(entry_addr)) !=
         static_cast<ssize_t>(sizeof(entry_addr))) {
@@ -407,15 +870,10 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
         return false;
     }
 
-    // Backup the current registers before we start making remote calls.
-    // It is vital we keep the original PSTATE intact in the backup, so
-    // the original executable can securely validate its own BTI pad upon final resume.
     memcpy(&backup, &regs, sizeof(regs));
 
-    bool ok = execute_remote_injection(pid, regs, lib_path, mode);
+    bool ok = execute_remote_injection(pid, regs, lib_path, mode, hooked);
 
-    // --- Step 5: Restore State ---
-    // Always restore original registers (even on injection failure) so the process can resume cleanly.
     backup.REG_IP = (long) entry_addr;
     LOGI("restoring registers before resuming normal execution");
     if (!set_regs(pid, backup)) {
@@ -426,7 +884,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode) {
     return ok;
 }
 
-bool inject_after_start(int pid, const char *lib_path, TraceMode mode) {
+bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
     LOGI("starting late library injection for PID: %d, library: %s", pid, lib_path);
 
     struct user_regs_struct regs{}, backup{};
@@ -435,14 +893,8 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode) {
         return false;
     }
 
-    // Backup current registers (this includes the current Instruction Pointer).
     memcpy(&backup, &regs, sizeof(regs));
 
-    // The process was interrupted and is likely sleeping inside a syscall.
-    // If we simply change REG_IP and continue, the kernel's syscall restart logic
-    // will kick in and decrement the instruction pointer by 2 (x86) or 4 (ARM),
-    // throwing execution into invalid padding bytes (SIGTRAP) before dlopen.
-    // We must artificially clear the syscall state from our working registers.
 #if defined(__x86_64__)
     regs.orig_rax = -1;
     regs.rax = 0;
@@ -486,14 +938,11 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode) {
         }
     } sig_guard(pid);
 
-    // Execute the shared remote injection logic
-    bool success = execute_remote_injection(pid, regs, lib_path, mode);
+    bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked);
 
     // After remote_call() triggers a userspace SIGSEGV at libc_return_addr, the kernel
-    // clears in_syscall state. If the tracee was originally paused inside an interruptible
-    // syscall (e.g. ppoll/epoll_pwait), backup.REG_RET holds an internal -ERESTART* value
-    // (-512..-516). Restoring it directly leaks errno 512..516 to userspace (crashing
-    // ZygoteServer Os.poll). Rewrite those internal restart codes to -EINTR (-4).
+    // clears in_syscall state. Rewrite -ERESTART* (-512..-516) to -EINTR (-4) so a
+    // tracee interrupted in ppoll/epoll_pwait (including PID 1) never leaks errno 512..516.
     long ret_val = static_cast<long>(backup.REG_RET);
     if (ret_val == -512 || ret_val == -513 || ret_val == -514 || ret_val == -516) {
         LOGV("rewriting kernel restart code %ld to -EINTR for PID %d", ret_val, pid);
@@ -507,10 +956,6 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode) {
 #endif
     }
 
-    // Restore State directly, whether or not the injection worked: the target is running
-    // with the registers we modified, and resuming it with those would send it to our fake
-    // return address.
-    // The instruction pointer (REG_IP) is already correct in the backup.
     LOGI("restoring registers before resuming normal execution");
     if (!set_regs(pid, backup)) {
         LOGE("failed to restore original registers for PID %d", pid);
@@ -520,12 +965,9 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode) {
     return success;
 }
 
-// Macro helper to check for specific ptrace stop events.
 #define STOPPED_WITH(sig, event)                                                                   \
     (WIFSTOPPED(status) && WSTOPSIG(status) == (sig) && (status >> 16) == (event))
 
-// Common wait routine to avoid repetition.
-// Returns false if wait failed or process died unexpectedly.
 static bool wait_for_process(int pid, int *status) {
     while (waitpid(pid, status, __WALL) < 0) {
         if (errno == EINTR) continue;
@@ -535,23 +977,8 @@ static bool wait_for_process(int pid, int *status) {
     return true;
 }
 
-/**
- * @brief Copies the library to a world-readable temporary file to bypass DAC restrictions.
- *
- * Kept for debugging: when the work directory is somewhere the target cannot read, point
- * perform_injection() at this instead of the packaged library to find out whether a failed
- * injection is a permission problem or something else. It is deliberately not wired into
- * the normal path -- it only relocates the library, while the control socket stays where it
- * is, so it cannot on its own make an unreachable work directory usable.
- *
- * @param src_path The original path (e.g., /data/system_de/nyazygisk/lib64/libzygisk.so)
- * @return The path to the temporary file, or an empty string on failure.
- */
 [[maybe_unused]] static std::string copy_to_temp(const std::string &src_path) {
     char tmp_path[] = "/data/local/tmp/zygisk_XXXXXX.so";
-
-    // mkstemps securely creates the file with a random 6-character string replacing XXXXXX.
-    // The '3' tells it to preserve the ".so" suffix.
     int fd_out = mkstemps(tmp_path, 3);
     if (fd_out < 0) {
         PLOGE("failed to create temporary file in /data/local/tmp");
@@ -566,7 +993,6 @@ static bool wait_for_process(int pid, int *status) {
         return "";
     }
 
-    // Copy contents
     char buf[4096];
     ssize_t bytes_read;
     while ((bytes_read = read(fd_in, buf, sizeof(buf))) > 0) {
@@ -582,7 +1008,6 @@ static bool wait_for_process(int pid, int *status) {
     close(fd_in);
     close(fd_out);
 
-    // Make the file world-readable (and executable) so UID 1000 (system_server) can load it.
     if (chmod(tmp_path, 0755) != 0) {
         PLOGE("failed to chmod temporary library %s", tmp_path);
     }
@@ -591,26 +1016,19 @@ static bool wait_for_process(int pid, int *status) {
     return std::string(tmp_path);
 }
 
-/**
- * @brief Injects the Zygisk library into the main thread.
- *
- * Shared logic between Seize and Attach methods.
- */
-static bool perform_injection(int pid, TraceMode mode) {
+static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
     std::string lib_path = zygiskd::GetTmpPath();
-    lib_path += "/lib" LP_SELECT("", "64") "/libzygisk.so";
-    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER;
+    lib_path += "/lib" LP_SELECT("", "64") "/";
+    lib_path += (mode == TraceMode::INIT_AGENT) ? init_bridge::kBridgeLibName : "libzygisk.so";
+    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER ||
+                           mode == TraceMode::INIT_AGENT;
 
     if (process_started) {
-        return inject_after_start(pid, lib_path.c_str(), mode);
+        return inject_after_start(pid, lib_path.c_str(), mode, hooked);
     }
-    return inject_before_start(pid, lib_path.c_str(), mode);
+    return inject_before_start(pid, lib_path.c_str(), mode, hooked);
 }
 
-// The injector scrubs task->ptrace_message with a seccomp event, which the kernel raises only
-// for a tracer that asked for it: without this flag it answers -ENOSYS and skips the event.
-// Kept out of the attach itself, since a kernel that refuses the flag would refuse the attach
-// with it, and losing the scrub beats losing the injection.
 static void arm_seccomp_events(int pid, int options) {
     if (!kernel_keeps_ptrace_message()) return;
     if (ptrace(PTRACE_SETOPTIONS, pid, 0, options | PTRACE_O_TRACESECCOMP) == -1) {
@@ -618,31 +1036,21 @@ static void arm_seccomp_events(int pid, int options) {
     }
 }
 
-/**
- * @brief Executes the GKI 2.0 Workaround and detaches.
- *
- * Advances the process by one syscall to clear internal kernel ptrace state
- * before finally detaching.
- */
 static bool detach_with_gki_workaround(int pid, int detach_signal) {
     int status;
     LOGV("applying GKI 2.0 workaround (step syscall) before detach");
 
-    // 1. Advance to next syscall entry/exit to clear signal-stop state
     if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1) {
         PLOGE("ptrace(PTRACE_SYSCALL) on PID %d", pid);
-        ptrace(PTRACE_DETACH, pid, 0, detach_signal);  // Try to detach anyway
-        return false;
-    }
-
-    // 2. Wait for the syscall stop
-    if (!wait_for_process(pid, &status)) {
-        // If wait fails, force detach
         ptrace(PTRACE_DETACH, pid, 0, detach_signal);
         return false;
     }
 
-    // 3. Clean detach
+    if (!wait_for_process(pid, &status)) {
+        ptrace(PTRACE_DETACH, pid, 0, detach_signal);
+        return false;
+    }
+
     if (ptrace(PTRACE_DETACH, pid, 0, detach_signal) == -1) {
         PLOGE("ptrace(PTRACE_DETACH) on PID %d", pid);
         return false;
@@ -652,21 +1060,21 @@ static bool detach_with_gki_workaround(int pid, int detach_signal) {
 
 // --- Strategy 1: PTRACE_SEIZE (Preferred) ---
 
-static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno) {
+static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *hooked,
+                             bool require_idle, bool *deferred) {
     LOGI("attempting trace_seize on PID %d", pid);
     if (seize_errno) *seize_errno = 0;
 
-    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER;
+    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER ||
+                           mode == TraceMode::INIT_AGENT;
 
     int options = process_started ? 0 : PTRACE_O_EXITKILL;
-    // PTRACE_O_EXITKILL ensures target dies if we crash, preventing a zombie state.
     if (ptrace(PTRACE_SEIZE, pid, 0, options) == -1) {
         if (seize_errno) *seize_errno = errno;
         return false;
     }
 
     if (process_started) {
-        // PTRACE_SEIZE does NOT stop the process. We must explicitly interrupt it.
         LOGV("late mode: sending PTRACE_INTERRUPT to pause the running process");
         if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == -1) {
             PLOGE("ptrace(PTRACE_INTERRUPT) on PID %d", pid);
@@ -676,15 +1084,10 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno) {
     }
 
     int status;
-// Helper macro for local flow control
 #define BAIL_AND_DETACH                                                                            \
     ptrace(PTRACE_DETACH, pid, 0, 0);                                                              \
     return false;
 
-    // Wait for the initial Seize stop, forwarding any unrelated signals that race ahead of it.
-    // Spawn flow (already SIGSTOPped): SIGSTOP, with PTRACE_EVENT_STOP or plain event 0
-    // if the target was already in a stopped state from the monitor hand-off.
-    // Late flow (PTRACE_INTERRUPT):    SIGTRAP + PTRACE_EVENT_STOP
     bool valid_stop = false;
     for (;;) {
         if (!wait_for_process(pid, &status)) {
@@ -712,37 +1115,41 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno) {
     }
 
     if (valid_stop) {
-        arm_seccomp_events(pid, options);
+        if (require_idle) {
+            user_regs_struct stopped{};
+            if (!get_regs(pid, stopped)) {
+                BAIL_AND_DETACH
+            }
+            const long ret = static_cast<long>(stopped.REG_RET);
+            if (!is_poll_syscall(stopped.REG_SYSNR) ||
+                (ret != -EINTR && ret != -512 && ret != -513 && ret != -514 && ret != -516)) {
+                LOGW("recovery target %d left its interruptible poll; skipping injection", pid);
+                if (ptrace(PTRACE_DETACH, pid, 0, 0) == 0 && deferred) *deferred = true;
+                return false;
+            }
+        }
+        if (mode != TraceMode::INIT_AGENT) {
+            arm_seccomp_events(pid, options);
+        }
 
-        // 1. Inject Payload
-        if (!perform_injection(pid, mode)) {
+        if (!perform_injection(pid, mode, hooked)) {
             BAIL_AND_DETACH
         }
 
         if (process_started) {
-            // We interrupted a thread of a live process instead of finding it parked in
-            // SIGSTOP, so it needs no SIGCONT to wake up -- only a detach, which resumes it
-            // exactly where it was. Detach here rather than leaving it to this process
-            // exiting: the kernel would release the tracee either way, but only at a point
-            // we no longer control, and a tracer that goes on to do anything else would
-            // hold a live zygote or system_server stopped while it did.
             LOGV("late injection complete, detaching from PID %d", pid);
             if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1) {
-                // The injection itself succeeded, and the tracee is released anyway once
-                // this process exits, so this is worth reporting but not failing over.
                 PLOGE("ptrace(PTRACE_DETACH) on PID %d", pid);
             }
             return true;
         } else {
             LOGV("injection complete, starting signal continuation sequence");
 
-            // 2. Send SIGCONT to the process
             if (kill(pid, SIGCONT) == -1) {
                 PLOGE("kill(SIGCONT) on PID %d", pid);
                 BAIL_AND_DETACH
             }
 
-            // 3. Resume (PTRACE_CONT)
             if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
                 PLOGE("ptrace(PTRACE_CONT) failed");
                 BAIL_AND_DETACH
@@ -751,7 +1158,6 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno) {
                 BAIL_AND_DETACH
             }
 
-            // 4. Expect SIGTRAP (caused by the signal interruption in Seize mode)
             if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP)) {
                 if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
                     BAIL_AND_DETACH
@@ -760,17 +1166,14 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno) {
                     BAIL_AND_DETACH
                 }
 
-                // 5. Expect the actual SIGCONT delivery
                 if (STOPPED_WITH(SIGCONT, 0)) {
                     LOGV("received expected SIGCONT");
-                    // 6. Workaround + Detach
                     return detach_with_gki_workaround(pid, SIGCONT);
                 } else {
                     LOGE("unexpected state after SIGTRAP: %s", parse_status(status).c_str());
                     BAIL_AND_DETACH
                 }
             } else if (STOPPED_WITH(SIGCONT, 0)) {
-                // Direct SIGCONT delivery without intermediate SIGTRAP
                 LOGV("received direct SIGCONT");
                 return detach_with_gki_workaround(pid, SIGCONT);
             } else {
@@ -789,10 +1192,9 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno) {
 
 // --- Strategy 2: PTRACE_ATTACH (Fallback) ---
 
-static bool trace_with_attach(int pid, TraceMode mode) {
+static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
     LOGI("falling back to trace_attach on PID %d", pid);
 
-    // Classic attach. This sends SIGSTOP to the process immediately.
     if (ptrace(PTRACE_ATTACH, pid, 0, 0) == -1) {
         PLOGE("ptrace(PTRACE_ATTACH) on PID %d", pid);
         return false;
@@ -800,33 +1202,22 @@ static bool trace_with_attach(int pid, TraceMode mode) {
 
     int status;
     if (!wait_for_process(pid, &status)) {
-        // If wait fails, we must try to detach or the process hangs forever
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return false;
     }
 
-    // Classic ATTACH results in a STOPPED status with SIGSTOP.
-    // It does NOT use PTRACE_EVENT_STOP in the status bits usually.
     if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
         int options = mode == TraceMode::SPAWN ? PTRACE_O_EXITKILL : 0;
         if (options != 0) {
-            // Set EXITKILL for parity with SEIZE
             ptrace(PTRACE_SETOPTIONS, pid, 0, options);
         }
         arm_seccomp_events(pid, options);
 
-        // 1. Inject Payload
-        if (!perform_injection(pid, mode)) {
+        if (!perform_injection(pid, mode, hooked)) {
             ptrace(PTRACE_DETACH, pid, 0, 0);
             return false;
         }
 
-        // 2. Detach
-        // For classic attach, we don't need the SIGTRAP/SIGCONT dance because
-        // we haven't manually sent a SIGCONT via kill().
-        // The process is simply stopped by the attach.
-        // We use the GKI workaround to ensure the detach is clean.
-        // We pass SIGCONT to detach to ensure the process resumes.
         return detach_with_gki_workaround(pid, SIGCONT);
 
     } else {
@@ -836,37 +1227,29 @@ static bool trace_with_attach(int pid, TraceMode mode) {
     }
 }
 
-/**
- * @brief Attaches to the target process and initiates the injection.
- *
- * Tries modern PTRACE_SEIZE first. If that fails with I/O error (EIO),
- * falls back to classic PTRACE_ATTACH.
- *
- * @return True on success, false on failure.
- */
-bool trace_target(int pid, TraceMode mode) {
-    LOGI("attaching to process [PID: %d, mode : %d]", pid, mode);
+bool trace_target(int pid, TraceMode mode, bool *hooked, bool require_idle, bool *deferred) {
+    LOGI("attaching to pid %d in %s mode", pid, name_of(mode));
+    if (hooked != nullptr) *hooked = false;
+    if (deferred != nullptr) *deferred = false;
+    if (require_idle && !is_zygote_idle(pid)) {
+        if (deferred != nullptr) *deferred = true;
+        return false;
+    }
 
-    // 1. Try SEIZE (Modern, robust handling of group stops)
     int seize_errno = 0;
-    if (trace_with_seize(pid, mode, &seize_errno)) {
-        LOGI("successfully detached from %d (via SEIZE), NyaZygisk active", pid);
+    if (trace_with_seize(pid, mode, &seize_errno, hooked, require_idle, deferred)) {
+        LOGI("injected pid %d and detached, via PTRACE_SEIZE", pid);
         return true;
     }
 
-    // 2. Check for fallback condition
-    // PTRACE_SEIZE returns EIO if the process state prohibits seizing,
-    // or sometimes if security modules interfere.
-    if (seize_errno == EIO) {
+    if (!require_idle && mode != TraceMode::INIT_AGENT && seize_errno == EIO) {
         LOGW("PTRACE_SEIZE failed with EIO, attempting fallback to PTRACE_ATTACH");
 
-        if (trace_with_attach(pid, mode)) {
-            LOGI("successfully detached from %d (via ATTACH), NyaZygisk active", pid);
+        if (trace_with_attach(pid, mode, hooked)) {
+            LOGI("injected pid %d and detached, via PTRACE_ATTACH", pid);
             return true;
         }
-    } else if (seize_errno != 0) {
-        // If it wasn't EIO (e.g., EPERM, ESRCH), Attach will likely fail too,
-        // or the error is fatal.
+    } else if (seize_errno != 0 && (!deferred || !*deferred)) {
         errno = seize_errno;
         PLOGE("PTRACE_SEIZE failed (errno: %d)", seize_errno);
     }

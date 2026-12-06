@@ -2,8 +2,11 @@
 
 #include <sys/types.h>
 
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "main.hpp"
 #include "types.hpp"
@@ -13,10 +16,6 @@ class AppMonitor;
 
 /**
  * @brief Manages all state and logic for a single target architecture (ABI).
- *
- * This class is responsible for tracking the status of Zygote and the helper
- * daemon for a specific ABI (e.g., 64-bit). It handles crash-loop detection,
- * daemon creation, and pre-injection safety checks.
  */
 class ZygoteAbiManager {
 public:
@@ -34,9 +33,18 @@ public:
     // counter or the zygote_injected flag. Returns nullptr if the daemon is unavailable.
     const char* prepare_aux_injection();
 
+    // Ownership tracking for asynchronous spawn and bounded recovery.
+    void begin_injection(pid_t pid);
+    bool is_pending_injection(pid_t pid) const;
+    bool has_pending_injections() const;
+    void finish_injection(pid_t pid, int result);
+    bool notify_reaped(pid_t pid);
+    std::vector<pid_t> recovery_candidates();
+
     /// Live-attach to this ABI's zygote and to system_server if they are already running
-    /// and not yet injected. Returns the immediate outcome without blocking the event loop.
-    RearmResult rearm(bool *system_server_running = nullptr);
+    /// and not yet injected. When recovery_only is true, uses --recover on bare idle zygotes
+    /// without re-attaching system_server.
+    RearmResult rearm(bool* system_server_running = nullptr, bool recovery_only = false);
 
     // Public methods for state modification
     const Status& get_status() const;
@@ -49,24 +57,19 @@ public:
     const std::string program_path_;
 
 private:
+    enum class AttachResult { Injected, Deferred, Failed };
+
+    bool can_accept_confirmation() const;
     bool is_in_crash_loop();
-
-    /// Starts this ABI's daemon if no live one is recorded. \p started, when given, reports
-    /// whether this call forked one, which tells a caller that the daemon is still coming up
-    /// and that its module snapshot is new.
     bool ensure_daemon_created(bool* started = nullptr);
-
-    /// Fork off `tracer trace <pid> <mode_flag>` for one already-running process.
-    bool attach_running(pid_t pid, const char* mode_flag, const char* what);
+    AttachResult attach_running(pid_t pid, const char* mode_flag, const char* what);
 
     Status status_;
     StartCounter counter;
 
-    /// Absolute paths, resolved once from /proc/self/exe. Relative ones would be read
-    /// against a working directory that does not survive a reinstall, which is routine under
-    /// a temp root. A hot install renames the live module directory into ksud's trash rather
-    /// than deleting it, so the failure is not ENOENT but worse: every exec would keep
-    /// succeeding and keep running the previous build, until the next boot clears the trash.
+    std::set<pid_t> zygote_pids_;
+    std::map<pid_t, pid_t> pending_injections_;
+
     std::string tracer_path_;
     std::string daemon_path_;
     AppMonitor& monitor_;

@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -373,6 +374,10 @@ void *find_func_addr(const std::vector<MapInfo> &local_info,
             linker_symbol = "__dl_dlsym";
         } else if (func == "dlerror") {
             linker_symbol = "__dl_dlerror";
+        } else if (func == "dlclose") {
+            linker_symbol = "__dl_dlclose";
+        } else if (func == "android_dlopen_ext") {
+            linker_symbol = "__dl_android_dlopen_ext";
         } else {
             return nullptr;
         }
@@ -403,21 +408,28 @@ void align_stack(struct user_regs_struct &regs, long preserve) {
     regs.REG_SP = (regs.REG_SP - preserve) & STACK_ALIGN_MASK;
 }
 
+uintptr_t push_bytes(int pid, struct user_regs_struct &regs, const void *data, size_t len) {
+    if (!data || len == 0) return 0;
+    regs.REG_SP -= len;
+    align_stack(regs);  // Re-align after subtracting length.
+
+    uintptr_t remote_addr = regs.REG_SP;
+    if (write_proc(pid, remote_addr, data, len) != static_cast<ssize_t>(len)) {
+        LOGE("failed to write %zu bytes to remote process", len);
+        return 0;  // Return 0 on failure.
+    }
+    return remote_addr;
+}
+
 /**
  * @brief Pushes a string onto the remote process's stack.
  * @return The address of the string in the remote process, or 0 on failure.
  */
 uintptr_t push_string(int pid, struct user_regs_struct &regs, const char *str) {
-    size_t len = strlen(str) + 1;
-    regs.REG_SP -= len;
-    align_stack(regs);  // Re-align after subtracting length.
-
-    uintptr_t remote_addr = regs.REG_SP;
-    if (write_proc(pid, remote_addr, str, len) != static_cast<ssize_t>(len)) {
-        LOGE("failed to write string '%s' to remote process", str);
-        return 0;  // Return 0 on failure.
+    uintptr_t remote_addr = push_bytes(pid, regs, str, strlen(str) + 1);
+    if (remote_addr != 0) {
+        LOGV("pushed string \"%s\" to 0x%" PRIxPTR, str, remote_addr);
     }
-    LOGV("pushed string \"%s\" to 0x%" PRIxPTR, str, remote_addr);
     return remote_addr;
 }
 
@@ -967,6 +979,96 @@ std::vector<pid_t> find_zygotes() {
 bool has_library_mapped(pid_t pid, std::string_view suffix) {
     for (const auto &info : MapInfo::Scan(std::to_string(pid))) {
         if (info.path.find(suffix) != std::string::npos) return true;
+    }
+    return false;
+}
+
+char get_process_state(pid_t pid) {
+    std::string path = "/proc/" + std::to_string(pid) + "/status";
+    auto file = std::unique_ptr<FILE, decltype(&fclose)>(fopen(path.c_str(), "re"), &fclose);
+    if (file == nullptr) return '\0';
+
+    char line[256];
+    while (fgets(line, sizeof(line), file.get()) != nullptr) {
+        char state = '\0';
+        if (sscanf(line, "State: %c", &state) == 1) return state;
+    }
+    return '\0';
+}
+
+bool is_poll_syscall(long number) {
+    switch (number) {
+#ifdef SYS_poll
+    case SYS_poll:
+#endif
+#ifdef SYS_ppoll
+    case SYS_ppoll:
+#endif
+#ifdef SYS_ppoll_time64
+    case SYS_ppoll_time64:
+#endif
+#ifdef SYS_epoll_wait
+    case SYS_epoll_wait:
+#endif
+#ifdef SYS_epoll_pwait
+    case SYS_epoll_pwait:
+#endif
+#ifdef SYS_epoll_pwait2
+    case SYS_epoll_pwait2:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_zygote_idle(pid_t pid) {
+    if (get_ppid(pid) != 1 || !is_zygote_cmdline(pid) || get_tracer_pid(pid) != 0 ||
+        get_process_state(pid) != 'S' || !has_library_mapped(pid, "/libart.so")) {
+        return false;
+    }
+
+    bool in_poll = false;
+    {
+        std::string syscall_path = "/proc/" + std::to_string(pid) + "/syscall";
+        auto file =
+            std::unique_ptr<FILE, decltype(&fclose)>(fopen(syscall_path.c_str(), "re"), &fclose);
+        if (file != nullptr) {
+            char buf[128]{};
+            if (fgets(buf, sizeof(buf), file.get()) != nullptr) {
+                long nr = -1;
+                if (sscanf(buf, "%ld", &nr) == 1 && is_poll_syscall(nr)) {
+                    in_poll = true;
+                }
+            }
+        }
+    }
+    if (!in_poll) {
+        std::string wchan_path = "/proc/" + std::to_string(pid) + "/wchan";
+        auto file =
+            std::unique_ptr<FILE, decltype(&fclose)>(fopen(wchan_path.c_str(), "re"), &fclose);
+        if (file == nullptr) return false;
+        char wait[80]{};
+        const bool read_ok = fgets(wait, sizeof(wait), file.get()) != nullptr;
+        if (!read_ok) return false;
+        wait[strcspn(wait, "\n")] = '\0';
+        in_poll = strcmp(wait, "do_sys_poll") == 0 || strcmp(wait, "do_poll") == 0 ||
+                  strcmp(wait, "poll_schedule_timeout") == 0 || strcmp(wait, "ep_poll") == 0 ||
+                  strcmp(wait, "do_epoll_wait") == 0;
+    }
+    if (!in_poll) return false;
+
+    const std::string self_prog = get_program(pid);
+    for (std::string_view exe : {"/system/bin/app_process64", "/system/bin/app_process32"}) {
+        for (auto server : find_processes_by_exe(exe)) {
+            if (get_comm(server) != "system_server") continue;
+            const pid_t parent = get_ppid(server);
+            if (parent == pid ||
+                (parent > 1 && get_ppid(parent) == 1 && is_zygote_cmdline(parent) &&
+                 get_program(parent) != self_prog)) {
+                return true;
+            }
+        }
     }
     return false;
 }

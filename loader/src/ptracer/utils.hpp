@@ -83,6 +83,8 @@ void align_stack(struct user_regs_struct &regs, long preserve = 0);
 
 uintptr_t push_string(int pid, struct user_regs_struct &regs, const char *str);
 
+uintptr_t push_bytes(int pid, struct user_regs_struct &regs, const void *data, size_t len);
+
 uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_addr,
                       uintptr_t return_addr, std::vector<long> &args, bool *ok = nullptr);
 
@@ -172,3 +174,13 @@ std::vector<pid_t> find_zygotes();
 /// tracee's own mappings rather than trusting monitor-side state, which a previous
 /// monitor instance would not have shared.
 bool has_library_mapped(pid_t pid, std::string_view suffix);
+
+/// \brief Reads the single-letter process state from /proc/<pid>/status.
+char get_process_state(pid_t pid);
+
+/// \brief Returns true if \p number is one of this ABI's poll/epoll blocking syscalls.
+bool is_poll_syscall(long number);
+
+/// \brief Checks whether \p pid is an untraced, running Zygote sleeping in its poll loop
+/// alongside an active system_server.
+bool is_zygote_idle(pid_t pid);

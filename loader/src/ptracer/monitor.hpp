@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -8,6 +10,7 @@
 #include "main.hpp"
 #include "types.hpp"
 #include "zygote_abi.hpp"
+#include "zygote_recovery.hpp"
 
 // Helper to check ptrace status.
 static inline bool stopped_with(int status, int sig, int event) {
@@ -15,98 +18,19 @@ static inline bool stopped_with(int status, int sig, int event) {
 }
 
 /**
- * @brief Defines the main application class for the NeoZygisk init monitor.
+ * @brief Main application coordinator for NyaZygisk's init lifecycle monitor.
  *
- * This file contains the primary architectural components of the monitor daemon.
- * The core design is a single-threaded, event-driven application encapsulated
- * within the `AppMonitor` class.
- *
- * @section Architecture Overview
- *
- * The monitor's architecture is designed for stability and clarity. It revolves
- * around a central EventLoop that dispatches events to specialized, private
- * handler classes. These handlers translate low-level system events into high-level
- * commands for the main AppMonitor to process.
- *
- *
- *                       +-----------------------------------------+
- *                       |              KERNEL SPACE               |
- *                       +-----------------------------------------+
- *                            ^               ^                ^
- *                            | (ptrace)      | (signals)      | (socket I/O)
- *                            |               |                |
- *  +---------------------------------------------------------------------------------------+
- *  |                       USER SPACE (The Monitor Process)                                |
- *  |                                                                                       |
- *  |  +---------------------------------------------------------------------------------+  |
- *  |  | AppMonitor Class                                                                |  |
- *  |  |                                                                                 |  |
- *  |  |  +--------------------------+        +--------------------------------------+   |  |
- *  |  |  |        EventLoop         | <------|       Registers self with loop       |   |  |
- *  |  |  |--------------------------|        +--------------------------------------+   |  |
- *  |  |  |                          |                            |                      |  |
- *  |  |  | .Loop() method blocks,   |          (private members) |                      |  |
- *  |  |  |   waiting for events...  |       +--------------------+-------------------+  |  |
- *  |  |  |                          |       |                    |          (ptrace) |  |  |
- *  |  |  +-- dispatches events to --+       V                    V                   |  |  |
- *  |  |              |                +---------------+    +----------------+        |  |  |
- *  |  |              +--------->      | SocketHandler |    | SigChldHandler |<-------+  |  |
- *  |  |                               +---------------+    +----------------+           |  |
- *  |  |                                     ^                      ^                    |  |
- *  |  +-------------------------------------|----------------------|--------------------+  |
- *  |                                        | (calls public API)   | (calls public API)    |
- *  |                                        V                      V                       |
- *  |  +---------------------------------------------------------------------------------+  |
- *  |  |       AppMonitor Public Interface (request_stop(), update_status(), etc.)       |  |
- *  |  +---------------------------------------------------------------------------------+  |
- *  |                                        |                                              |
- *  |                                        | delegates ABI-specific logic to...           |
- *  |                                        V                                              |
- *  |                             +------------------------+                                |
- *  |                             |   ZygoteAbiManagers    |                                |
- *  |                             |   (zygote64_, etc.)    |                                |
- *  |                             +------------------------+                                |
- *  |                                                                                       |
- *  +---------------------------------------------------------------------------------------+
- *                ^                           ^                              ^
- *                |                           |                              |
- *          +-----------+               +-----------+                 +--------------+
- *          | User/CLI  |               |   Zygote  |                 | File System  |
- *          | (ctl cmd) |               |(fork/exec)|                 | (module.prop)|
- *          +-----------+               +-----------+                 +--------------+
- *
- * @section Component Roles
- *
- * 1.  **AppMonitor**: The central orchestrator and owner of all other components. It holds the
- *     application's high-level state (like `tracing_state_`) and exposes a clean public API for
- *     state transitions (e.g., `request_stop()`). It delegates ABI-specific tasks.
- *
- * 2.  **EventLoop**: A simple, generic, and passive engine. Its only job is to wait efficiently
- *     on multiple file descriptors (using `epoll`) and to wake up the correct handler when an
- *     event occurs. It is completely unaware of `ptrace`, Zygote, or sockets.
- *
- * 3.  **SocketHandler** (Private Nested Class): An internal implementation detail of AppMonitor. It
- *     owns the UNIX domain socket file descriptor. Its role is to listen for incoming user
- *     commands, parse the raw data, and translate them into clear, high-level calls to the
- *     AppMonitor's public interface (e.g., `monitor_.request_exit()`).
- *
- * 4.  **SigChldHandler** (Private Nested Class): The core of the monitoring logic. It owns the
- *     `signalfd` for `SIGCHLD` and is responsible for the entire `ptrace` lifecycle. It catches
- *     events like new process creation and `execve` calls. Like the SocketHandler, it translates
- *     these low-level system events into high-level calls and delegates ABI-specific logic to
- *     the appropriate manager.
- *
- * 5.  **ZygoteAbiManager**: A helper class that encapsulates all the state (`Status`, counters) and
- *     behavior (daemon creation, crash-loop detection) for a single architecture (64-bit or
- *     32-bit). This prevents code duplication and cleanly separates the logic for managing each
- *     Zygote type.
+ * Uses a resident init lifecycle bridge (hooking execve/execveat and wait4 in PID 1
+ * and communicating over a credential-authenticated UNIX datagram socket) as the
+ * primary backend, with automatic fallback to persistent ptrace monitoring when the
+ * bridge is disabled or cannot be installed.
  */
-
 class AppMonitor {
 public:
     static constexpr char SOCKET_NAME[] = "init_monitor";
 
     AppMonitor();
+    ~AppMonitor();
 
     // Public Lifecycle Methods
     bool prepare_environment();
@@ -119,6 +43,8 @@ public:
     void request_exit();
     RearmResult request_rearm();
     void notify_init_detached();
+    void drain_init_events();
+    void reap_finished_injectors();
 
     // Public Accessors for owned components
     ZygoteAbiManager &get_abi_manager();
@@ -151,6 +77,10 @@ private:
         int GetFd() override;
         void HandleEvent(EventLoop &, uint32_t) override;
         void InterruptAll();
+        void InterruptCandidatesAndStubs();
+        bool adopt_exec_child(pid_t pid);
+        void ReapFinishedInjectors();
+        void SweepCandidates();
         ~SigChldHandler() override;
 
     private:
@@ -158,6 +88,7 @@ private:
         void handleParentEvent(int pid, int &status);
         void handleNewProcess(int pid, int status);
         void handleTracedProcess(int pid, int &status);
+        bool handleLateExec(int pid, int &status);
 
         // returns true if process was promoted/injected, false if it should be detached
         bool handleExecEvent(int pid, int &status);
@@ -167,49 +98,88 @@ private:
         int status_ = 0;
         std::set<pid_t> process_;
         std::set<pid_t> stub_processes_;
+        std::map<pid_t, std::chrono::steady_clock::time_point> deadlines_;
+        std::set<pid_t> detaching_;
+        std::map<pid_t, pid_t> injectors_;
     };
 
-    class DetachTimerHandler : public EventHandler {
+    // Credential-authenticated datagram receiver from the resident init lifecycle bridge.
+    class InitEventHandler : public EventHandler {
     public:
-        explicit DetachTimerHandler(AppMonitor &monitor) : monitor_(monitor) {}
+        explicit InitEventHandler(AppMonitor &monitor) : monitor_(monitor) {}
         bool Init();
-        void Arm(int seconds);
-        void Disarm();
+        void Close();
         int GetFd() override;
         void HandleEvent(EventLoop &, uint32_t) override;
-        ~DetachTimerHandler() override;
+        ~InitEventHandler() override;
+
+    private:
+        AppMonitor &monitor_;
+        int sock_fd_ = -1;
+    };
+
+    class InitEventSweepHandler : public EventHandler {
+    public:
+        explicit InitEventSweepHandler(AppMonitor &monitor) : monitor_(monitor) {}
+        bool Init();
+        int GetFd() override;
+        void HandleEvent(EventLoop &, uint32_t) override;
+        ~InitEventSweepHandler() override;
 
     private:
         AppMonitor &monitor_;
         int timer_fd_ = -1;
-        bool armed_ = false;
     };
 
+    struct MonitorLock {
+        int fd = -1;
+        ~MonitorLock();
+    };
+
+    struct ZnTargetRule {
+        bool is_path = false;
+        std::string raw;
+        std::string canonical;
+    };
+
+    bool acquire_lock();
+    bool load_status_metadata();
+    bool sync_zn_targets();
+    bool matches_zn_target(std::string_view clean_prog) const;
+    bool publish_ready();
+    void finish_bootstrap(int status);
+    bool enter_ptrace_fallback(std::string reason, bool attempted_agent,
+                               bool allow_mapped_fallback = false);
+    void schedule_recovery();
+    void sweep_recovery();
     void set_tracing_state(TracingState state);
-    bool is_intentionally_detached() const;
-    void try_auto_detach_init();
-    void mark_system_server_started();
-    void mark_hyos_spawner_ready();
-    void reset_boot_milestones();
     void write_abi_status_section(std::string &status_text, const Status &daemon_status);
+
+    // First declared, last released: holds ownership lock across handler teardown.
+    MonitorLock ownership_;
 
     // Owned Components (Declaration order must match initializer list)
     EventLoop event_loop_;
     SocketHandler socket_handler_;
     SigChldHandler ptrace_handler_;
-    DetachTimerHandler detach_timer_;
+    InitEventHandler init_event_handler_;
+    InitEventSweepHandler init_event_sweep_handler_;
     ZygoteAbiManager zygote_;
+    ZygoteRecovery recovery_;
 
     // Private State
+    enum class InitBackend { Bootstrapping, Agent, Ptrace };
     TracingState tracing_state_;
+    InitBackend init_backend_ = InitBackend::Bootstrapping;
+    bool ptrace_fallback_ = false;
+    pid_t init_injector_ = -1;
     std::string monitor_stop_reason_;
+    std::vector<ZnTargetRule> zn_targets_;
+    std::string last_targets_blob_;
+    bool targets_synced_once_ = false;
     std::string prop_path_;
     std::string pre_section_;
     std::string post_section_;
     std::string last_written_status_;
     long initial_version_code_ = -1;
-    bool system_server_started_ = false;
-    bool hyos_spawner_present_ = false;
-    bool hyos_spawner_ready_ = false;
 };
-

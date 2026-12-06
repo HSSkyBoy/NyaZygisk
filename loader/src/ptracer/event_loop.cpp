@@ -29,7 +29,7 @@ void EventLoop::Stop() { running = false; }
 
 void EventLoop::Loop() {
     running = true;
-    constexpr auto MAX_EVENTS = 2;
+    constexpr auto MAX_EVENTS = 8;
     struct epoll_event events[MAX_EVENTS];
 
     while (running) {
@@ -56,6 +56,16 @@ bool EventLoop::RegisterHandler(EventHandler &handler, uint32_t events) {
     ev.data.ptr = &handler;
     if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, handler.GetFd(), &ev) == -1) {
         PLOGE("add event handler");
+        return false;
+    }
+    return true;
+}
+
+bool EventLoop::UnregisterHandler(EventHandler &handler) {
+    if (epoll_fd_ < 0 || handler.GetFd() < 0) return false;
+    if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, handler.GetFd(), nullptr) == -1 && errno != ENOENT &&
+        errno != EBADF) {
+        PLOGE("remove event handler");
         return false;
     }
     return true;

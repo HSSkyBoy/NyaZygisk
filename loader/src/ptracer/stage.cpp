@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "daemon.hpp"
+#include "init_bridge_protocol.hpp"
 #include "logging.hpp"
 #include "main.hpp"
 #include "utils.hpp"
@@ -51,7 +53,7 @@ bool caller_fans_out() {
     return (ksu != nullptr && ksu[0] != '\0') || (apatch != nullptr && apatch[0] != '\0');
 }
 
-bool on_path(std::string_view binary) {
+std::string find_on_path(std::string_view binary) {
     const char *path_env = getenv("PATH");
     std::string_view paths =
         (path_env != nullptr && path_env[0] != '\0') ? path_env : "/system/bin:/vendor/bin";
@@ -66,13 +68,33 @@ bool on_path(std::string_view binary) {
             if (candidate.back() != '/') candidate.push_back('/');
             candidate.append(binary);
             if (access(candidate.c_str(), X_OK) == 0) {
-                return true;
+                return candidate;
             }
         }
         if (sep == std::string_view::npos) break;
         paths.remove_prefix(sep + 1);
     }
-    return false;
+    return {};
+}
+
+bool on_path(std::string_view binary) { return !find_on_path(binary).empty(); }
+
+std::string resolve_busybox() {
+    const char *ksu = getenv("KSU");
+    if (ksu != nullptr && ksu[0] != '\0' && access("/data/adb/ksu/bin/busybox", X_OK) == 0) {
+        return "/data/adb/ksu/bin/busybox";
+    }
+    const char *apatch = getenv("APATCH");
+    if (apatch != nullptr && apatch[0] != '\0' && access("/data/adb/ap/bin/busybox", X_OK) == 0) {
+        return "/data/adb/ap/bin/busybox";
+    }
+    for (const char *candidate : {"/data/adb/magisk/busybox", "/data/adb/ksu/bin/busybox",
+                                  "/data/adb/ap/bin/busybox"}) {
+        if (access(candidate, X_OK) == 0) {
+            return candidate;
+        }
+    }
+    return find_on_path("busybox");
 }
 
 // Stand down only for Magisk's built-in Zygisk. NyaZygisk sets ZYGISK_ENABLED=1 inside
@@ -228,34 +250,56 @@ void detach_stdio() {
     }
 }
 
+[[noreturn]] void exec_shell_script_in_child(const std::string &cwd, const std::string &script,
+                                             const char *arg) {
+    if (!cwd.empty()) (void) chdir(cwd.c_str());
+
+    const std::string busybox = resolve_busybox();
+    if (!busybox.empty()) {
+        setenv("ASH_STANDALONE", "1", 1);
+        const auto slash = busybox.rfind('/');
+        if (slash != std::string::npos && slash > 0) {
+            const std::string bb_dir = busybox.substr(0, slash);
+            const char *cur_path = getenv("PATH");
+            const std::string new_path =
+                (cur_path != nullptr && cur_path[0] != '\0')
+                    ? (bb_dir + ":" + cur_path)
+                    : (bb_dir + ":/system/bin:/vendor/bin");
+            setenv("PATH", new_path.c_str(), 1);
+        }
+        if (arg != nullptr) {
+            execl(busybox.c_str(), "sh", script.c_str(), arg, nullptr);
+        } else {
+            execl(busybox.c_str(), "sh", script.c_str(), nullptr);
+        }
+        LOGW("stage: exec busybox sh %s (%s) failed: %s (%d), falling back to /system/bin/sh",
+             busybox.c_str(), script.c_str(), strerror(errno), errno);
+        unsetenv("ASH_STANDALONE");
+    }
+
+    if (arg != nullptr) {
+        execl("/system/bin/sh", "sh", script.c_str(), arg, nullptr);
+    } else {
+        execl("/system/bin/sh", "sh", script.c_str(), nullptr);
+    }
+    PLOGE("stage: exec sh %s", script.c_str());
+    _exit(127);
+}
+
 void run_shell_script(const std::string &cwd, const std::string &script, const char *arg,
                       bool async) {
     if (async) {
         pid_t child = fork_dont_care();
         if (child == 0) {
             detach_stdio();
-            if (!cwd.empty()) (void) chdir(cwd.c_str());
-            if (arg != nullptr) {
-                execl("/system/bin/sh", "sh", script.c_str(), arg, nullptr);
-            } else {
-                execl("/system/bin/sh", "sh", script.c_str(), nullptr);
-            }
-            PLOGE("stage: exec sh %s", script.c_str());
-            _exit(127);
+            exec_shell_script_in_child(cwd, script, arg);
         }
         return;
     }
 
     pid_t child = fork();
     if (child == 0) {
-        if (!cwd.empty()) (void) chdir(cwd.c_str());
-        if (arg != nullptr) {
-            execl("/system/bin/sh", "sh", script.c_str(), arg, nullptr);
-        } else {
-            execl("/system/bin/sh", "sh", script.c_str(), nullptr);
-        }
-        PLOGE("stage: exec sh %s", script.c_str());
-        _exit(127);
+        exec_shell_script_in_child(cwd, script, arg);
     } else if (child > 0) {
         int status = 0;
         while (waitpid(child, &status, 0) == -1 && errno == EINTR) {
@@ -310,6 +354,18 @@ bool bootstrap_monitor(const std::string &moddir) {
 
     install_lib(moddir + "/lib64/libzygisk.so", work_dir + "/lib64/libzygisk.so");
     install_lib(moddir + "/lib/libzygisk.so", work_dir + "/lib/libzygisk.so");
+    if (!has_library_mapped(1, init_bridge::kBridgeLibName)) {
+        const std::string bridge_name(init_bridge::kBridgeLibName);
+        for (const char *sub : {"/lib64/", "/lib/"}) {
+            const auto src = moddir + sub + bridge_name;
+            const auto dst = work_dir + sub + bridge_name;
+            if (access(src.c_str(), F_OK) == 0) {
+                install_lib(src, dst);
+            } else {
+                unlink(dst.c_str());
+            }
+        }
+    }
 
     std::string self_exe = resolve_self_exe();
     if (self_exe.empty()) return false;
@@ -399,15 +455,24 @@ std::vector<pid_t> find_other_tracers(const std::string &moddir) {
     return found;
 }
 
+bool monitor_lock_is_free() {
+    auto lock_path = zygiskd::GetTmpPath() + init_bridge::kLockName;
+    int fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return errno == ENOENT;
+    bool free = flock(fd, LOCK_EX | LOCK_NB) == 0;
+    close(fd);
+    return free;
+}
+
 void stop_monitor(const std::string &moddir, int max_wait_ms) {
-    // Only one process may trace init, so the next monitor cannot seize it until the old one
-    // has exited. Releasing the control socket is not enough: the ptrace attachment outlives
-    // it until the process dies, which is also when the daemon follows through PR_SET_PDEATHSIG.
+    // Only one process may trace init or hold the monitor lock, so the next monitor cannot
+    // take over until the old one has exited and released both ptrace and the lock file.
     send_control_command(EXIT, /*quiet=*/true);
 
     constexpr int kPollStepMs = 20;
     for (int waited = 0; waited < max_wait_ms; waited += kPollStepMs) {
-        if (get_tracer_pid(1) <= 0 && find_other_tracers(moddir).empty()) {
+        if (get_tracer_pid(1) <= 0 && find_other_tracers(moddir).empty() &&
+            monitor_lock_is_free()) {
             return;
         }
         usleep(kPollStepMs * 1000);
@@ -416,13 +481,14 @@ void stop_monitor(const std::string &moddir, int max_wait_ms) {
     // Fallback if the control socket was unreachable or the monitor hung: terminate only
     // tracer processes running from our own module directory (or a stashed hot-install copy).
     auto remaining = find_other_tracers(moddir);
-    if (remaining.empty()) return;
+    if (remaining.empty() && monitor_lock_is_free()) return;
 
     for (pid_t pid : remaining) {
         kill(pid, SIGTERM);
     }
     for (int waited = 0; waited < 500; waited += kPollStepMs) {
-        if (get_tracer_pid(1) <= 0 && find_other_tracers(moddir).empty()) {
+        if (get_tracer_pid(1) <= 0 && find_other_tracers(moddir).empty() &&
+            monitor_lock_is_free()) {
             return;
         }
         usleep(kPollStepMs * 1000);
@@ -460,7 +526,7 @@ int stage_post_mount() {
     return result == RearmResult::Failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
-int stage_service(const std::string &moddir) {
+int stage_service(const std::string &moddir, bool allow_rearm = true) {
     run_spoof_props(moddir, "late", /*async=*/true);
 
     // ksud and apd run every enabled module's service.sh themselves, and announce themselves
@@ -471,9 +537,10 @@ int stage_service(const std::string &moddir) {
         fan_out_modules(moddir, "service.sh", /*async=*/true);
     }
 
-    // Idempotent safety net for Magisk (which has no post-mount stage) and devices with
-    // persist.sys.zygote.early enabled. AlreadyHooked returns immediately at negligible cost.
-    if (!find_zygotes().empty()) {
+    // Safety net for frameworks without a post-mount stage (Magisk or manual late-load),
+    // or early-started zygotes there. Skip when caller_fans_out() (KSU/APatch), since they
+    // already trigger post-mount and issuing a second rearm races with an in-flight attach.
+    if (allow_rearm && !caller_fans_out() && !find_zygotes().empty()) {
         RearmResult result = RearmResult::Failed;
         if (send_rearm_command(result, /*quiet=*/true)) {
             LOGI("service: rearm result = %s", rearm_result_name(result));
@@ -519,7 +586,7 @@ int stage_late_load(const std::string &moddir) {
     int rc = stage_post_mount();
     if (!caller_fans_out()) {
         LOGI("late-load: no root framework, running the service stage");
-        stage_service(moddir);
+        stage_service(moddir, /*allow_rearm=*/false);
     }
     return rc;
 }
