@@ -32,14 +32,14 @@ A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https:
 * **Zygisk Next API v4:** loads modules declared in `zn_modules.txt`, providing:
   * multi-module chained `inlineHook` via [Dobby](https://github.com/LSPosed/Dobby) (or [rv64hook](https://github.com/eirv/riscv64-inline-hook) on `riscv64`) and `pltHook` via [YukiPLT](https://github.com/Rouyashiki/YukiPLT) (default), [ByteHook](https://github.com/bytedance/bhook), or [LSPlt](https://github.com/LSPosed/LSPlt);
   * ELF symbol resolution, including `.gnu_debugdata` LZMA decompression for stripped system libraries;
-  * companion processes hosted by the root daemon (`zygiskd`), including brokered companion connects for specialized `hyos_spawner` children.
+  * companion processes hosted by the root daemon (`zygiskd`), including brokered companion connects for specialized `hyos_spawner` children and on-demand `init`-spawned native services (`artd`, lazy HALs, system daemons) matched via `name=` / `path=` in `zn_modules.txt`.
 * **HyperOS Runtime API v1:** application callbacks for modules targeting Xiaomi's `hyos_spawner`.
 
 ### DenyList and trace hiding
 
 * Clean mount namespaces for apps on the DenyList (see [The DenyList Explained](#the-denylist-explained)).
 * Complete removal of injection traces once all Zygisk modules are unloaded, including traces left by the unloading itself and `ptrace_message` scrubbing.
-* Optional post-boot PID 1 `ptrace` detachment (`detach_init_after_boot=1`) to hide from `init` ptrace side-channel probes.
+* Default resident `init` lifecycle bridge (`init_agent=1`) via ELF PLT/GOT relocation hooking across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64` over an abstract `u:r:init:s0` UNIX datagram socket (no `libc.so` `.text` edits; automatic `ptrace` fallback for statically linked `init`).
 * Runtime work directory at `/data/system_de/nyazygisk` using stock AOSP SELinux contexts (`system_file` / `zygote_socket`), with no custom SELinux types.
 * Optional memory map anonymization, custom ELF module loader, and CFI shadow handling.
 * FD-tracked `TracerPid` sanitization.
@@ -58,15 +58,15 @@ A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https:
 
 NyaZygisk ships an offline 3-tab WebUI (compatible with KernelSU, APatch, and MMRL WebUI hosts) with light/dark theme adaptation and English, Traditional Chinese, and Simplified Chinese localization:
 
-* **Overview:** real-time status of the monitor (including healthy `Detached` state), Zygote, and daemon; device & environment details (Root implementation, vendor ROM, Kernel, Android SDK, ABI); active modules labelled `Zygisk` / `ZN` with `Companion` and target process bindings.
+* **Overview:** real-time status of the monitor (including healthy `Bridge` and `Tracing` states), Zygote, and daemon; device & environment details (Root implementation, vendor ROM, Kernel, Android SDK, ABI); active modules labelled `Zygisk` / `ZN` with `Companion` and target process bindings.
 * **App exclusion:** per-app module exclusion list for user apps with search, All/Excluded filtering, shared-UID grouping, and optional DenyList-style mount hiding (`exclude_unmount`).
 * **Settings:** runtime hiding switches, ZN PLT hook engine selector, language switcher, one-tap diagnostic summary copy for issue reports, and direct links to the [Telegram channel](https://t.me/nyazygisk) and [GitHub repository](https://github.com/HSSkyBoy/NyaZygisk).
 
 ### Runtime options
 
-All options are stored in `/data/system_de/nyazygisk/config.prop` and can be toggled in the WebUI. Except for `detach_init_after_boot` (which takes effect immediately when toggled in the WebUI), changes apply to newly started app processes or after reboot:
+All options are stored in `/data/system_de/nyazygisk/config.prop` and can be toggled in the WebUI. Changes apply to newly started app processes or on the next reboot:
 
-* **Detach `init` after boot** (`detach_init_after_boot=1`, off by default): releases `ptrace` from PID 1 (`init`) once Zygote, `system_server`, and (on HyperOS) `hyos_spawner` have been injected, leaving PID 1 with `TracerPid: 0` to evade `init` ptrace side-channel probes. Toggling it in the WebUI immediately invokes `ctl detach` / `ctl start`. *Trade-off:* if Zygote crashes and restarts later while detached, run `ctl rearm` or reboot to re-inject.
+* **Init lifecycle bridge** (`init_agent=1`, on by default): installs resident ELF PLT/GOT relocation hooks (`libsys_bridge.so`, across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64`) into PID 1 (`init`) without modifying `libc.so` `.text` pages, streaming `exec*` and `wait*` events over an abstract `u:r:init:s0` UNIX datagram socket so PID 1 stays untraced (`TracerPid: 0`) during normal operation while catching Zygote, `hyos_spawner`, and `zn_modules.txt` native service launches/restarts. Automatically falls back to `ptrace` if `init` is statically linked, or when `init_agent=0` is set (or disabled in the WebUI).
 * **PLT hook engine** (`plt_engine=yukiplt|bytehook|lsplt`, default `yukiplt`): selects the PLT/GOT hook backend used for ZN modules.
 * **Anonymous memory** (`anonymous_memory=1`, experimental, off by default): after specialization, converts module mappings in `/proc/self/maps` into anonymous mappings. Some devices report stability issues such as SystemUI failing to start or `Monitor: NO`; disable it first if you encounter issues.
 * **Custom linker** (`custom_linker=1`, experimental, off by default): loads modules with NyaZygisk's built-in ELF loader instead of the system linker so they never enter `solist`. Modules using unsupported features (such as `PT_TLS`) fall back automatically to the system linker.
@@ -96,10 +96,6 @@ Use the `release` build for daily use. The `debug` build has verbose logging and
 ## Official Channel
 
 * Telegram: [@NyaZygisk](https://t.me/nyazygisk)
-
-## Known Limitations
-
-* **ZN module injection targets:** Zygisk Next and ZNNext can inject ZN modules into any init-spawned process declared with `path=` / `name=` in `zn_modules.txt`. NyaZygisk currently intercepts only Zygote and `hyos_spawner`, so ZN modules targeting other system daemons will not be loaded.
 
 ## The DenyList Explained
 

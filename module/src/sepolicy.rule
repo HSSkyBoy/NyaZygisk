@@ -47,3 +47,7 @@ allow system_server su memfd_file {getattr read write map execute}
 allow system_server system_server process execmem
 allow system_server system_server_tmpfs file {getattr read write map execute}
 allow system_server system_server memfd_file {getattr read write map execute}
+
+# Allow init and pre-exec children in u:r:init:s0 to send lifecycle datagrams to the
+# monitor's abstract UNIX datagram socket bound under u:r:init:s0
+allow init init unix_dgram_socket sendto

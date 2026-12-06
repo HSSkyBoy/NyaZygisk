@@ -179,12 +179,12 @@
           <input id="custom-linker" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
         </label>
-        <label class="row toggle-row" for="detach-init">
+        <label class="row toggle-row" for="init-agent">
           <span class="row-text">
-            <span class="strong" data-i18n="detach_init">Detach init after boot</span>
-            <span class="hint" data-i18n="detach_init_hint">Release PID 1 ptrace after injection to hide from init ptrace probes</span>
+            <span class="strong" data-i18n="init_agent">Init lifecycle bridge</span>
+            <span class="hint" data-i18n="init_agent_hint">Monitor init exec/wait via socket bridge (default; disable to fall back to ptrace on next boot)</span>
           </span>
-          <input id="detach-init" type="checkbox" role="switch">
+          <input id="init-agent" type="checkbox" role="switch" checked>
           <span class="switch" aria-hidden="true"></span>
         </label>
         <div class="row setting-row stacked">

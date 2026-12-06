@@ -5,7 +5,7 @@ const PACKAGES_LIST_PATH = "/data/system/packages.list";
 const MODULE_MARKER = "@@NZMOD@@ ";
 const LANG_STORAGE_KEY = "nyazygisk.lang";
 const PENDING_STORAGE_KEY = "nyazygisk.pending_restart";
-const GOOD_STATUSES = new Set(["running", "injected", "tracing", "detached"]);
+const GOOD_STATUSES = new Set(["running", "injected", "tracing", "agent"]);
 const BAD_STATUSES = new Set(["stopped", "exited", "crashed", "not_injected"]);
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 const ALLOWED_EXTERNAL_URLS = new Set([
@@ -38,7 +38,7 @@ const I18N = {
     abi: "ABI",
     running: "Running",
     tracing: "Tracing",
-    detached: "Detached",
+    agent: "Bridge",
     stopped: "Stopped",
     exited: "Exited",
     injected: "Injected",
@@ -47,7 +47,7 @@ const I18N = {
     unknown: "Unknown",
     status_ok: "All systems working",
     status_ok_hint: "Every component is injected and running",
-    status_ok_detached_hint: "Injected and running; PID 1 detached from ptrace",
+    status_ok_agent_hint: "Injected and running; monitoring init via socket bridge",
     status_warn: "Partially working",
     status_warn_hint: "Some components are not running; modules may not load",
     status_down: "Not working",
@@ -73,8 +73,8 @@ const I18N = {
     custom_linker: "Custom linker",
     experimental: "Beta",
     custom_linker_hint: "Load modules without the system linker",
-    detach_init: "Detach init after boot",
-    detach_init_hint: "Release PID 1 ptrace after injection to hide from init ptrace probes",
+    init_agent: "Init lifecycle bridge",
+    init_agent_hint: "Monitor init exec/wait via socket bridge (default; disable to fall back to ptrace on next boot)",
     plt_engine: "PLT hook engine",
     plt_engine_hint: "Hook implementation for ZN modules",
     copy_diag: "Diagnostics",
@@ -126,7 +126,7 @@ const I18N = {
     abi: "ABI",
     running: "執行中",
     tracing: "追蹤中",
-    detached: "已脫離",
+    agent: "橋接中",
     stopped: "已停止",
     exited: "已退出",
     injected: "已注入",
@@ -135,7 +135,7 @@ const I18N = {
     unknown: "未知",
     status_ok: "運作正常",
     status_ok_hint: "所有元件已注入並在執行",
-    status_ok_detached_hint: "所有元件已注入，PID 1 已脫離 ptrace",
+    status_ok_agent_hint: "所有元件已注入，正透過 Socket 橋接監控 init",
     status_warn: "部分異常",
     status_warn_hint: "有元件未在執行，模組可能無法載入",
     status_down: "未運作",
@@ -161,8 +161,8 @@ const I18N = {
     custom_linker: "自訂鏈接器",
     experimental: "實驗性",
     custom_linker_hint: "不經過系統鏈接器載入模組",
-    detach_init: "開機後脫離 init",
-    detach_init_hint: "注入完成後釋放 PID 1 的 ptrace 以規避 init 追蹤檢測",
+    init_agent: "Init 生命週期橋接",
+    init_agent_hint: "透過 Socket 橋接監控 init 的 exec/wait（預設開啟；關閉後下次開機回退至 ptrace）",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模組的 PLT Hook 實現",
     copy_diag: "複製診斷",
@@ -214,7 +214,7 @@ const I18N = {
     abi: "ABI",
     running: "运行中",
     tracing: "追踪中",
-    detached: "已脱离",
+    agent: "桥接中",
     stopped: "已停止",
     exited: "已退出",
     injected: "已注入",
@@ -223,7 +223,7 @@ const I18N = {
     unknown: "未知",
     status_ok: "运行正常",
     status_ok_hint: "所有组件已注入并在运行",
-    status_ok_detached_hint: "所有组件已注入，PID 1 已脱离 ptrace",
+    status_ok_agent_hint: "所有组件已注入，正通过 Socket 桥接监控 init",
     status_warn: "部分异常",
     status_warn_hint: "有组件未在运行，模块可能无法加载",
     status_down: "未运行",
@@ -249,8 +249,8 @@ const I18N = {
     custom_linker: "自定义链接器",
     experimental: "实验性",
     custom_linker_hint: "不经过系统链接器加载模块",
-    detach_init: "开机后脱离 init",
-    detach_init_hint: "注入完成后释放 PID 1 的 ptrace 以规避 init 跟踪检测",
+    init_agent: "Init 生命周期桥接",
+    init_agent_hint: "通过 Socket 桥接监控 init 的 exec/wait（默认开启；关闭后下次开机回退至 ptrace）",
     plt_engine: "PLT Hook 引擎",
     plt_engine_hint: "ZN 模块的 PLT Hook 实现",
     copy_diag: "复制诊断",
@@ -380,8 +380,8 @@ document.addEventListener("DOMContentLoaded", () => {
   $("custom-linker").addEventListener("change", (event) => {
     saveToggle(event.target, "custom_linker");
   });
-  $("detach-init").addEventListener("change", (event) => {
-    saveDetachInitToggle(event.target);
+  $("init-agent").addEventListener("change", (event) => {
+    saveToggle(event.target, "init_agent");
   });
   $("exclude-unmount").addEventListener("change", (event) => {
     saveExcludeUnmountToggle(event.target);
@@ -605,7 +605,7 @@ function buildDiagnosticSummary() {
     `- Kernel: ${data.device_kernel || "unknown"}`,
     `- Android SDK: ${data.device_sdk || "unknown"} | ABI: ${data.device_abi || "unknown"}`,
     `- Status: monitor=${monitor}${data.monitor_stop_reason ? ` (${data.monitor_stop_reason})` : ""}, zygote${abiSuffix}=${zygote.status}, daemon${abiSuffix}=${daemon.status}`,
-    `- Config: anonymous_memory=${$("anonymous-memory").checked ? 1 : 0}, custom_linker=${$("custom-linker").checked ? 1 : 0}, detach_init_after_boot=${$("detach-init").checked ? 1 : 0}, plt_engine=${currentPltEngine}, exclude_unmount=${$("exclude-unmount").checked ? 1 : 0}`,
+    `- Config: anonymous_memory=${$("anonymous-memory").checked ? 1 : 0}, custom_linker=${$("custom-linker").checked ? 1 : 0}, init_agent=${$("init-agent").checked ? 1 : 0}, plt_engine=${currentPltEngine}, exclude_unmount=${$("exclude-unmount").checked ? 1 : 0}`,
     `- Excluded apps: ${excludedUserCount()}`,
     `- Active modules (${modules.length}):`,
   );
@@ -664,13 +664,13 @@ function renderHero(tone, monitor, stopReason) {
   const classes = { ok: "tone-ok", warn: "tone-warn", down: "tone-down", unknown: "tone-neutral" };
   $("hero").className = `hero ${classes[tone]}`;
   $("hero-title").textContent = t(`status_${tone}`);
-  const hintKey = tone === "ok" && monitor === "detached"
-    ? "status_ok_detached_hint"
+  const hintKey = tone === "ok" && monitor === "agent"
+    ? "status_ok_agent_hint"
     : `status_${tone}_hint`;
   $("hero-sub").textContent = t(hintKey);
 
   const note = $("v-stop-reason");
-  const showReason = Boolean(stopReason) && !(tone === "ok" && monitor === "detached");
+  const showReason = Boolean(stopReason);
   if (showReason) {
     note.textContent = `monitor_stop_reason=${stopReason}`;
     note.hidden = false;
@@ -1052,7 +1052,7 @@ async function refresh(showSuccessToast) {
       const config = parseProp(sections.config);
       $("anonymous-memory").checked = config.anonymous_memory === "1";
       $("custom-linker").checked = config.custom_linker === "1";
-      $("detach-init").checked = config.detach_init_after_boot === "1";
+      $("init-agent").checked = config.init_agent !== "0";
       savedExcludeUnmount = config.exclude_unmount !== "0";
       $("exclude-unmount").checked = savedExcludeUnmount;
       currentPltEngine = ["yukiplt", "bytehook", "lsplt"].includes(config.plt_engine)
@@ -1229,34 +1229,6 @@ async function saveExcludeUnmountToggle(input) {
     syncAppRows(affectedPkgs);
   }
   showToast("saved");
-}
-
-async function saveDetachInitToggle(input) {
-  const enabled = input.checked;
-  input.disabled = true;
-  const result = await queueConfigWrite("detach_init_after_boot", () => (enabled ? "1" : "0"));
-  if (result.code !== 0) {
-    input.disabled = false;
-    input.checked = !enabled;
-    showToast("save_failed", true);
-    return;
-  }
-  const exec = getExec();
-  if (exec) {
-    const action = enabled ? "detach" : "start";
-    const cmd = [
-      'MOD="${MODDIR:-/data/adb/modules/zygisksu}"',
-      'for bin in "$MOD/bin/zygisk-ptrace64" "$MOD/bin/zygisk-ptrace32" /data/adb/modules/zygisksu/bin/zygisk-ptrace64 /data/adb/modules/zygisksu/bin/zygisk-ptrace32; do',
-      `  if [ -x "$bin" ]; then "$bin" ctl ${action} >/dev/null 2>&1; break; fi`,
-      'done',
-    ].join("\n");
-    try {
-      await exec(cmd);
-    } catch (_) {}
-  }
-  input.disabled = false;
-  showToast("saved");
-  refresh(false);
 }
 
 // ---------------------------------------------------------------------------
