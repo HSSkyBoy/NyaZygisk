@@ -9,7 +9,7 @@ run-name: >-
 on:
   workflow_dispatch:
   push:
-    branches: [ master ]
+    branches: [ main ]
     tags: [ v* ]
   pull_request:
   merge_group:
