@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cinttypes>
 #include <cstdio>
@@ -190,6 +191,472 @@ std::string get_addr_mem_region(const std::vector<MapInfo> &info, uintptr_t addr
     return "<unknown>";
 }
 
+namespace {
+
+std::string_view strip_deleted_view(std::string_view path) {
+    constexpr std::string_view kDeleted = " (deleted)";
+    if (path.size() > kDeleted.size() && path.ends_with(kDeleted)) {
+        path.remove_suffix(kDeleted.size());
+    }
+    return path;
+}
+
+bool matches_module_suffix(std::string_view raw_path, std::string_view suffix) {
+    if (suffix.empty()) return false;
+    const std::string_view path = strip_deleted_view(raw_path);
+    if (path == suffix) return true;
+    if (suffix.front() == '/') {
+        return path.ends_with(suffix);
+    }
+    return path.size() > suffix.size() &&
+           path[path.size() - suffix.size() - 1] == '/' &&
+           path.ends_with(suffix);
+}
+
+const MapInfo *find_module_map(const std::vector<MapInfo> &info, std::string_view suffix) {
+    for (const auto &map : info) {
+        if (map.offset == 0 && matches_module_suffix(map.path, suffix)) {
+            return &map;
+        }
+    }
+    return nullptr;
+}
+
+const MapInfo *find_containing_map(const std::vector<MapInfo> &info, uintptr_t addr) {
+#if defined(__arm__)
+    addr &= ~uintptr_t{1};
+#elif defined(__aarch64__)
+    // Strip top byte / PAC tag bits above 48-bit userspace VA when matching VMA ranges.
+    addr &= (uintptr_t{1} << 56) - 1;
+#endif
+    for (const auto &map : info) {
+        if (map.start <= addr && addr < map.end) {
+            return &map;
+        }
+    }
+    return nullptr;
+}
+
+bool same_module_binary(const MapInfo &a, const MapInfo &b) {
+    if (a.inode != 0 && b.inode != 0) {
+        return a.dev == b.dev && a.inode == b.inode;
+    }
+    constexpr std::string_view kDeleted = " (deleted)";
+    if (a.path.ends_with(kDeleted) || b.path.ends_with(kDeleted)) {
+        return false;
+    }
+    return !a.path.empty() && a.path == b.path;
+}
+
+bool match_elf_symbol(const ElfW(Sym) &sym, const char *strtab, size_t strsz,
+                      std::string_view func, uintptr_t map0_vaddr, uintptr_t &out_offset) {
+    if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0) return false;
+    const unsigned char st_type = static_cast<unsigned char>(sym.st_info & 0xfU);
+    // Reject STT_GNU_IFUNC (10): st_value is the resolver entrypoint, not the function itself.
+    if (st_type == 10) return false;
+    if (st_type != STT_FUNC && st_type != STT_NOTYPE) return false;
+    if (sym.st_name >= strsz) return false;
+
+    const char *name_ptr = strtab + sym.st_name;
+    const size_t max_rem = strsz - sym.st_name;
+    if (max_rem <= func.size()) return false;
+    if (memcmp(name_ptr, func.data(), func.size()) != 0 || name_ptr[func.size()] != '\0') {
+        return false;
+    }
+    out_offset = static_cast<uintptr_t>(sym.st_value) - map0_vaddr;
+    return true;
+}
+
+const uint8_t *vaddr_to_file_ptr(const uint8_t *base, size_t file_size, const ElfW(Phdr) *phdrs,
+                                 ElfW(Half) phnum, uintptr_t vaddr, size_t &avail_out) {
+    for (ElfW(Half) i = 0; i < phnum; ++i) {
+        const auto &ph = phdrs[i];
+        if (ph.p_type != PT_LOAD) continue;
+        if (vaddr >= ph.p_vaddr && (vaddr - ph.p_vaddr) < ph.p_filesz) {
+            const uintptr_t delta = vaddr - ph.p_vaddr;
+            const uintptr_t file_off = static_cast<uintptr_t>(ph.p_offset) + delta;
+            if (file_off < file_size) {
+                const size_t seg_rem = static_cast<size_t>(ph.p_filesz - delta);
+                const size_t file_rem = file_size - static_cast<size_t>(file_off);
+                avail_out = std::min(seg_rem, file_rem);
+                return base + file_off;
+            }
+        }
+    }
+    avail_out = 0;
+    return nullptr;
+}
+
+size_t compute_gnu_hash_sym_count(const uint32_t *hash, size_t avail_bytes) {
+    if (!hash || avail_bytes < 16) return 0;
+    const size_t buckets = hash[0];
+    const size_t symndx = hash[1];
+    const size_t bloom = hash[2];
+    if (!buckets || !bloom || bloom > (avail_bytes - 16) / sizeof(ElfW(Addr))) return 0;
+    const size_t after_bloom = 16 + bloom * sizeof(ElfW(Addr));
+    if (buckets > (avail_bytes - after_bloom) / sizeof(uint32_t)) return 0;
+    const size_t after_buckets = after_bloom + buckets * sizeof(uint32_t);
+    const auto *bucket_arr =
+        reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(hash) + after_bloom);
+    const auto *chain_arr =
+        reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(hash) + after_buckets);
+    const size_t max_chains = (avail_bytes - after_buckets) / sizeof(uint32_t);
+
+    size_t max_count = symndx;
+    for (size_t i = 0; i < buckets; ++i) {
+        const size_t first = bucket_arr[i];
+        if (!first) continue;
+        if (first < symndx || first - symndx >= max_chains) return 0;
+        size_t idx = first - symndx;
+        do {
+            if (idx >= max_chains) return 0;
+        } while ((chain_arr[idx++] & 1U) == 0);
+        if (symndx + idx > max_count) max_count = symndx + idx;
+    }
+    return max_count;
+}
+
+bool resolve_symbol_in_elf_bytes(const uint8_t *base, size_t size, std::string_view func,
+                                 uintptr_t &out_offset) {
+    if (!base || size < sizeof(ElfW(Ehdr))) return false;
+    const auto *ehdr = reinterpret_cast<const ElfW(Ehdr) *>(base);
+    constexpr unsigned char kExpectedClass = (sizeof(void *) == 8) ? ELFCLASS64 : ELFCLASS32;
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != kExpectedClass ||
+        ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr->e_phentsize != sizeof(ElfW(Phdr)) || ehdr->e_phnum == 0 ||
+        ehdr->e_phoff > size ||
+        static_cast<size_t>(ehdr->e_phnum) * sizeof(ElfW(Phdr)) > size - ehdr->e_phoff) {
+        return false;
+    }
+
+    const auto *phdrs = reinterpret_cast<const ElfW(Phdr) *>(base + ehdr->e_phoff);
+    bool found_load = false;
+    uintptr_t map0_vaddr = 0;
+    const ElfW(Phdr) *dyn_phdr = nullptr;
+    for (ElfW(Half) i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_LOAD) {
+            if (phdrs[i].p_offset == 0) {
+                map0_vaddr = static_cast<uintptr_t>(phdrs[i].p_vaddr);
+                found_load = true;
+            } else if (!found_load) {
+                map0_vaddr = static_cast<uintptr_t>(phdrs[i].p_vaddr - phdrs[i].p_offset);
+                found_load = true;
+            }
+        } else if (phdrs[i].p_type == PT_DYNAMIC) {
+            dyn_phdr = &phdrs[i];
+        }
+    }
+    if (!found_load) return false;
+
+    // Pass 1: Section headers (SHT_DYNSYM preferred over SHT_SYMTAB).
+    if (ehdr->e_shoff != 0 && ehdr->e_shnum > 0 && ehdr->e_shentsize == sizeof(ElfW(Shdr)) &&
+        ehdr->e_shoff <= size &&
+        static_cast<size_t>(ehdr->e_shnum) * sizeof(ElfW(Shdr)) <= size - ehdr->e_shoff) {
+        const auto *shdrs = reinterpret_cast<const ElfW(Shdr) *>(base + ehdr->e_shoff);
+        for (ElfW(Word) target_type : {static_cast<ElfW(Word)>(SHT_DYNSYM),
+                                       static_cast<ElfW(Word)>(SHT_SYMTAB)}) {
+            for (ElfW(Half) i = 0; i < ehdr->e_shnum; ++i) {
+                if (shdrs[i].sh_type != target_type) continue;
+                if (shdrs[i].sh_link >= ehdr->e_shnum ||
+                    shdrs[i].sh_entsize != sizeof(ElfW(Sym))) {
+                    continue;
+                }
+                const auto &strtab_sh = shdrs[shdrs[i].sh_link];
+                if (shdrs[i].sh_offset > size || shdrs[i].sh_size > size - shdrs[i].sh_offset ||
+                    strtab_sh.sh_offset > size ||
+                    strtab_sh.sh_size > size - strtab_sh.sh_offset) {
+                    continue;
+                }
+                const auto *symbols =
+                    reinterpret_cast<const ElfW(Sym) *>(base + shdrs[i].sh_offset);
+                const auto *strings = reinterpret_cast<const char *>(base + strtab_sh.sh_offset);
+                const size_t count = shdrs[i].sh_size / sizeof(ElfW(Sym));
+                for (size_t j = 1; j < count; ++j) {
+                    if (match_elf_symbol(symbols[j], strings, strtab_sh.sh_size, func, map0_vaddr,
+                                         out_offset)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: PT_DYNAMIC symbol table (handles section-stripped system libraries).
+    if (dyn_phdr && dyn_phdr->p_offset <= size &&
+        dyn_phdr->p_filesz <= size - dyn_phdr->p_offset) {
+        const auto *dyn = reinterpret_cast<const ElfW(Dyn) *>(base + dyn_phdr->p_offset);
+        const size_t dyn_count = dyn_phdr->p_filesz / sizeof(ElfW(Dyn));
+        uintptr_t symtab_vaddr = 0;
+        uintptr_t strtab_vaddr = 0;
+        uintptr_t hash_vaddr = 0;
+        uintptr_t gnu_hash_vaddr = 0;
+        size_t strsz = 0;
+        size_t syment = sizeof(ElfW(Sym));
+
+        for (size_t i = 0; i < dyn_count; ++i) {
+            if (dyn[i].d_tag == DT_NULL) break;
+            switch (dyn[i].d_tag) {
+            case DT_SYMTAB:
+                symtab_vaddr = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+                break;
+            case DT_STRTAB:
+                strtab_vaddr = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+                break;
+            case DT_STRSZ:
+                strsz = static_cast<size_t>(dyn[i].d_un.d_val);
+                break;
+            case DT_SYMENT:
+                syment = static_cast<size_t>(dyn[i].d_un.d_val);
+                break;
+            case DT_HASH:
+                hash_vaddr = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+                break;
+            case DT_GNU_HASH:
+                gnu_hash_vaddr = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+                break;
+            default:
+                break;
+            }
+        }
+        if (symtab_vaddr && strtab_vaddr && syment == sizeof(ElfW(Sym))) {
+            size_t sym_avail = 0;
+            size_t str_avail = 0;
+            const auto *sym_ptr =
+                vaddr_to_file_ptr(base, size, phdrs, ehdr->e_phnum, symtab_vaddr, sym_avail);
+            const auto *str_ptr =
+                vaddr_to_file_ptr(base, size, phdrs, ehdr->e_phnum, strtab_vaddr, str_avail);
+            if (sym_ptr && str_ptr) {
+                const size_t eff_strsz = strsz ? std::min(strsz, str_avail) : str_avail;
+                size_t sym_count = 0;
+                if (hash_vaddr) {
+                    size_t hash_avail = 0;
+                    const auto *h = reinterpret_cast<const uint32_t *>(
+                        vaddr_to_file_ptr(base, size, phdrs, ehdr->e_phnum, hash_vaddr, hash_avail));
+                    if (h && hash_avail >= 8) sym_count = h[1];
+                }
+                if (!sym_count && gnu_hash_vaddr) {
+                    size_t gh_avail = 0;
+                    const auto *gh = reinterpret_cast<const uint32_t *>(vaddr_to_file_ptr(
+                        base, size, phdrs, ehdr->e_phnum, gnu_hash_vaddr, gh_avail));
+                    sym_count = compute_gnu_hash_sym_count(gh, gh_avail);
+                }
+                const size_t max_syms = sym_avail / sizeof(ElfW(Sym));
+                if (sym_count > max_syms) sym_count = max_syms;
+                const auto *symbols = reinterpret_cast<const ElfW(Sym) *>(sym_ptr);
+                const auto *strings = reinterpret_cast<const char *>(str_ptr);
+                for (size_t j = 1; j < sym_count; ++j) {
+                    if (match_elf_symbol(symbols[j], strings, eff_strsz, func, map0_vaddr,
+                                         out_offset)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool read_file_bytes(const std::string &path, ino_t expected_inode, std::vector<uint8_t> &out) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return false;
+    }
+    if (expected_inode != 0 && st.st_ino != expected_inode) {
+        close(fd);
+        return false;
+    }
+    out.resize(static_cast<size_t>(st.st_size));
+    size_t off = 0;
+    while (off < out.size()) {
+        const ssize_t n = read(fd, out.data() + off, out.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    close(fd);
+    return true;
+}
+
+bool resolve_symbol_in_remote_memory(int pid, const MapInfo &remote_mod, std::string_view func,
+                                     uintptr_t &out_offset) {
+    if (pid <= 0) return false;
+    ElfW(Ehdr) ehdr{};
+    if (read_proc(pid, remote_mod.start, &ehdr, sizeof(ehdr)) !=
+        static_cast<ssize_t>(sizeof(ehdr))) {
+        return false;
+    }
+    constexpr unsigned char kExpectedClass = (sizeof(void *) == 8) ? ELFCLASS64 : ELFCLASS32;
+    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != kExpectedClass ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 || ehdr.e_phnum > 64) {
+        return false;
+    }
+    std::vector<ElfW(Phdr)> phdrs(ehdr.e_phnum);
+    const size_t ph_bytes = phdrs.size() * sizeof(ElfW(Phdr));
+    if (read_proc(pid, remote_mod.start + ehdr.e_phoff, phdrs.data(), ph_bytes) !=
+        static_cast<ssize_t>(ph_bytes)) {
+        return false;
+    }
+
+    bool found_load = false;
+    uintptr_t map0_vaddr = 0;
+    const ElfW(Phdr) *dyn_ph = nullptr;
+    for (const auto &ph : phdrs) {
+        if (ph.p_type == PT_LOAD) {
+            if (ph.p_offset == 0) {
+                map0_vaddr = static_cast<uintptr_t>(ph.p_vaddr);
+                found_load = true;
+            } else if (!found_load) {
+                map0_vaddr = static_cast<uintptr_t>(ph.p_vaddr - ph.p_offset);
+                found_load = true;
+            }
+        } else if (ph.p_type == PT_DYNAMIC && ph.p_memsz >= sizeof(ElfW(Dyn)) &&
+                   ph.p_memsz <= 65536) {
+            dyn_ph = &ph;
+        }
+    }
+    if (!found_load || !dyn_ph) return false;
+    const uintptr_t runtime_bias = remote_mod.start - map0_vaddr;
+    auto to_rt = [&](uintptr_t ptr) -> uintptr_t {
+        for (const auto &ph : phdrs) {
+            if (ph.p_type == PT_LOAD && ptr >= ph.p_vaddr && (ptr - ph.p_vaddr) < ph.p_memsz) {
+                return runtime_bias + ptr;
+            }
+        }
+        return ptr >= remote_mod.start ? ptr : (runtime_bias + ptr);
+    };
+
+    std::vector<ElfW(Dyn)> dyns(dyn_ph->p_memsz / sizeof(ElfW(Dyn)));
+    const size_t dyn_bytes = dyns.size() * sizeof(ElfW(Dyn));
+    if (read_proc(pid, runtime_bias + dyn_ph->p_vaddr, dyns.data(), dyn_bytes) !=
+        static_cast<ssize_t>(dyn_bytes)) {
+        return false;
+    }
+
+    uintptr_t symtab_rt = 0;
+    uintptr_t strtab_rt = 0;
+    uintptr_t hash_rt = 0;
+    uintptr_t gnu_hash_rt = 0;
+    size_t strsz = 0;
+    size_t syment = sizeof(ElfW(Sym));
+    for (const auto &d : dyns) {
+        if (d.d_tag == DT_NULL) break;
+        switch (d.d_tag) {
+        case DT_SYMTAB:
+            symtab_rt = to_rt(static_cast<uintptr_t>(d.d_un.d_ptr));
+            break;
+        case DT_STRTAB:
+            strtab_rt = to_rt(static_cast<uintptr_t>(d.d_un.d_ptr));
+            break;
+        case DT_STRSZ:
+            strsz = static_cast<size_t>(d.d_un.d_val);
+            break;
+        case DT_SYMENT:
+            syment = static_cast<size_t>(d.d_un.d_val);
+            break;
+        case DT_HASH:
+            hash_rt = to_rt(static_cast<uintptr_t>(d.d_un.d_ptr));
+            break;
+        case DT_GNU_HASH:
+            gnu_hash_rt = to_rt(static_cast<uintptr_t>(d.d_un.d_ptr));
+            break;
+        default:
+            break;
+        }
+    }
+    if (!symtab_rt || !strtab_rt || !strsz || strsz > (4U << 20) || syment != sizeof(ElfW(Sym))) {
+        return false;
+    }
+
+    size_t sym_count = 0;
+    if (hash_rt) {
+        uint32_t hdr[2] = {};
+        if (read_proc(pid, hash_rt, hdr, sizeof(hdr)) == static_cast<ssize_t>(sizeof(hdr))) {
+            sym_count = hdr[1];
+        }
+    }
+    if (!sym_count && gnu_hash_rt) {
+        for (const auto &ph : phdrs) {
+            if (ph.p_type != PT_LOAD) continue;
+            const uintptr_t seg_start = runtime_bias + ph.p_vaddr;
+            const uintptr_t seg_end = seg_start + ph.p_filesz;
+            if (gnu_hash_rt >= seg_start && gnu_hash_rt < seg_end) {
+                const size_t gh_len =
+                    std::min<size_t>(static_cast<size_t>(seg_end - gnu_hash_rt), 256U * 1024U);
+                std::vector<uint8_t> gh_buf(gh_len);
+                if (read_proc(pid, gnu_hash_rt, gh_buf.data(), gh_len) ==
+                    static_cast<ssize_t>(gh_len)) {
+                    sym_count = compute_gnu_hash_sym_count(
+                        reinterpret_cast<const uint32_t *>(gh_buf.data()), gh_len);
+                }
+                break;
+            }
+        }
+    }
+    if (!sym_count || sym_count > 131072) return false;
+
+    std::vector<char> strtab(strsz);
+    if (read_proc(pid, strtab_rt, strtab.data(), strsz) != static_cast<ssize_t>(strsz)) {
+        return false;
+    }
+    std::vector<ElfW(Sym)> syms(sym_count);
+    const size_t sym_bytes = syms.size() * sizeof(ElfW(Sym));
+    if (read_proc(pid, symtab_rt, syms.data(), sym_bytes) != static_cast<ssize_t>(sym_bytes)) {
+        return false;
+    }
+    for (size_t j = 1; j < sym_count; ++j) {
+        if (match_elf_symbol(syms[j], strtab.data(), strsz, func, map0_vaddr, out_offset)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void *resolve_remote_module_symbol(int pid, const MapInfo &remote_mod, std::string_view func) {
+    uintptr_t offset = 0;
+    const std::string clean_path(strip_deleted_view(remote_mod.path));
+    if (!clean_path.empty() && clean_path.front() == '/') {
+        std::vector<uint8_t> elf_bytes;
+        bool loaded = false;
+        if (pid > 0) {
+            const std::string proc_root_path =
+                "/proc/" + std::to_string(pid) + "/root" + clean_path;
+            loaded = read_file_bytes(proc_root_path, remote_mod.inode, elf_bytes);
+        }
+        if (!loaded) {
+            loaded = read_file_bytes(clean_path, remote_mod.inode, elf_bytes);
+        }
+        if (!loaded && remote_mod.inode != 0) {
+            loaded = read_file_bytes(clean_path, 0, elf_bytes);
+        }
+        if (loaded && resolve_symbol_in_elf_bytes(elf_bytes.data(), elf_bytes.size(), func, offset)) {
+            uintptr_t remote_addr = remote_mod.start + offset;
+            LOGV("resolved remote %s!%.*s from ELF at 0x%" PRIxPTR " (base 0x%" PRIxPTR
+                 ", offset 0x%" PRIxPTR ")",
+                 clean_path.c_str(), static_cast<int>(func.size()), func.data(), remote_addr,
+                 remote_mod.start, offset);
+            return reinterpret_cast<void *>(remote_addr);
+        }
+    }
+    if (resolve_symbol_in_remote_memory(pid, remote_mod, func, offset)) {
+        uintptr_t remote_addr = remote_mod.start + offset;
+        LOGV("resolved remote %s!%.*s from process memory at 0x%" PRIxPTR,
+             remote_mod.path.c_str(), static_cast<int>(func.size()), func.data(), remote_addr);
+        return reinterpret_cast<void *>(remote_addr);
+    }
+    return nullptr;
+}
+
+}  // namespace
+
 /**
  * @brief Finds a suitable address within a module to use as a return address for remote calls.
  *        This heuristic looks for the first non-executable segment of the library.
@@ -198,8 +665,8 @@ std::string get_addr_mem_region(const std::vector<MapInfo> &info, uintptr_t addr
  */
 void *find_module_return_addr(const std::vector<MapInfo> &info, std::string_view suffix) {
     for (const auto &map : info) {
-        if ((map.perms & PROT_EXEC) == 0 && map.path.ends_with(suffix)) {
-            return (void *) map.start;
+        if ((map.perms & PROT_EXEC) == 0 && matches_module_suffix(map.path, suffix)) {
+            return reinterpret_cast<void *>(map.start);
         }
     }
     return nullptr;
@@ -209,10 +676,8 @@ void *find_module_return_addr(const std::vector<MapInfo> &info, std::string_view
  * @brief Finds the base address of a loaded module (the first mapping with zero offset).
  */
 void *find_module_base(const std::vector<MapInfo> &info, std::string_view suffix) {
-    for (const auto &map : info) {
-        if (map.offset == 0 && (map.path == suffix || map.path.ends_with(suffix))) {
-            return (void *) map.start;
-        }
+    if (const auto *map = find_module_map(info, suffix)) {
+        return reinterpret_cast<void *>(map->start);
     }
     return nullptr;
 }
@@ -220,153 +685,58 @@ void *find_module_base(const std::vector<MapInfo> &info, std::string_view suffix
 /**
  * @brief Calculates the address of a function in a remote process.
  *
- * This works by finding the function's address in our own process (`dlopen`/`dlsym`),
- * then finding the base address of its containing library in both our process and the
- * remote process. The remote address is then calculated using the offset from the base.
- * remote_sym = remote_base + (local_sym - local_base)
+ * Uses local `dlsym` offset arithmetic ONLY when the local and remote processes map the
+ * exact same underlying ELF binary (e.g. both map `/apex/com.android.runtime/.../libdl.so`).
+ * When they differ (e.g. PID 1 maps `/system/lib64/bootstrap/libdl.so` while the tracer
+ * maps `/apex/com.android.runtime/lib64/bionic/libdl.so`), resolves the symbol directly
+ * from the remote module's own ELF symbol table.
  */
 static void *find_func_addr_from_loaded_module(const std::vector<MapInfo> &local_info,
-                                               const std::vector<MapInfo> &remote_info,
+                                               const MapInfo &remote_mod,
                                                std::string_view module, std::string_view func) {
-    auto lib = dlopen(module.data(), RTLD_NOW);
+    const auto *local_mod = find_module_map(local_info, module);
+    if (!local_mod || !same_module_binary(*local_mod, remote_mod)) {
+        return nullptr;
+    }
+
+    const std::string mod_name(module);
+    const std::string fn_name(func);
+    auto lib = dlopen(mod_name.c_str(), RTLD_NOW);
     if (lib == nullptr) {
-        LOGE("failed to open lib %s: %s", module.data(), dlerror());
         return nullptr;
     }
 
-    auto local_sym = reinterpret_cast<uintptr_t>(dlsym(lib, func.data()));
-    dlclose(lib);  // Close the library handle immediately to avoid resource leaks.
+    auto local_sym = reinterpret_cast<uintptr_t>(dlsym(lib, fn_name.c_str()));
+    dlclose(lib);
     if (local_sym == 0) {
-        LOGE("failed to find sym %s in %s: %s", func.data(), module.data(), dlerror());
         return nullptr;
     }
 
-    auto local_base = (uintptr_t) find_module_base(local_info, module);
-    if (local_base == 0) {
-        LOGE("failed to find local base for module %s", module.data());
+    const auto *sym_owner = find_containing_map(local_info, local_sym);
+    if (!sym_owner || !same_module_binary(*sym_owner, remote_mod)) {
         return nullptr;
     }
 
-    auto remote_base = (uintptr_t) find_module_base(remote_info, module);
-    if (remote_base == 0) {
-        LOGE("failed to find remote base for module %s", module.data());
-        return nullptr;
-    }
-
-    uintptr_t remote_addr = remote_base + (local_sym - local_base);
+    uintptr_t remote_addr = remote_mod.start + (local_sym - local_mod->start);
     LOGV("found remote %s!%s at 0x%" PRIxPTR " (local base 0x%" PRIxPTR ", remote base 0x%" PRIxPTR
          ")",
-         module.data(), func.data(), remote_addr, local_base, remote_base);
-
-    return (void *) remote_addr;
+         mod_name.c_str(), fn_name.c_str(), remote_addr, local_mod->start, remote_mod.start);
+    return reinterpret_cast<void *>(remote_addr);
 }
 
-static uintptr_t find_symbol_offset_from_file(std::string_view module, std::string_view func) {
-    std::string path(module);
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
-        PLOGE("open %s", path.c_str());
-        return 0;
-    }
-
-    struct stat st {};
-    if (fstat(fd, &st) == -1 || st.st_size <= 0) {
-        PLOGE("stat %s", path.c_str());
-        close(fd);
-        return 0;
-    }
-
-    std::vector<char> file(static_cast<size_t>(st.st_size));
-    char *cursor = file.data();
-    size_t remaining = file.size();
-    while (remaining > 0) {
-        ssize_t nread = read(fd, cursor, remaining);
-        if (nread <= 0) {
-            PLOGE("read %s", path.c_str());
-            close(fd);
-            return 0;
-        }
-        cursor += nread;
-        remaining -= static_cast<size_t>(nread);
-    }
-    close(fd);
-
-    if (file.size() < sizeof(ElfW(Ehdr))) return 0;
-    const auto *ehdr = reinterpret_cast<const ElfW(Ehdr) *>(file.data());
-    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0) return 0;
-
-    if (ehdr->e_phoff + ehdr->e_phnum * sizeof(ElfW(Phdr)) > file.size() ||
-        ehdr->e_shoff + ehdr->e_shnum * sizeof(ElfW(Shdr)) > file.size()) {
-        return 0;
-    }
-
-    uintptr_t load_bias = 0;
-    const auto *phdrs = reinterpret_cast<const ElfW(Phdr) *>(file.data() + ehdr->e_phoff);
-    for (int i = 0; i < ehdr->e_phnum; ++i) {
-        if (phdrs[i].p_type == PT_LOAD) {
-            load_bias = static_cast<uintptr_t>(phdrs[i].p_vaddr - phdrs[i].p_offset);
-            break;
-        }
-    }
-
-    const auto *shdrs = reinterpret_cast<const ElfW(Shdr) *>(file.data() + ehdr->e_shoff);
-    for (int i = 0; i < ehdr->e_shnum; ++i) {
-        if (shdrs[i].sh_type != SHT_DYNSYM && shdrs[i].sh_type != SHT_SYMTAB) continue;
-        if (shdrs[i].sh_link >= ehdr->e_shnum || shdrs[i].sh_entsize == 0) continue;
-
-        const auto &strtab = shdrs[shdrs[i].sh_link];
-        if (shdrs[i].sh_offset + shdrs[i].sh_size > file.size() ||
-            strtab.sh_offset + strtab.sh_size > file.size()) {
-            continue;
-        }
-
-        const auto *symbols = reinterpret_cast<const ElfW(Sym) *>(file.data() + shdrs[i].sh_offset);
-        const char *strings = file.data() + strtab.sh_offset;
-        size_t count = shdrs[i].sh_size / shdrs[i].sh_entsize;
-        for (size_t j = 0; j < count; ++j) {
-            if (symbols[j].st_name >= strtab.sh_size) continue;
-            if (func == strings + symbols[j].st_name) {
-                return static_cast<uintptr_t>(symbols[j].st_value) - load_bias;
-            }
-        }
-    }
-
-    return 0;
-}
-
-static void *find_func_addr_from_file_module(const std::vector<MapInfo> &local_info,
-                                             const std::vector<MapInfo> &remote_info,
-                                             std::string_view module, std::string_view func) {
-    auto local_base = (uintptr_t) find_module_base(local_info, module);
-    if (local_base == 0) {
-        LOGE("failed to find local base for module %s", module.data());
-        return nullptr;
-    }
-
-    auto remote_base = (uintptr_t) find_module_base(remote_info, module);
-    if (remote_base == 0) {
-        LOGE("failed to find remote base for module %s", module.data());
-        return nullptr;
-    }
-
-    uintptr_t offset = find_symbol_offset_from_file(module, func);
-    if (offset == 0) {
-        LOGE("failed to find sym %s in %s", func.data(), module.data());
-        return nullptr;
-    }
-
-    uintptr_t remote_addr = remote_base + offset;
-    LOGV("found remote %s!%s at 0x%" PRIxPTR " (offset 0x%" PRIxPTR ")",
-         module.data(), func.data(), remote_addr, offset);
-    return (void *) remote_addr;
-}
-
-void *find_func_addr(const std::vector<MapInfo> &local_info,
+void *find_func_addr(int pid, const std::vector<MapInfo> &local_info,
                      const std::vector<MapInfo> &remote_info, std::string_view module,
                      std::string_view func) {
-    auto fallback_linker_dl_symbol = [&]() -> void * {
-        if (module != "libdl.so") return nullptr;
+    if (const auto *remote_mod = find_module_map(remote_info, module)) {
+        if (auto *addr = find_func_addr_from_loaded_module(local_info, *remote_mod, module, func)) {
+            return addr;
+        }
+        if (auto *addr = resolve_remote_module_symbol(pid, *remote_mod, func)) {
+            return addr;
+        }
+    }
 
+    if (module == "libdl.so") {
         const char *linker_symbol = nullptr;
         if (func == "dlopen") {
             linker_symbol = "__dl_dlopen";
@@ -378,25 +748,48 @@ void *find_func_addr(const std::vector<MapInfo> &local_info,
             linker_symbol = "__dl_dlclose";
         } else if (func == "android_dlopen_ext") {
             linker_symbol = "__dl_android_dlopen_ext";
-        } else {
-            return nullptr;
         }
-
+        if (linker_symbol != nullptr) {
 #if defined(__LP64__)
-        constexpr std::string_view linker = "/system/bin/linker64";
+            constexpr std::string_view kLinkerName = "linker64";
 #else
-        constexpr std::string_view linker = "/system/bin/linker";
+            constexpr std::string_view kLinkerName = "linker";
 #endif
-
-        LOGV("falling back to linker symbol %s for libdl.so!%.*s", linker_symbol,
-             static_cast<int>(func.size()), func.data());
-        return find_func_addr_from_file_module(local_info, remote_info, linker, linker_symbol);
-    };
-
-    if (auto addr = find_func_addr_from_loaded_module(local_info, remote_info, module, func)) {
-        return addr;
+            if (const auto *remote_linker = find_module_map(remote_info, kLinkerName)) {
+                LOGV("falling back to remote linker (%s) symbol %s for libdl.so!%.*s",
+                     remote_linker->path.c_str(), linker_symbol,
+                     static_cast<int>(func.size()), func.data());
+                return resolve_remote_module_symbol(pid, *remote_linker, linker_symbol);
+            }
+        }
     }
-    return fallback_linker_dl_symbol();
+
+    LOGE("failed to resolve remote symbol %.*s!%.*s", static_cast<int>(module.size()),
+         module.data(), static_cast<int>(func.size()), func.data());
+    return nullptr;
+}
+
+std::string read_remote_cstring(int pid, uintptr_t remote_addr, size_t max_len) {
+    std::string out;
+    if (pid <= 0 || remote_addr == 0 || max_len == 0) return out;
+    out.reserve(std::min<size_t>(max_len, 128));
+    uintptr_t cur = remote_addr;
+    char buf[256];
+    while (out.size() < max_len) {
+        const size_t page_rem = 4096U - static_cast<size_t>(cur & 0xfffU);
+        const size_t to_read =
+            std::min({sizeof(buf), max_len - out.size(), page_rem});
+        const ssize_t n = read_proc(pid, cur, buf, to_read);
+        if (n <= 0) break;
+        const auto *nul = static_cast<const char *>(memchr(buf, '\0', static_cast<size_t>(n)));
+        if (nul != nullptr) {
+            out.append(buf, static_cast<size_t>(nul - buf));
+            break;
+        }
+        out.append(buf, static_cast<size_t>(n));
+        cur += static_cast<size_t>(n);
+    }
+    return out;
 }
 
 // --- Remote Call Implementation ---
@@ -519,6 +912,7 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
             return 0;
         }
     }
+    regs.pstate &= ~(3ULL << 10);
     regs.regs[30] = return_addr;  // Link Register (LR)
     regs.REG_IP = func_addr;
 

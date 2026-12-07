@@ -231,7 +231,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     if (mode == TraceMode::INIT_AGENT) {
         if (find_module_base(map, "libc.so") == nullptr ||
             (find_module_base(map, "libdl.so") == nullptr &&
-             find_func_addr(local_map, map, "libdl.so", "dlopen") == nullptr)) {
+             find_func_addr(pid, local_map, map, "libdl.so", "dlopen") == nullptr)) {
             LOGW("PID %d lacks dynamic libc/libdl (static init?); cannot install PLT bridge", pid);
             return false;
         }
@@ -279,8 +279,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         }
 
         if (find_module_base(map, "libc.so") == nullptr ||
-            find_func_addr(local_map, map, "libdl.so", "android_dlopen_ext") == nullptr ||
-            find_func_addr(local_map, map, "libdl.so", "dlsym") == nullptr) {
+            find_func_addr(pid, local_map, map, "libdl.so", "android_dlopen_ext") == nullptr ||
+            find_func_addr(pid, local_map, map, "libdl.so", "dlsym") == nullptr) {
             LOGE("ZN_OTHER: target pid %d lacks required libc/libdl symbols", pid);
             return false;
         }
@@ -328,12 +328,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     int remote_boot_fd = -1;
 
     if (mode == TraceMode::ZN_OTHER) {
-        auto socket_fn = find_func_addr(local_map, map, "libc.so", "socket");
-        auto bind_fn = find_func_addr(local_map, map, "libc.so", "bind");
-        auto recvmsg_fn = find_func_addr(local_map, map, "libc.so", "recvmsg");
-        auto close_fn = find_func_addr(local_map, map, "libc.so", "close");
+        auto socket_fn = find_func_addr(pid, local_map, map, "libc.so", "socket");
+        auto bind_fn = find_func_addr(pid, local_map, map, "libc.so", "bind");
+        auto recvmsg_fn = find_func_addr(pid, local_map, map, "libc.so", "recvmsg");
+        auto close_fn = find_func_addr(pid, local_map, map, "libc.so", "close");
         auto android_dlopen_ext_fn =
-            find_func_addr(local_map, map, "libdl.so", "android_dlopen_ext");
+            find_func_addr(pid, local_map, map, "libdl.so", "android_dlopen_ext");
         if (!socket_fn || !bind_fn || !recvmsg_fn || !close_fn || !android_dlopen_ext_fn) {
             LOGE("ZN_OTHER: missing required remote syscall/dl symbols");
             return false;
@@ -478,16 +478,21 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             return false;
         }
         args = {static_cast<long>(remote_lib_name), RTLD_NOW, static_cast<long>(remote_dlext)};
+        bool dlopen_ext_ok = false;
         remote_handle =
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
-                        reinterpret_cast<uintptr_t>(libc_return_addr), args);
+                        reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlopen_ext_ok);
+        if (!dlopen_ext_ok) {
+            LOGE("ZN_OTHER: android_dlopen_ext did not return cleanly in pid %d", pid);
+            return false;
+        }
         close_remote_fd(remote_lib_fd);
         if (remote_handle == 0) {
             close_remote_fd(remote_boot_fd);
             remote_boot_fd = -1;
         }
     } else {
-        auto dlopen_addr = find_func_addr(local_map, map, "libdl.so", "dlopen");
+        auto dlopen_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlopen");
         if (dlopen_addr == nullptr) {
             LOGE("could not find address of dlopen in the target process");
             return false;
@@ -497,9 +502,16 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             if (remote_resident_path != 0) {
                 std::vector<long> noload_args{static_cast<long>(remote_resident_path),
                                               RTLD_NOLOAD | RTLD_NOW};
+                bool noload_ok = false;
                 remote_handle =
                     remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlopen_addr),
-                                reinterpret_cast<uintptr_t>(libc_return_addr), noload_args);
+                                reinterpret_cast<uintptr_t>(libc_return_addr), noload_args,
+                                &noload_ok);
+                if (!noload_ok) {
+                    LOGE("remote call to dlopen(RTLD_NOLOAD) did not return cleanly in pid %d",
+                         pid);
+                    return false;
+                }
             }
         }
         if (remote_handle == 0) {
@@ -507,17 +519,22 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             auto remote_lib_path = stack_cleaner.push(regs, lib_path);
             if (remote_lib_path == 0) return false;
             std::vector<long> args{static_cast<long>(remote_lib_path), RTLD_NOW};
+            bool dlopen_ok = false;
             remote_handle =
                 remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlopen_addr),
-                            reinterpret_cast<uintptr_t>(libc_return_addr), args);
+                            reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlopen_ok);
+            if (!dlopen_ok) {
+                LOGE("remote call to dlopen did not return cleanly in pid %d", pid);
+                return false;
+            }
         }
     }
 
     std::vector<long> args;
     if (remote_handle == 0) {
-        LOGE("remote call to dlopen failed, retrieving error message with dlerror");
+        LOGE("remote call to dlopen returned null, retrieving error message with dlerror");
 
-        auto dlerror_addr = find_func_addr(local_map, map, "libdl.so", "dlerror");
+        auto dlerror_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlerror");
         if (dlerror_addr == nullptr) {
             LOGE("could not find address of dlerror; cannot retrieve error string");
             return false;
@@ -525,36 +542,24 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
         // Remotely call dlerror() (takes no arguments)
         args.clear();
+        bool dlerror_ok = false;
         auto dlerror_str_addr =
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlerror_addr),
-                        reinterpret_cast<uintptr_t>(libc_return_addr), args);
+                        reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlerror_ok);
 
-        if (dlerror_str_addr == 0) {
+        if (!dlerror_ok || dlerror_str_addr == 0) {
             LOGE("remote call to dlerror returned null");
             return false;
         }
 
-        auto strlen_addr = find_func_addr(local_map, map, "libc.so", "strlen");
-        if (strlen_addr == nullptr) {
-            LOGE("could not find address of strlen; cannot measure error string length");
+        // Read the NUL-terminated error string directly via process_vm_readv without calling
+        // remote libc.so!strlen (which is an STT_GNU_IFUNC on AArch64 Bionic).
+        std::string err = read_remote_cstring(pid, static_cast<uintptr_t>(dlerror_str_addr), 1024);
+        if (err.empty()) {
+            LOGE("dlerror string was empty or unreadable at 0x%" PRIxPTR,
+                 static_cast<uintptr_t>(dlerror_str_addr));
             return false;
         }
-
-        // Remotely call strlen(dlerror_str_addr)
-        args.clear();
-        args.push_back(dlerror_str_addr);
-        auto dlerror_len =
-            remote_call(pid, regs, reinterpret_cast<uintptr_t>(strlen_addr),
-                        reinterpret_cast<uintptr_t>(libc_return_addr), args);
-
-        if (dlerror_len == 0 || dlerror_len > 4096) {
-            LOGE("dlerror string length is invalid (%" PRIuPTR ")", dlerror_len);
-            return false;
-        }
-
-        // Read the actual error string from the target process memory
-        std::string err(dlerror_len, '\0');
-        read_proc(pid, (uintptr_t) dlerror_str_addr, err.data(), dlerror_len);
 
         LOGE("dlopen error: %s", err.c_str());
         return false;
@@ -564,7 +569,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
     // Remotely call dlsym(handle, "entry")
     LOGV("executing remote call to dlsym to find the 'entry' symbol");
-    auto dlsym_addr = find_func_addr(local_map, map, "libdl.so", "dlsym");
+    auto dlsym_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlsym");
     if (dlsym_addr == nullptr) {
         LOGE("could not find address of dlsym in the target process");
         return false;
@@ -574,10 +579,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     if (remote_entry_str == 0) return false;
     args.push_back(remote_handle);
     args.push_back((long) remote_entry_str);
+    bool dlsym_ok = false;
     auto injector_entry =
-        remote_call(pid, regs, (uintptr_t) dlsym_addr, (uintptr_t) libc_return_addr, args);
+        remote_call(pid, regs, (uintptr_t) dlsym_addr, (uintptr_t) libc_return_addr, args,
+                    &dlsym_ok);
 
-    if (injector_entry == 0) {
+    if (!dlsym_ok || injector_entry == 0) {
         LOGE("dlsym failed to find the 'entry' symbol in the injected library");
         return false;
     }
@@ -668,12 +675,6 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                                     &entry_returned);
         if (!entry_returned) {
             shutdown(boot_host_fd.get(), SHUT_RDWR);
-            auto close_fn = find_func_addr(local_map, map, "libc.so", "close");
-            if (close_fn && remote_boot_fd >= 0) {
-                std::vector<long> cargs{remote_boot_fd};
-                (void) remote_call(pid, regs, reinterpret_cast<uintptr_t>(close_fn),
-                                   reinterpret_cast<uintptr_t>(libc_return_addr), cargs);
-            }
             boot_thread.join();
             LOGE("ZN_OTHER: injector entry did not return cleanly in pid %d", pid);
             return false;
@@ -714,7 +715,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
     if (mode == TraceMode::INIT_AGENT && static_cast<uint32_t>(reported) == 0 &&
         !init_bridge_resident) {
-        if (auto dlclose_addr = find_func_addr(local_map, map, "libdl.so", "dlclose")) {
+        if (auto dlclose_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlclose")) {
             args = {static_cast<long>(remote_handle)};
             (void) remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlclose_addr),
                                reinterpret_cast<uintptr_t>(libc_return_addr), args);

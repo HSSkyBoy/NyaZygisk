@@ -304,19 +304,33 @@ impl AppMonitor {
         self.init_event_fd = None;
     }
 
+    fn mark_stopped_on_failure(&mut self, reason: &str) {
+        self.tracing_state = MonitorTracingState::Stopped;
+        if self.stop_reason.is_empty() {
+            self.stop_reason = reason.to_string();
+        }
+        self.sync_status();
+    }
+
     fn enter_ptrace_fallback(
         &mut self,
         reason: &str,
         attempted_agent: bool,
         allow_mapped_fallback: bool,
     ) -> bool {
+        // Closing `init_event_fd` makes any resident `libsys_bridge.so` in PID 1 immediately hit
+        // `ECONNREFUSED` on `sendto(MSG_DONTWAIT)` and act as a non-blocking pass-through, so we
+        // can safely fall back to `PTRACE_SEIZE` on PID 1 instead of leaving NyaZygisk dead.
         self.close_init_event_receiver();
         if !allow_mapped_fallback && has_library_mapped(1, BRIDGE_LIB_NAME) {
-            log::error!("cannot fall back to ptrace while init bridge remains mapped");
-            return false;
+            log::warn!(
+                "init bridge remains mapped in PID 1 ({}); event receiver closed, proceeding with ptrace fallback",
+                reason
+            );
         }
         if !seize_init_for_ptrace() {
             log::error!("cannot enter init ptrace backend after: {}", reason);
+            self.mark_stopped_on_failure(&format!("ptrace fallback failed ({reason})"));
             return false;
         }
         self.backend = MonitorBackendKind::Ptrace;
@@ -325,7 +339,11 @@ impl AppMonitor {
         } else {
             log::info!("using init ptrace backend: {}", reason);
         }
-        self.publish_ready()
+        if !self.publish_ready() {
+            self.mark_stopped_on_failure("control socket unavailable");
+            return false;
+        }
+        true
     }
 
     fn run(&mut self) {
@@ -345,12 +363,14 @@ impl AppMonitor {
             if self.enter_ptrace_fallback("init_agent=0 in config.prop", false, false) {
                 self.event_loop();
             }
+            self.ensure_exit_status_recorded();
             return;
         }
         if !bridge_path.is_file() {
             if self.enter_ptrace_fallback("bridge library unavailable", false, false) {
                 self.event_loop();
             }
+            self.ensure_exit_status_recorded();
             return;
         }
 
@@ -368,6 +388,7 @@ impl AppMonitor {
                     {
                         self.event_loop();
                     }
+                    self.ensure_exit_status_recorded();
                     return;
                 }
                 log::info!("init event receiver listening");
@@ -378,6 +399,7 @@ impl AppMonitor {
                 if self.enter_ptrace_fallback("init event receiver unavailable", true, false) {
                     self.event_loop();
                 }
+                self.ensure_exit_status_recorded();
                 return;
             }
         }
@@ -394,6 +416,13 @@ impl AppMonitor {
                 }
             }
         }
+        self.ensure_exit_status_recorded();
+    }
+
+    fn ensure_exit_status_recorded(&mut self) {
+        if self.tracing_state == MonitorTracingState::Tracing {
+            self.mark_stopped_on_failure("monitor exited unexpectedly");
+        }
     }
 
     fn event_loop(&mut self) {
@@ -403,7 +432,9 @@ impl AppMonitor {
                 Ok((init_slice, _)) => init_slice.iter().map(|ev| ev.data.u64()).collect(),
                 Err(err) if err == rustix::io::Errno::INTR => continue,
                 Err(err) => {
-                    log::error!("epoll_wait failed: {}", io::Error::from(err));
+                    let io_err = io::Error::from(err);
+                    log::error!("epoll_wait failed: {}", io_err);
+                    self.mark_stopped_on_failure("epoll_wait error");
                     break;
                 }
             };
@@ -572,11 +603,13 @@ impl AppMonitor {
         }
         if get_tracer_pid(1) > 0 {
             log::error!("bootstrap exited but PID 1 is still traced; refusing readiness");
+            self.mark_stopped_on_failure("PID 1 remained traced after bootstrap");
             self.should_exit = true;
             return;
         }
         self.backend = MonitorBackendKind::Agent;
         if !self.publish_ready() {
+            self.mark_stopped_on_failure("control socket unavailable");
             self.should_exit = true;
             return;
         }

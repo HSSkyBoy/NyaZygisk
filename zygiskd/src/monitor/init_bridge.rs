@@ -100,6 +100,39 @@ pub fn format_abstract_socket_bytes(workdir: &str) -> [u8; ABSTRACT_SOCKET_NAME_
     out
 }
 
+fn write_sockcreate_once(primary: &std::path::Path, fallback: &std::path::Path, val: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(primary)
+        .or_else(|_| std::fs::OpenOptions::new().write(true).open(fallback))?;
+    io::Write::write_all(&mut file, val)
+}
+
+struct SockcreateResetGuard {
+    primary: std::path::PathBuf,
+    fallback: std::path::PathBuf,
+    armed: bool,
+}
+
+impl SockcreateResetGuard {
+    fn reset_now(&mut self) -> io::Result<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.armed = false;
+        write_sockcreate_once(&self.primary, &self.fallback, b"\n")
+    }
+}
+
+impl Drop for SockcreateResetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = write_sockcreate_once(&self.primary, &self.fallback, b"\n");
+        }
+    }
+}
+
 /// Binds the non-blocking abstract `AF_UNIX` `SOCK_DGRAM` event receiver with `SO_PASSCRED`.
 /// On SELinux-enabled Android systems, labels the socket `u:r:init:s0` via `sockcreate` so
 /// PID 1 and its pre-exec children can `sendto` it without requiring custom SEPolicy rules.
@@ -111,16 +144,16 @@ pub fn bind_abstract_event_socket(workdir: &str) -> io::Result<OwnedFd> {
         .unwrap_or(&[]);
     let addr = SocketAddrUnix::new_abstract_name(name_no_nul).map_err(io::Error::from)?;
 
-    let mut sockcreate_file = None;
+    let tid = rustix::thread::gettid().as_raw_nonzero();
+    let mut guard = SockcreateResetGuard {
+        primary: std::path::PathBuf::from("/proc/thread-self/attr/sockcreate"),
+        fallback: std::path::PathBuf::from(format!("/proc/self/task/{tid}/attr/sockcreate")),
+        armed: false,
+    };
+
     if std::path::Path::new("/sys/fs/selinux/enforce").exists() {
-        let tid = rustix::thread::gettid().as_raw_nonzero();
-        let fallback = format!("/proc/self/task/{tid}/attr/sockcreate");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/proc/thread-self/attr/sockcreate")
-            .or_else(|_| std::fs::OpenOptions::new().write(true).open(&fallback))?;
-        io::Write::write_all(&mut f, b"u:r:init:s0")?;
-        sockcreate_file = Some(f);
+        write_sockcreate_once(&guard.primary, &guard.fallback, b"u:r:init:s0")?;
+        guard.armed = true;
     }
 
     let sock_res = socket_with(
@@ -131,11 +164,10 @@ pub fn bind_abstract_event_socket(workdir: &str) -> io::Result<OwnedFd> {
     )
     .map_err(io::Error::from);
 
-    if let Some(mut f) = sockcreate_file {
-        io::Write::write_all(&mut f, b"\n")?;
-    }
-
+    let reset_res = guard.reset_now();
     let sock = sock_res?;
+    reset_res?;
+
     sockopt::set_socket_passcred(&sock, true).map_err(io::Error::from)?;
     bind(&sock, &addr).map_err(io::Error::from)?;
     Ok(sock)
@@ -331,5 +363,34 @@ mod tests {
             recv_verified_event(rx.as_fd(), |_| 1).unwrap(),
             RecvPoll::Empty
         ));
+    }
+
+    #[test]
+    fn sockcreate_guard_writes_at_offset_zero_and_resets_on_drop() {
+        let dir = std::env::temp_dir().join(format!("nya_sockcreate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing_primary = dir.join("missing_thread_self");
+        let fallback_attr = dir.join("sockcreate");
+        std::fs::write(&fallback_attr, b"initial_padding_bytes").unwrap();
+
+        {
+            let mut guard = SockcreateResetGuard {
+                primary: missing_primary.clone(),
+                fallback: fallback_attr.clone(),
+                armed: false,
+            };
+            write_sockcreate_once(&guard.primary, &guard.fallback, b"u:r:init:s0").unwrap();
+            guard.armed = true;
+            // Verify write started at offset 0 rather than appending.
+            assert_eq!(
+                &std::fs::read(&fallback_attr).unwrap()[..11],
+                b"u:r:init:s0"
+            );
+            // Simulate an early error drop without calling `reset_now()`.
+        }
+        // Drop must have reopened at offset 0 and written `b"\n"` over byte 0.
+        assert_eq!(std::fs::read(&fallback_attr).unwrap()[0], b'\n');
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

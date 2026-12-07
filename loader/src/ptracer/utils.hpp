@@ -75,9 +75,17 @@ std::string get_addr_mem_region(std::vector<MapInfo> &info, uintptr_t addr);
 
 void *find_module_base(const std::vector<MapInfo> &info, std::string_view suffix);
 
-void *find_func_addr(const std::vector<MapInfo> &local_info,
+void *find_func_addr(int pid, const std::vector<MapInfo> &local_info,
                      const std::vector<MapInfo> &remote_info, std::string_view module,
                      std::string_view func);
+
+inline void *find_func_addr(const std::vector<MapInfo> &local_info,
+                            const std::vector<MapInfo> &remote_info, std::string_view module,
+                            std::string_view func) {
+    return find_func_addr(-1, local_info, remote_info, module, func);
+}
+
+std::string read_remote_cstring(int pid, uintptr_t remote_addr, size_t max_len = 512);
 
 void align_stack(struct user_regs_struct &regs, long preserve = 0);
 
