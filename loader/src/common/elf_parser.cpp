@@ -53,8 +53,7 @@ bool ElfImage::inFile(uint64_t offset, uint64_t length) const {
     return map_size_ >= 0 && fits(offset, length, static_cast<uint64_t>(map_size_));
 }
 
-std::optional<uint64_t> ElfImage::fileOffset(ElfW(Addr) address, size_t size,
-                                             bool executable) const {
+std::optional<uint64_t> ElfImage::fileOffset(ElfW(Addr) address, size_t size) const {
     if (!phdr_) return std::nullopt;
     // Convert an ELF virtual address to a file offset using the containing LOAD segment.
     // Within that segment, the difference from p_vaddr is also the difference from p_offset.
@@ -62,8 +61,7 @@ std::optional<uint64_t> ElfImage::fileOffset(ElfW(Addr) address, size_t size,
     // exists in memory but has no corresponding bytes in the file.
     for (size_t i = 0; i < header_->e_phnum; ++i) {
         const auto& ph = phdr_[i];
-        if (ph.p_type != PT_LOAD || (executable && !(ph.p_flags & PF_X)) || address < ph.p_vaddr)
-            continue;
+        if (ph.p_type != PT_LOAD || address < ph.p_vaddr) continue;
         const uint64_t relative = address - ph.p_vaddr;
         if (fits(relative, size, ph.p_filesz) && inFile(ph.p_offset + relative, size))
             return ph.p_offset + relative;
@@ -312,87 +310,6 @@ ElfImage::~ElfImage() {
 ElfW(Addr) ElfImage::findSymbolAddress(std::string_view symbol_name) const {
     const auto* symbol = findSymbol(symbol_name);
     return symbol ? runtime_bias_ + symbol->st_value : 0;
-}
-
-size_t ElfImage::findFunctionSize(uintptr_t address) const {
-    if (!isValid()) return 0;
-    for (auto [table, count] :
-         {std::pair{dynsym_, dynsym_count_}, std::pair{symtab_, symtab_count_}}) {
-        for (ElfW(Off) i = 0; table && i < count; ++i) {
-            const auto& symbol = table[i];
-            if ((symbol.st_info & 0xf) == STT_FUNC && symbol.st_shndx != SHN_UNDEF &&
-                symbol.st_size && runtime_bias_ + symbol.st_value == address)
-                return symbol.st_size;
-        }
-    }
-    return 0;
-}
-
-ElfW(Xword) ElfImage::findSymbolSize(std::string_view symbol_name) const {
-    const auto* symbol = findSymbol(symbol_name);
-    return symbol ? symbol->st_size : 0;
-}
-
-std::optional<ElfImage::Symbol> ElfImage::findFunctionSymbol(std::string_view symbol_name) const {
-    const auto* symbol = findSymbol(symbol_name);
-    if (!symbol || (symbol->st_info & 0xf) != STT_FUNC ||
-        !fileOffset(symbol->st_value, symbol->st_size ? symbol->st_size : 1, true))
-        return std::nullopt;
-    return Symbol{runtime_bias_ + symbol->st_value, symbol->st_value, symbol->st_size};
-}
-
-std::optional<ElfImage::Symbol> ElfImage::findFunctionSymbol(std::string_view name,
-                                                             SymbolTable table) const {
-    if (!isValid()) return std::nullopt;
-    const bool dynamic = table == SymbolTable::Dynamic;
-    const auto* symbols = dynamic ? dynsym_ : symtab_;
-    const auto count = dynamic ? dynsym_count_ : symtab_count_;
-    for (ElfW(Off) i = 0; symbols && i < count; ++i) {
-        const auto& symbol = symbols[i];
-        if ((symbol.st_info & 0xf) != STT_FUNC || !symbol.st_size ||
-            !matchesName(&symbol, name, dynamic))
-            continue;
-        if (dynamic && (ELF32_ST_BIND(symbol.st_info) != STB_GLOBAL &&
-                        ELF32_ST_BIND(symbol.st_info) != STB_WEAK))
-            continue;
-        const unsigned char visibility = symbol.st_other & 3;
-        if (dynamic && visibility != STV_DEFAULT && visibility != STV_PROTECTED) continue;
-        if (!fileOffset(symbol.st_value, symbol.st_size, true)) continue;
-        return Symbol{runtime_bias_ + symbol.st_value, symbol.st_value, symbol.st_size};
-    }
-    return std::nullopt;
-}
-
-bool ElfImage::containsExecutable(uintptr_t address, size_t size) const {
-    return isValid() && address >= runtime_bias_ &&
-           fileOffset(address - runtime_bias_, size, true).has_value();
-}
-
-bool ElfImage::readExecutable(uintptr_t address, void* out, size_t size) const {
-    if (!isValid() || !out || address < runtime_bias_) return false;
-    const auto offset = fileOffset(address - runtime_bias_, size, true);
-    if (!offset) return false;
-    memcpy(out, pointer_at<const unsigned char>(map_base_, *offset), size);
-    return true;
-}
-
-std::vector<uintptr_t> ElfImage::scanExecutable(const unsigned char* pattern, size_t size) const {
-    std::vector<uintptr_t> matches;
-    if (!isValid() || !pattern || !size) return matches;
-    for (size_t i = 0; i < header_->e_phnum; ++i) {
-        const auto& ph = phdr_[i];
-        if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X) || size > ph.p_filesz) continue;
-        const auto* begin = pointer_at<const unsigned char>(map_base_, ph.p_offset);
-        const auto* end = begin + ph.p_filesz;
-        for (auto* pos = begin; pos <= end - size;) {
-            pos = std::search(pos, end, pattern, pattern + size);
-            if (pos == end) break;
-            matches.push_back(runtime_bias_ + ph.p_vaddr + (pos - begin));
-            if (matches.size() >= 256) return matches;  // Ambiguity fails closed.
-            ++pos;
-        }
-    }
-    return matches;
 }
 
 bool ElfImage::matchesName(const ElfW(Sym) * symbol, std::string_view name, bool dynamic) const {
