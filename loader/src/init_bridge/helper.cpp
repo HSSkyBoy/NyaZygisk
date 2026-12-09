@@ -19,69 +19,168 @@
 // completely syscall-only and allocation-free. Hooks also execute in init's forked
 // children before execve, potentially after dropping privileges or before stdio/heap
 // locks settle.
+//
+// Wire protocol and socket transport based on XiaoTong6666/NeoZygisk.
 namespace {
+
+constexpr size_t kMaxTargetBuf = 8192;
+constexpr size_t kMaxTargetRules = 128;
+constexpr size_t kMaxWorkdirLen = 448;
+constexpr size_t kMaxArgvScan = 32;
+constexpr size_t kMaxSymlinkHops = 2;
 
 struct TargetRule {
     bool is_path;
     const char *value;
 };
 
+struct TargetTable {
+    char buf[kMaxTargetBuf];
+    TargetRule rules[kMaxTargetRules];
+    size_t count;
+};
+
+struct ErrnoGuard {
+    int saved;
+    ErrnoGuard() : saved(errno) {}
+    ~ErrnoGuard() { errno = saved; }
+};
+
 char socket_name_buf[32] = {};
 bool socket_configured = false;
 
-char target_buf[4096] = {};
-TargetRule target_rules[64] = {};
-size_t target_rule_count = 0;
+char host_init_pid_ns[64] = {};
+bool host_init_pid_ns_known = false;
+
+TargetTable target_tables[2] = {};
+unsigned active_table_idx = 0;
+
+const char *path_basename(const char *path) {
+    if (!path) return "";
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+bool read_self_pid_ns(char (&out)[64]) {
+    const long n =
+        syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/ns/pid", out, sizeof(out) - 1);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(out)) {
+        out[0] = '\0';
+        return false;
+    }
+    out[n] = '\0';
+    return true;
+}
 
 void reload_targets(const char *workdir, size_t workdir_len) {
-    __atomic_store_n(&target_rule_count, size_t{0}, __ATOMIC_RELEASE);
+    const unsigned next_idx = __atomic_load_n(&active_table_idx, __ATOMIC_RELAXED) ^ 1U;
+    TargetTable &dst = target_tables[next_idx];
+    dst.count = 0;
 
-    char targets_path[256] = {};
+    char targets_path[512] = {};
     const size_t suffix_len = sizeof(init_bridge::kTargetsFileName) - 1;
-    if (workdir_len == 0 || workdir_len + suffix_len >= sizeof(targets_path)) {
-        return;
-    }
-    memcpy(targets_path, workdir, workdir_len);
-    memcpy(targets_path + workdir_len, init_bridge::kTargetsFileName, suffix_len + 1);
+    if (workdir_len > 0 && workdir_len + suffix_len < sizeof(targets_path)) {
+        memcpy(targets_path, workdir, workdir_len);
+        memcpy(targets_path + workdir_len, init_bridge::kTargetsFileName, suffix_len + 1);
 
-    const int fd = static_cast<int>(
-        syscall(SYS_openat, AT_FDCWD, targets_path, O_RDONLY | O_CLOEXEC, 0));
-    if (fd < 0) return;
+        const int fd = static_cast<int>(
+            syscall(SYS_openat, AT_FDCWD, targets_path, O_RDONLY | O_CLOEXEC, 0));
+        if (fd >= 0) {
+            size_t total = 0;
+            while (total < sizeof(dst.buf) - 1) {
+                const long n =
+                    syscall(SYS_read, fd, dst.buf + total, sizeof(dst.buf) - 1 - total);
+                if (n > 0) {
+                    total += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            syscall(SYS_close, fd);
+            dst.buf[total] = '\0';
 
-    size_t total = 0;
-    while (total < sizeof(target_buf) - 1) {
-        const long n = syscall(SYS_read, fd, target_buf + total, sizeof(target_buf) - 1 - total);
-        if (n > 0) {
-            total += static_cast<size_t>(n);
-            continue;
+            size_t count = 0;
+            char *cur = dst.buf;
+            char *const end = dst.buf + total;
+            while (cur < end && count < kMaxTargetRules) {
+                char *nl =
+                    static_cast<char *>(memchr(cur, '\n', static_cast<size_t>(end - cur)));
+                char *line_end = nl ? nl : end;
+                *line_end = '\0';
+                while (line_end > cur &&
+                       (line_end[-1] == '\r' || line_end[-1] == ' ' || line_end[-1] == '\t')) {
+                    *--line_end = '\0';
+                }
+                while (*cur == ' ' || *cur == '\t') ++cur;
+                if (strncmp(cur, "name=", 5) == 0 && cur[5] != '\0') {
+                    dst.rules[count++] = TargetRule{false, cur + 5};
+                } else if (strncmp(cur, "path=", 5) == 0 && cur[5] != '\0') {
+                    dst.rules[count++] = TargetRule{true, cur + 5};
+                }
+                if (!nl) break;
+                cur = nl + 1;
+            }
+            dst.count = count;
         }
-        if (n < 0 && errno == EINTR) continue;
-        break;
     }
-    syscall(SYS_close, fd);
-    target_buf[total] = '\0';
 
-    size_t count = 0;
-    char *cur = target_buf;
-    char *const end = target_buf + total;
-    while (cur < end && count < (sizeof(target_rules) / sizeof(target_rules[0]))) {
-        char *nl = static_cast<char *>(memchr(cur, '\n', static_cast<size_t>(end - cur)));
-        char *line_end = nl ? nl : end;
-        *line_end = '\0';
-        while (line_end > cur &&
-               (line_end[-1] == '\r' || line_end[-1] == ' ' || line_end[-1] == '\t')) {
-            *--line_end = '\0';
-        }
-        while (*cur == ' ' || *cur == '\t') ++cur;
-        if (strncmp(cur, "name=", 5) == 0 && cur[5] != '\0') {
-            target_rules[count++] = TargetRule{false, cur + 5};
-        } else if (strncmp(cur, "path=", 5) == 0 && cur[5] != '\0') {
-            target_rules[count++] = TargetRule{true, cur + 5};
-        }
-        if (!nl) break;
-        cur = nl + 1;
+    __atomic_store_n(&active_table_idx, next_idx, __ATOMIC_RELEASE);
+}
+
+bool matches_path_rules(const char *path, const TargetTable &tbl) {
+    if (!path || path[0] == '\0') return false;
+    const char *base = path_basename(path);
+    if (strcmp(base, "app_process") == 0 || strcmp(base, "app_process32") == 0 ||
+        strcmp(base, "app_process64") == 0 || strcmp(base, "hyos_spawner") == 0 ||
+        strstr(base, "stub_zygote") != nullptr) {
+        return true;
     }
-    __atomic_store_n(&target_rule_count, count, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < tbl.count; ++i) {
+        const auto &rule = tbl.rules[i];
+        if (rule.is_path) {
+            if (strcmp(path, rule.value) == 0) return true;
+        } else {
+            if (strcmp(base, rule.value) == 0) return true;
+        }
+    }
+    return false;
+}
+
+bool matches_argv(char *const argv[], const TargetTable &tbl) {
+    if (!argv) return false;
+    for (size_t i = 0; i < kMaxArgvScan && argv[i] != nullptr; ++i) {
+        const char *arg = argv[i];
+        if (i == 0 && arg[0] != '\0') {
+            const char *base = path_basename(arg);
+            if (strncmp(base, "zygote", 6) == 0 || matches_path_rules(arg, tbl)) {
+                return true;
+            }
+        }
+        if (strcmp(arg, "--zygote") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool join_relative_symlink(const char *base_path, const char *target, char (&out)[512]) {
+    const size_t tlen = strnlen(target, sizeof(out));
+    if (tlen == 0 || tlen >= sizeof(out)) return false;
+    if (target[0] == '/') {
+        memcpy(out, target, tlen + 1);
+        return true;
+    }
+    const char *slash = strrchr(base_path, '/');
+    if (!slash) {
+        memcpy(out, target, tlen + 1);
+        return true;
+    }
+    const size_t dir_len = static_cast<size_t>(slash - base_path) + 1;  // includes '/'
+    if (dir_len + tlen >= sizeof(out)) return false;
+    memcpy(out, base_path, dir_len);
+    memcpy(out + dir_len, target, tlen + 1);
+    return true;
 }
 
 int event_socket() {
@@ -147,39 +246,71 @@ bool receive_control(int fd, uint8_t &control, int milliseconds) {
 }  // namespace
 
 extern "C" int sb_helper_configure(const char *workdir) {
+    ErrnoGuard guard;
     if (!workdir || workdir[0] == '\0') return 0;
-    const size_t len = strnlen(workdir, 256);
-    if (len >= 256) return 0;
+    const size_t len = strnlen(workdir, kMaxWorkdirLen);
+    if (len >= kMaxWorkdirLen) return 0;
     init_bridge::format_abstract_socket_name(std::string_view(workdir, len), socket_name_buf);
+    if (!host_init_pid_ns_known && syscall(SYS_getpid) == 1 && syscall(SYS_getppid) == 0) {
+        if (read_self_pid_ns(host_init_pid_ns)) {
+            __atomic_store_n(&host_init_pid_ns_known, true, __ATOMIC_RELEASE);
+        }
+    }
     __atomic_store_n(&socket_configured, true, __ATOMIC_RELEASE);
     reload_targets(workdir, len);
     return 1;
 }
 
-extern "C" bool sb_helper_is_interesting_exec(const char *file) {
+extern "C" bool sb_helper_is_interesting_exec(const char *file, char *const argv[]) {
+    ErrnoGuard guard;
+    const unsigned idx = __atomic_load_n(&active_table_idx, __ATOMIC_ACQUIRE);
+    const TargetTable &tbl = target_tables[idx];
+
+    if (matches_path_rules(file, tbl)) return true;
+    if (matches_argv(argv, tbl)) return true;
+
     if (!file || file[0] == '\0') return false;
-    const char *slash = strrchr(file, '/');
-    const char *base = slash ? slash + 1 : file;
-    if (strcmp(base, "app_process32") == 0 || strcmp(base, "app_process64") == 0 ||
-        strncmp(base, "stub_zygote", 11) == 0 || strcmp(base, "hyos_spawner") == 0) {
-        return true;
-    }
-    const size_t count = __atomic_load_n(&target_rule_count, __ATOMIC_ACQUIRE);
-    for (size_t i = 0; i < count; ++i) {
-        const auto &rule = target_rules[i];
-        if (rule.is_path) {
-            if (strcmp(file, rule.value) == 0) return true;
-        } else {
-            if (strcmp(base, rule.value) == 0) return true;
+    const size_t flen = strnlen(file, 512);
+    if (flen == 0 || flen >= 512) return false;
+
+    char cur_path[512];
+    memcpy(cur_path, file, flen + 1);
+    for (size_t hop = 0; hop < kMaxSymlinkHops; ++hop) {
+        char link_buf[512];
+        const long n =
+            syscall(SYS_readlinkat, AT_FDCWD, cur_path, link_buf, sizeof(link_buf) - 1);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(link_buf)) break;
+        link_buf[n] = '\0';
+
+        char next_path[512];
+        if (!join_relative_symlink(cur_path, link_buf, next_path)) {
+            if (matches_path_rules(link_buf, tbl)) return true;
+            break;
         }
+        if (matches_path_rules(next_path, tbl)) return true;
+        memcpy(cur_path, next_path, sizeof(cur_path));
     }
     return false;
 }
 
 extern "C" void sb_helper_before_exec(const char *file) {
+    ErrnoGuard guard;
+    const int32_t pid = static_cast<int32_t>(syscall(SYS_getpid));
+    const int32_t ppid = static_cast<int32_t>(syscall(SYS_getppid));
+    if (pid <= 1 && ppid == 0) {
+        if (!__atomic_load_n(&host_init_pid_ns_known, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        char cur_ns[64] = {};
+        if (!read_self_pid_ns(cur_ns) || strcmp(cur_ns, host_init_pid_ns) == 0) {
+            // Never stall host PID 1 itself on self-exec.
+            return;
+        }
+    }
+
     const int fd = event_socket();
     if (fd < 0) return;
-    const int32_t pid = static_cast<int32_t>(syscall(SYS_getpid));
+
     init_bridge::Event event{};
     event.magic = init_bridge::kMagic;
     event.version = init_bridge::kVersion;
@@ -193,19 +324,5 @@ extern "C" void sb_helper_before_exec(const char *file) {
     if (send_frame(fd, &event, sizeof(event), true)) {
         (void) receive_control(fd, control, 1000);
     }
-    syscall(SYS_close, fd);
-}
-
-extern "C" void sb_helper_child_reaped(pid_t child, int status) {
-    const int fd = event_socket();
-    if (fd < 0) return;
-    init_bridge::Event event{};
-    event.magic = init_bridge::kMagic;
-    event.version = init_bridge::kVersion;
-    event.kind = init_bridge::ChildReaped;
-    event.pid = static_cast<int32_t>(child);
-    event.status = status;
-    (void) send_frame(fd, &event, sizeof(event));
-    // A wait observer must not stall init if the monitor disappears.
     syscall(SYS_close, fd);
 }

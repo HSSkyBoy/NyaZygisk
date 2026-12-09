@@ -57,7 +57,7 @@ endif()
 
 add_library(sys_bridge SHARED init_bridge/agent.cpp init_bridge/helper.cpp init_bridge/plt_hook.cpp)
 target_include_directories(sys_bridge PRIVATE include)
-target_compile_options(sys_bridge PRIVATE -fno-lto -fvisibility=hidden -fno-exceptions -fno-rtti)
+target_compile_options(sys_bridge PRIVATE -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden -fno-exceptions -fno-rtti)
 target_link_options(sys_bridge PRIVATE -fno-lto -nostdlib++ "-Wl,--as-needed" "-Wl,--hash-style=both" ${NYA_16K_LINK_OPTIONS})
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     target_compile_options(sys_bridge PRIVATE -mbranch-protection=standard)

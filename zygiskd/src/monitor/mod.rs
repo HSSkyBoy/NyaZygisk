@@ -30,12 +30,12 @@ use crate::monitor::proc_utils::{
 use crate::monitor::ptrace_bus::{
     PtraceBus, block_sigchld_and_open_signalfd, drain_signalfd, seize_init_for_ptrace,
 };
-use crate::monitor::recovery::ZygoteRecovery;
+use crate::monitor::recovery::{MissedZygoteWatch, WatchAction, ZygoteRecovery};
 use crate::monitor::status::{MonitorBackendKind, MonitorTracingState, StatusTracker};
 use crate::utils::atomic_write_file;
 use crate::zn_config::{self, ZnTargetRule};
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
-use rustix::fd::{AsFd, OwnedFd};
+use rustix::fd::{AsFd, FromRawFd, OwnedFd};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, SocketAddrUnix,
@@ -45,7 +45,7 @@ use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
     timerfd_settime,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -57,9 +57,37 @@ const TOKEN_SIGNAL: u64 = 1;
 const TOKEN_TIMER: u64 = 2;
 const TOKEN_INIT_EVENT: u64 = 3;
 const TOKEN_CTL_SOCK: u64 = 4;
+const TOKEN_PIDFD_BASE: u64 = 1u64 << 32;
+const TOKEN_PIDFD_MASK: u64 = 0xffff_ffff_0000_0000;
+
+// Unified Linux UAPI `__NR_pidfd_open = 434` across aarch64, arm, x86_64, x86, and riscv64.
+const SYS_PIDFD_OPEN: libc::c_long = 434;
 
 const MAX_CTL_PAYLOAD_LEN: usize = 65536;
 const CTL_HEADER_LEN: usize = 8;
+
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+    // SAFETY: `pidfd_open(pid, 0)` returns a new CLOEXEC fd (Linux 5.3+) or `-1` with errno.
+    let fd = unsafe { libc::syscall(SYS_PIDFD_OPEN, pid as libc::pid_t, 0 as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Kernel returned a fresh valid non-negative file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+const fn pidfd_token(pid: i32) -> u64 {
+    TOKEN_PIDFD_BASE | (pid as u32 as u64)
+}
+
+const fn token_to_pidfd_pid(token: u64) -> Option<i32> {
+    if (token & TOKEN_PIDFD_MASK) == TOKEN_PIDFD_BASE {
+        let pid = (token & 0xffff_ffff) as i32;
+        if pid > 0 { Some(pid) } else { None }
+    } else {
+        None
+    }
+}
 
 /// Entry point for `zygiskd [--workdir <dir>] monitor`.
 /// Must run on the main thread with zero background threads spawned.
@@ -98,10 +126,15 @@ struct AppMonitor {
     timer_fd: OwnedFd,
     init_event_fd: Option<OwnedFd>,
     ctl_sock_fd: Option<OwnedFd>,
+    zygote_pidfds: BTreeMap<i32, OwnedFd>,
+    pidfd_supported: bool,
     ctl_buf: Vec<u8>,
     ptrace_bus: PtraceBus,
     abi: ZygoteAbiManager,
     recovery: ZygoteRecovery,
+    missed_watch: MissedZygoteWatch,
+    bootstrap_started: Option<Instant>,
+    resumed_orphan_zygote: bool,
     status_tracker: StatusTracker,
     zn_targets: Vec<ZnTargetRule>,
     last_targets_blob: String,
@@ -116,11 +149,14 @@ struct AppMonitor {
 
 impl Drop for AppMonitor {
     fn drop(&mut self) {
-        // Close the abstract event receiver before `_ownership_lock` is released.
+        // Close the abstract event receiver and pidfds before `_ownership_lock` is released.
         if let Some(ref ev_fd) = self.init_event_fd {
             let _ = epoll::delete(&self.epoll_fd, ev_fd);
         }
         self.init_event_fd = None;
+        for (_, pfd) in std::mem::take(&mut self.zygote_pidfds) {
+            let _ = epoll::delete(&self.epoll_fd, &pfd);
+        }
     }
 }
 
@@ -226,10 +262,15 @@ impl AppMonitor {
             timer_fd,
             init_event_fd: None,
             ctl_sock_fd: None,
+            zygote_pidfds: BTreeMap::new(),
+            pidfd_supported: true,
             ctl_buf: vec![0u8; CTL_HEADER_LEN + MAX_CTL_PAYLOAD_LEN],
             ptrace_bus: PtraceBus::new(),
             abi,
             recovery: ZygoteRecovery::new(),
+            missed_watch: MissedZygoteWatch::new(),
+            bootstrap_started: None,
+            resumed_orphan_zygote: false,
             status_tracker,
             zn_targets: Vec::new(),
             last_targets_blob: String::new(),
@@ -242,7 +283,81 @@ impl AppMonitor {
         })
     }
 
+    fn sync_zygote_watchers(&mut self) {
+        let stale: Vec<i32> = self
+            .zygote_pidfds
+            .keys()
+            .copied()
+            .filter(|pid| !self.abi.tracked_zygote_pids().contains(pid))
+            .collect();
+        for pid in stale {
+            if let Some(pfd) = self.zygote_pidfds.remove(&pid) {
+                let _ = epoll::delete(&self.epoll_fd, &pfd);
+            }
+        }
+
+        if !self.pidfd_supported {
+            return;
+        }
+
+        let to_watch: Vec<i32> = self
+            .abi
+            .tracked_zygote_pids()
+            .iter()
+            .copied()
+            .filter(|pid| !self.zygote_pidfds.contains_key(pid))
+            .collect();
+        let mut already_dead = Vec::new();
+
+        for pid in to_watch {
+            match open_pidfd(pid) {
+                Ok(pfd) => {
+                    match epoll::add(
+                        &self.epoll_fd,
+                        &pfd,
+                        EventData::new_u64(pidfd_token(pid)),
+                        EventFlags::IN,
+                    ) {
+                        Ok(()) => {
+                            self.zygote_pidfds.insert(pid, pfd);
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "register pidfd for zygote {} in epoll failed: {}",
+                                pid,
+                                io::Error::from(e)
+                            );
+                        }
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                    log::info!(
+                        "pidfd_open unsupported by kernel (ENOSYS); using timer-based zygote liveness polling"
+                    );
+                    self.pidfd_supported = false;
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                    already_dead.push(pid);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "pidfd_open({}) failed: {}; falling back to timer liveness polling",
+                        pid,
+                        e
+                    );
+                }
+            }
+        }
+
+        for pid in already_dead {
+            log::info!("tracked zygote pid {} already exited before pidfd attach", pid);
+            let _ = self.abi.notify_reaped(pid);
+        }
+    }
+
     fn sync_status(&mut self) {
+        self.sync_zygote_watchers();
         self.status_tracker.update(
             self.tracing_state,
             self.backend,
@@ -348,7 +463,7 @@ impl AppMonitor {
 
     fn run(&mut self) {
         self.sync_zn_targets();
-        let _resumed_orphan =
+        self.resumed_orphan_zygote =
             sweep_orphaned_stopped_targets(self.abi.program_path, &self.zn_targets);
 
         #[cfg(target_pointer_width = "64")]
@@ -361,6 +476,9 @@ impl AppMonitor {
 
         if !is_init_agent_enabled(&self.work_dir) && !bridge_mapped_in_init {
             if self.enter_ptrace_fallback("init_agent=0 in config.prop", false, false) {
+                if self.resumed_orphan_zygote {
+                    self.schedule_recovery();
+                }
                 self.event_loop();
             }
             self.ensure_exit_status_recorded();
@@ -368,6 +486,9 @@ impl AppMonitor {
         }
         if !bridge_path.is_file() {
             if self.enter_ptrace_fallback("bridge library unavailable", false, false) {
+                if self.resumed_orphan_zygote {
+                    self.schedule_recovery();
+                }
                 self.event_loop();
             }
             self.ensure_exit_status_recorded();
@@ -386,6 +507,9 @@ impl AppMonitor {
                     log::error!("register init event socket: {}", io::Error::from(e));
                     if self.enter_ptrace_fallback("init event epoll registration failed", true, false)
                     {
+                        if self.resumed_orphan_zygote {
+                            self.schedule_recovery();
+                        }
                         self.event_loop();
                     }
                     self.ensure_exit_status_recorded();
@@ -397,6 +521,9 @@ impl AppMonitor {
             Err(e) => {
                 log::error!("bind init event socket: {}", e);
                 if self.enter_ptrace_fallback("init event receiver unavailable", true, false) {
+                    if self.resumed_orphan_zygote {
+                        self.schedule_recovery();
+                    }
                     self.event_loop();
                 }
                 self.ensure_exit_status_recorded();
@@ -406,12 +533,16 @@ impl AppMonitor {
 
         match spawn_tracer_process(self.abi.tracer_path(), 1, Some("--init-agent"), false) {
             Ok(child_pid) => {
+                self.bootstrap_started = Some(Instant::now());
                 self.ptrace_bus.init_injector = Some(child_pid);
                 self.event_loop();
             }
             Err(e) => {
                 log::error!("spawn init lifecycle injector: {}", e);
                 if self.enter_ptrace_fallback("spawn init injector failed", true, false) {
+                    if self.resumed_orphan_zygote {
+                        self.schedule_recovery();
+                    }
                     self.event_loop();
                 }
             }
@@ -448,9 +579,58 @@ impl AppMonitor {
                     TOKEN_TIMER => self.on_timer_ready(),
                     TOKEN_INIT_EVENT => self.drain_init_events(),
                     TOKEN_CTL_SOCK => self.drain_control_socket(),
-                    _ => {}
+                    other => {
+                        if let Some(pid) = token_to_pidfd_pid(other) {
+                            self.on_pidfd_ready(pid);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    fn on_pidfd_ready(&mut self, pid: i32) {
+        if let Some(pfd) = self.zygote_pidfds.remove(&pid) {
+            let _ = epoll::delete(&self.epoll_fd, &pfd);
+        }
+        self.on_zygote_exited(pid);
+    }
+
+    fn on_zygote_exited(&mut self, pid: i32) {
+        let was_injected = self.abi.status().zygote_injected;
+        if self.abi.notify_reaped(pid) {
+            log::info!("tracked zygote pid {} exited", pid);
+            if was_injected
+                && !self.abi.status().zygote_injected
+                && !self.abi.recovery_candidates().is_empty()
+            {
+                self.schedule_recovery();
+            }
+            self.sync_status();
+        }
+    }
+
+    fn poll_unwatched_zygote_liveness(&mut self) {
+        let unwatched: Vec<i32> = self
+            .abi
+            .tracked_zygote_pids()
+            .iter()
+            .copied()
+            .filter(|pid| !self.zygote_pidfds.contains_key(pid))
+            .collect();
+        if unwatched.is_empty() {
+            return;
+        }
+        let mut dead = Vec::new();
+        for pid in unwatched {
+            // SAFETY: `kill(pid, 0)` probes liveness without delivering any signal.
+            let probe = unsafe { libc::kill(pid, 0) };
+            if probe == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead.push(pid);
+            }
+        }
+        for pid in dead {
+            self.on_zygote_exited(pid);
         }
     }
 
@@ -591,13 +771,19 @@ impl AppMonitor {
     }
 
     fn finish_bootstrap(&mut self, status: i32) {
+        let elapsed_ms = self
+            .bootstrap_started
+            .take()
+            .map_or(0, |t| t.elapsed().as_millis());
         let exited_ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_OK;
         if !exited_ok {
             let allow_mapped_fallback =
                 libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_MAPPED_ONLY;
-            let reason = format!("bootstrap {}", parse_wait_status(status));
+            let reason = format!("bootstrap {} ({}ms)", parse_wait_status(status), elapsed_ms);
             if !self.enter_ptrace_fallback(&reason, true, allow_mapped_fallback) {
                 self.should_exit = true;
+            } else if self.resumed_orphan_zygote {
+                self.schedule_recovery();
             }
             return;
         }
@@ -613,15 +799,29 @@ impl AppMonitor {
             self.should_exit = true;
             return;
         }
-        log::info!("init lifecycle bridge installed and PID 1 detached");
-        self.schedule_recovery();
+        let existing_zygotes = self.abi.live_zygote_pids();
+        log::info!(
+            "init lifecycle bridge installed and PID 1 detached in {}ms (pre-existing zygotes={:?}, resumed_orphan={})",
+            elapsed_ms,
+            existing_zygotes,
+            self.resumed_orphan_zygote
+        );
+        let need_initial_recovery = !existing_zygotes.is_empty()
+            || self.resumed_orphan_zygote
+            || self.abi.has_pending_injections();
+        self.missed_watch
+            .record_bootstrap_existing(existing_zygotes);
+        if need_initial_recovery {
+            self.schedule_recovery();
+        }
     }
 
     fn schedule_recovery(&mut self) {
-        if self.backend == MonitorBackendKind::Agent
+        if self.backend != MonitorBackendKind::Bootstrapping
             && self.tracing_state == MonitorTracingState::Tracing
             && self.recovery.schedule(Instant::now())
         {
+            self.missed_watch.reset_observation();
             log::info!("watching for a missed zygote in a bounded recovery window");
         }
     }
@@ -630,11 +830,70 @@ impl AppMonitor {
         let mut buf = [0u8; 8];
         while rustix::io::read(&self.timer_fd, &mut buf).is_ok() {}
         self.ptrace_bus.sweep_candidates(Instant::now());
+        self.poll_unwatched_zygote_liveness();
         self.sweep_recovery();
+        self.sweep_missed_zygote_watch();
+    }
+
+    fn sweep_missed_zygote_watch(&mut self) {
+        if self.backend != MonitorBackendKind::Agent
+            || self.tracing_state != MonitorTracingState::Tracing
+        {
+            return;
+        }
+        let now = Instant::now();
+        if self.recovery.active(now)
+            || self.abi.has_pending_injections()
+            || !self.missed_watch.should_poll(now)
+        {
+            return;
+        }
+        self.reap_finished_injectors();
+        if self.abi.has_pending_injections() {
+            return;
+        }
+        let bare_pids: BTreeSet<i32> = self.abi.recovery_candidates().into_iter().collect();
+        match self.missed_watch.poll(now, bare_pids) {
+            WatchAction::None => {}
+            WatchAction::ScheduleRecovery { pids } => {
+                log::warn!(
+                    "pre-existing bare zygote {:?} still uninjected in agent mode; opening recovery window",
+                    pids
+                );
+                self.schedule_recovery();
+            }
+            WatchAction::FallbackToPtrace {
+                pids,
+                missed_live_spawn,
+                attempt_recovery,
+            } => {
+                let reason = if missed_live_spawn {
+                    log::warn!(
+                        "init bridge missed live zygote spawn {:?} (not present at bootstrap); falling back to ptrace",
+                        pids
+                    );
+                    "init bridge missed live zygote"
+                } else {
+                    log::error!(
+                        "bare zygote {:?} recovery retries exhausted in agent mode; falling back to ptrace",
+                        pids
+                    );
+                    "zygote recovery exhausted in bridge mode"
+                };
+                self.recovery.cancel();
+                if self.enter_ptrace_fallback(reason, true, true) {
+                    if attempt_recovery {
+                        self.schedule_recovery();
+                    }
+                } else {
+                    self.should_exit = true;
+                }
+            }
+        }
     }
 
     fn sweep_recovery(&mut self) {
-        if self.backend != MonitorBackendKind::Agent
+        if self.backend == MonitorBackendKind::Bootstrapping
             || self.tracing_state != MonitorTracingState::Tracing
         {
             self.recovery.cancel();
@@ -745,13 +1004,7 @@ impl AppMonitor {
                     }
                 }
                 Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, status })) => {
-                    let was_injected = self.abi.status().zygote_injected;
-                    if self.abi.notify_reaped(pid) {
-                        if was_injected && !self.abi.status().zygote_injected {
-                            self.schedule_recovery();
-                        }
-                        self.sync_status();
-                    }
+                    self.on_zygote_exited(pid);
                     log::trace!("init bridge reaped pid {} status {}", pid, status);
                 }
                 Err(e) => {
@@ -1019,5 +1272,68 @@ impl AppMonitor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn pidfd_open_and_epoll_detect_child_exit() {
+        assert_eq!(token_to_pidfd_pid(TOKEN_SIGNAL), None);
+        assert_eq!(token_to_pidfd_pid(TOKEN_CTL_SOCK), None);
+        assert_eq!(token_to_pidfd_pid(pidfd_token(1349)), Some(1349));
+
+        let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+
+        let pfd = match open_pidfd(pid) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Err(e) => panic!("pidfd_open failed unexpectedly: {e}"),
+        };
+
+        let ep = epoll::create(CreateFlags::CLOEXEC).unwrap();
+        epoll::add(
+            &ep,
+            &pfd,
+            EventData::new_u64(pidfd_token(pid)),
+            EventFlags::IN,
+        )
+        .unwrap();
+
+        // While child is still running, epoll_wait with 0ms timeout must return 0 events.
+        let mut events = [MaybeUninit::<epoll::Event>::uninit(); 4];
+        let zero_timeout = rustix::time::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let (ready_before, _) = epoll::wait(&ep, &mut events, Some(&zero_timeout)).unwrap();
+        assert!(ready_before.is_empty());
+
+        // Terminate child and wait for pidfd readability via epoll.
+        child.kill().unwrap();
+        let wait_timeout = rustix::time::Timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
+        };
+        let (ready_after, _) = epoll::wait(&ep, &mut events, Some(&wait_timeout)).unwrap();
+        assert_eq!(ready_after.len(), 1);
+        assert_eq!(token_to_pidfd_pid(ready_after[0].data.u64()), Some(pid));
+
+        let _ = epoll::delete(&ep, &pfd);
+        let _ = child.wait();
     }
 }
