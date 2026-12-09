@@ -173,6 +173,20 @@ impl ZygoteAbiManager {
         pending || confirmed
     }
 
+    pub fn tracked_zygote_pids(&self) -> &BTreeSet<i32> {
+        &self.zygote_pids
+    }
+
+    pub fn live_zygote_pids(&self) -> BTreeSet<i32> {
+        let mut live = BTreeSet::new();
+        for pid in find_processes_by_exe(self.program_path) {
+            if get_ppid(pid) == 1 && is_zygote_cmdline(pid) {
+                live.insert(pid);
+            }
+        }
+        live
+    }
+
     pub fn recovery_candidates(&self) -> Vec<i32> {
         let mut candidates = Vec::new();
         for pid in find_processes_by_exe(self.program_path) {
@@ -180,7 +194,7 @@ impl ZygoteAbiManager {
                 || !is_zygote_cmdline(pid)
                 || self.zygote_pids.contains(&pid)
                 || self.is_pending_injection(pid)
-                || get_tracer_pid(pid) > 0
+                || get_tracer_pid(pid) != 0
                 || has_library_mapped(pid, "libzygisk.so")
             {
                 continue;

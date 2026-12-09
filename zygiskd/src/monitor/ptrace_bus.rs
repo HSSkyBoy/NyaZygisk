@@ -391,6 +391,11 @@ impl PtraceBus {
             }
             self.stub_processes.remove(&pid);
         } else if clean_prog == abi_program_path && is_zygote_cmdline(pid) {
+            log::warn!(
+                "candidate pid {} ({}) already exec'd into zygote before PTRACE_EVENT_EXEC; scheduling recovery",
+                pid,
+                clean_prog
+            );
             return (false, true);
         }
         (false, false)

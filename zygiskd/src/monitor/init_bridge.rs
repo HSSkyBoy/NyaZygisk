@@ -6,6 +6,7 @@
 )]
 
 //! Frozen binary protocol and credential-authenticated abstract socket receiver for `libsys_bridge.so`.
+//! Wire protocol and credential-authenticated datagram design based on XiaoTong6666/NeoZygisk.
 
 use rustix::cmsg_space;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -27,6 +28,7 @@ pub const CONTROL_PROCEED: u8 = 0;
 #[repr(u16)]
 pub enum EventKind {
     BeforeExec = 1,
+    /// Retained for hot-install compatibility with earlier resident bridges.
     ChildReaped = 2,
 }
 
@@ -183,6 +185,12 @@ pub enum RecvPoll {
     Event(VerifiedInitEvent),
 }
 
+fn decode_event_path(raw: &[u8; 128]) -> String {
+    let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let path_slice = raw.get(..nul_pos).unwrap_or(&[]);
+    String::from_utf8_lossy(path_slice).into_owned()
+}
+
 /// Reads and authenticates one non-blocking datagram from `sock`.
 pub fn recv_verified_event<F>(sock: BorrowedFd<'_>, ppid_of: F) -> io::Result<RecvPoll>
 where
@@ -205,6 +213,11 @@ where
                     || m.flags.contains(ReturnFlags::TRUNC)
                     || m.flags.contains(ReturnFlags::CTRUNC)
                 {
+                    log::warn!(
+                        "init bridge ignored malformed datagram (bytes={}, flags={:?})",
+                        m.bytes,
+                        m.flags
+                    );
                     return Ok(RecvPoll::Ignored);
                 }
                 let mut cred_opt = None;
@@ -225,34 +238,60 @@ where
     };
 
     let (peer_addr, Some(cred)) = msg else {
+        log::warn!("init bridge ignored datagram without SCM_CREDENTIALS");
         return Ok(RecvPoll::Ignored);
     };
 
     // SAFETY: `Event` is `#[repr(C)]` POD of integer/byte arrays of exact size 144.
     let event: Event = unsafe { std::ptr::read_unaligned(raw_event.as_ptr().cast::<Event>()) };
-    if event.magic != MAGIC || event.version != VERSION {
-        return Ok(RecvPoll::Ignored);
-    }
-
     let cred_pid = cred.pid.as_raw_nonzero().get();
     let cred_uid = cred.uid.as_raw();
 
+    if event.magic != MAGIC || event.version != VERSION {
+        log::warn!(
+            "init bridge ignored packet with bad header (magic=0x{:x} version={} cred_pid={} cred_uid={})",
+            event.magic,
+            event.version,
+            cred_pid,
+            cred_uid
+        );
+        return Ok(RecvPoll::Ignored);
+    }
+
     match EventKind::from_raw(event.kind) {
         Some(EventKind::BeforeExec) => {
-            if cred_pid > 1 && event.pid == cred_pid && ppid_of(cred_pid) == 1 {
-                let nul_pos = event
-                    .path
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(event.path.len());
-                let path_slice = event.path.get(..nul_pos).unwrap_or(&[]);
-                let path = String::from_utf8_lossy(path_slice).into_owned();
+            let path = decode_event_path(&event.path);
+            let ppid = ppid_of(cred_pid);
+            // Authenticate strictly on kernel-translated `SCM_CREDENTIALS` (`cred_pid`),
+            // which remains valid even if the child entered `CLONE_NEWPID` where `event.pid != cred_pid`.
+            if cred_pid > 1 && ppid == 1 {
+                if event.pid != cred_pid {
+                    log::debug!(
+                        "init bridge BeforeExec pid namespace translation: event_pid={} -> cred_pid={} ({})",
+                        event.pid,
+                        cred_pid,
+                        path
+                    );
+                }
                 Ok(RecvPoll::Event(VerifiedInitEvent::BeforeExec {
-                    pid: event.pid,
+                    pid: cred_pid,
                     path,
                     peer: peer_addr,
                 }))
             } else {
+                log::warn!(
+                    "init bridge ignored BeforeExec: cred_pid={} event_pid={} ppid={} uid={} path={}",
+                    cred_pid,
+                    event.pid,
+                    ppid,
+                    cred_uid,
+                    path
+                );
+                // Immediately release rejected senders so a child waiting in `receive_control`
+                // never stalls for 1000ms.
+                if let Some(ref peer) = peer_addr {
+                    ack_proceed(sock, peer);
+                }
                 Ok(RecvPoll::Ignored)
             }
         }
@@ -263,10 +302,24 @@ where
                     status: event.status,
                 }))
             } else {
+                log::warn!(
+                    "init bridge ignored ChildReaped: cred_pid={} cred_uid={} event_pid={}",
+                    cred_pid,
+                    cred_uid,
+                    event.pid
+                );
                 Ok(RecvPoll::Ignored)
             }
         }
-        None => Ok(RecvPoll::Ignored),
+        None => {
+            log::warn!(
+                "init bridge ignored unknown event kind={} cred_pid={} cred_uid={}",
+                event.kind,
+                cred_pid,
+                cred_uid
+            );
+            Ok(RecvPoll::Ignored)
+        }
     }
 }
 
@@ -392,5 +445,90 @@ mod tests {
         // Drop must have reopened at offset 0 and written `b"\n"` over byte 0.
         assert_eq!(std::fs::read(&fallback_attr).unwrap()[0], b'\n');
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accepts_clone_newpid_before_exec_using_cred_pid() {
+        let workdir = format!("/tmp/nya_ib_newpid_{}", std::process::id());
+        let rx = bind_abstract_event_socket(&workdir).unwrap();
+
+        let raw_name = format_abstract_socket_bytes(&workdir);
+        let dst = SocketAddrUnix::new_abstract_name(&raw_name[1..ABSTRACT_SOCKET_NAME_LEN]).unwrap();
+        let tx = socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let reply_name = format!("nya_ib_newpid_reply_{}", std::process::id());
+        let tx_addr = SocketAddrUnix::new_abstract_name(reply_name.as_bytes()).unwrap();
+        bind(&tx, &tx_addr).unwrap();
+
+        let self_pid = std::process::id() as i32;
+        let mut ev = Event {
+            magic: MAGIC,
+            version: VERSION,
+            kind: EventKind::BeforeExec as u16,
+            // Simulate a CLONE_NEWPID child reporting namespace-local PID 1 while kernel cred_pid is self_pid.
+            pid: 1,
+            status: 0,
+            path: [0u8; 128],
+        };
+        let sample = b"/system/bin/app_process64";
+        ev.path[..sample.len()].copy_from_slice(sample);
+        let bytes: [u8; size_of::<Event>()] = unsafe { std::mem::transmute(ev) };
+        sendto(&tx, &bytes, SendFlags::empty(), &dst).unwrap();
+
+        match recv_verified_event(rx.as_fd(), |p| if p == self_pid { 1 } else { -1 }).unwrap() {
+            RecvPoll::Event(VerifiedInitEvent::BeforeExec { pid, path, .. }) => {
+                assert_eq!(pid, self_pid);
+                assert_eq!(path, "/system/bin/app_process64");
+            }
+            _ => panic!("expected verified BeforeExec using kernel cred_pid"),
+        }
+    }
+
+    #[test]
+    fn acks_rejected_before_exec_immediately_to_avoid_child_stall() {
+        let workdir = format!("/tmp/nya_ib_rej_{}", std::process::id());
+        let rx = bind_abstract_event_socket(&workdir).unwrap();
+
+        let raw_name = format_abstract_socket_bytes(&workdir);
+        let dst = SocketAddrUnix::new_abstract_name(&raw_name[1..ABSTRACT_SOCKET_NAME_LEN]).unwrap();
+        let tx = socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let reply_name = format!("nya_ib_rej_reply_{}", std::process::id());
+        let tx_addr = SocketAddrUnix::new_abstract_name(reply_name.as_bytes()).unwrap();
+        bind(&tx, &tx_addr).unwrap();
+
+        let self_pid = std::process::id() as i32;
+        let mut ev = Event {
+            magic: MAGIC,
+            version: VERSION,
+            kind: EventKind::BeforeExec as u16,
+            pid: self_pid,
+            status: 0,
+            path: [0u8; 128],
+        };
+        let sample = b"/system/bin/app_process64";
+        ev.path[..sample.len()].copy_from_slice(sample);
+        let bytes: [u8; size_of::<Event>()] = unsafe { std::mem::transmute(ev) };
+        sendto(&tx, &bytes, SendFlags::empty(), &dst).unwrap();
+
+        // ppid != 1 -> ignored, AND sender must immediately receive Proceed ack.
+        assert!(matches!(
+            recv_verified_event(rx.as_fd(), |_| 999).unwrap(),
+            RecvPoll::Ignored
+        ));
+        let mut ack = [0xffu8; 1];
+        let n = rustix::io::read(&tx, &mut ack).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(ack[0], CONTROL_PROCEED);
     }
 }
