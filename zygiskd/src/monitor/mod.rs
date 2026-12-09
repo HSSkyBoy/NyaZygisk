@@ -133,6 +133,7 @@ struct AppMonitor {
     abi: ZygoteAbiManager,
     recovery: ZygoteRecovery,
     missed_watch: MissedZygoteWatch,
+    allow_ptrace_recovery: bool,
     bootstrap_started: Option<Instant>,
     resumed_orphan_zygote: bool,
     status_tracker: StatusTracker,
@@ -269,6 +270,7 @@ impl AppMonitor {
             abi,
             recovery: ZygoteRecovery::new(),
             missed_watch: MissedZygoteWatch::new(),
+            allow_ptrace_recovery: false,
             bootstrap_started: None,
             resumed_orphan_zygote: false,
             status_tracker,
@@ -476,9 +478,6 @@ impl AppMonitor {
 
         if !is_init_agent_enabled(&self.work_dir) && !bridge_mapped_in_init {
             if self.enter_ptrace_fallback("init_agent=0 in config.prop", false, false) {
-                if self.resumed_orphan_zygote {
-                    self.schedule_recovery();
-                }
                 self.event_loop();
             }
             self.ensure_exit_status_recorded();
@@ -486,9 +485,6 @@ impl AppMonitor {
         }
         if !bridge_path.is_file() {
             if self.enter_ptrace_fallback("bridge library unavailable", false, false) {
-                if self.resumed_orphan_zygote {
-                    self.schedule_recovery();
-                }
                 self.event_loop();
             }
             self.ensure_exit_status_recorded();
@@ -508,7 +504,7 @@ impl AppMonitor {
                     if self.enter_ptrace_fallback("init event epoll registration failed", true, false)
                     {
                         if self.resumed_orphan_zygote {
-                            self.schedule_recovery();
+                            self.schedule_fallback_recovery();
                         }
                         self.event_loop();
                     }
@@ -522,7 +518,7 @@ impl AppMonitor {
                 log::error!("bind init event socket: {}", e);
                 if self.enter_ptrace_fallback("init event receiver unavailable", true, false) {
                     if self.resumed_orphan_zygote {
-                        self.schedule_recovery();
+                        self.schedule_fallback_recovery();
                     }
                     self.event_loop();
                 }
@@ -541,7 +537,7 @@ impl AppMonitor {
                 log::error!("spawn init lifecycle injector: {}", e);
                 if self.enter_ptrace_fallback("spawn init injector failed", true, false) {
                     if self.resumed_orphan_zygote {
-                        self.schedule_recovery();
+                        self.schedule_fallback_recovery();
                     }
                     self.event_loop();
                 }
@@ -749,6 +745,9 @@ impl AppMonitor {
                 &mut self.abi,
                 &self.zn_targets,
             );
+            if let Some(zpid) = effects.intercepted_zygote {
+                self.missed_watch.record_reported_zygote(zpid);
+            }
             if let Some(reason) = effects.request_stop {
                 self.request_stop(reason);
             }
@@ -783,7 +782,7 @@ impl AppMonitor {
             if !self.enter_ptrace_fallback(&reason, true, allow_mapped_fallback) {
                 self.should_exit = true;
             } else if self.resumed_orphan_zygote {
-                self.schedule_recovery();
+                self.schedule_fallback_recovery();
             }
             return;
         }
@@ -817,12 +816,26 @@ impl AppMonitor {
     }
 
     fn schedule_recovery(&mut self) {
-        if self.backend != MonitorBackendKind::Bootstrapping
+        if self.backend == MonitorBackendKind::Agent
             && self.tracing_state == MonitorTracingState::Tracing
             && self.recovery.schedule(Instant::now())
         {
             self.missed_watch.reset_observation();
             log::info!("watching for a missed zygote in a bounded recovery window");
+        }
+    }
+
+    fn schedule_fallback_recovery(&mut self) {
+        if self.backend == MonitorBackendKind::Ptrace
+            && self.tracing_state == MonitorTracingState::Tracing
+        {
+            self.allow_ptrace_recovery = true;
+            if self.recovery.schedule(Instant::now()) {
+                self.missed_watch.reset_observation();
+                log::info!(
+                    "watching for missed zygote in a bounded recovery window after bridge fallback"
+                );
+            }
         }
     }
 
@@ -852,39 +865,33 @@ impl AppMonitor {
         if self.abi.has_pending_injections() {
             return;
         }
+        let live_zygotes = self.abi.live_zygote_pids();
+        self.missed_watch.prune_dead(&live_zygotes);
         let bare_pids: BTreeSet<i32> = self.abi.recovery_candidates().into_iter().collect();
         match self.missed_watch.poll(now, bare_pids) {
             WatchAction::None => {}
             WatchAction::ScheduleRecovery { pids } => {
                 log::warn!(
-                    "pre-existing bare zygote {:?} still uninjected in agent mode; opening recovery window",
+                    "known bare zygote {:?} still uninjected in agent mode; opening recovery window",
                     pids
                 );
                 self.schedule_recovery();
             }
-            WatchAction::FallbackToPtrace {
-                pids,
-                missed_live_spawn,
-                attempt_recovery,
-            } => {
-                let reason = if missed_live_spawn {
-                    log::warn!(
-                        "init bridge missed live zygote spawn {:?} (not present at bootstrap); falling back to ptrace",
-                        pids
-                    );
-                    "init bridge missed live zygote"
-                } else {
-                    log::error!(
-                        "bare zygote {:?} recovery retries exhausted in agent mode; falling back to ptrace",
-                        pids
-                    );
-                    "zygote recovery exhausted in bridge mode"
-                };
+            WatchAction::GiveUp { pids } => {
+                log::error!(
+                    "bare zygote {:?} recovery retries exhausted in agent mode; keeping init bridge active (set init_agent=0 if bridge mode is incompatible)",
+                    pids
+                );
+            }
+            WatchAction::FallbackToPtrace { pids } => {
+                log::warn!(
+                    "init bridge missed live zygote spawn {:?} (never reported by bridge); falling back to ptrace",
+                    pids
+                );
                 self.recovery.cancel();
-                if self.enter_ptrace_fallback(reason, true, true) {
-                    if attempt_recovery {
-                        self.schedule_recovery();
-                    }
+                self.allow_ptrace_recovery = false;
+                if self.enter_ptrace_fallback("init bridge missed live zygote", true, true) {
+                    self.schedule_fallback_recovery();
                 } else {
                     self.should_exit = true;
                 }
@@ -893,14 +900,16 @@ impl AppMonitor {
     }
 
     fn sweep_recovery(&mut self) {
-        if self.backend == MonitorBackendKind::Bootstrapping
-            || self.tracing_state != MonitorTracingState::Tracing
-        {
+        let recovery_allowed = self.backend == MonitorBackendKind::Agent
+            || (self.backend == MonitorBackendKind::Ptrace && self.allow_ptrace_recovery);
+        if !recovery_allowed || self.tracing_state != MonitorTracingState::Tracing {
             self.recovery.cancel();
+            self.allow_ptrace_recovery = false;
             return;
         }
         let now = Instant::now();
         if !self.recovery.active(now) {
+            self.allow_ptrace_recovery = false;
             return;
         }
         self.reap_finished_injectors();
@@ -908,6 +917,7 @@ impl AppMonitor {
         if candidates.is_empty() {
             if !self.abi.has_pending_injections() {
                 self.recovery.cancel();
+                self.allow_ptrace_recovery = false;
             }
             return;
         }
@@ -976,8 +986,12 @@ impl AppMonitor {
         self.reap_finished_injectors();
         let still_pending =
             !self.abi.recovery_candidates().is_empty() || self.abi.has_pending_injections();
+        let now_after = Instant::now();
         self.recovery
-            .complete(attempt, result, still_pending, Instant::now());
+            .complete(attempt, result, still_pending, now_after);
+        if !self.recovery.active(now_after) {
+            self.allow_ptrace_recovery = false;
+        }
     }
 
     fn drain_init_events(&mut self) {
@@ -1033,6 +1047,7 @@ impl AppMonitor {
 
     fn request_stop(&mut self, reason: &str) {
         self.recovery.cancel();
+        self.allow_ptrace_recovery = false;
         if self.tracing_state == MonitorTracingState::Tracing {
             log::info!("stop tracing requested ({})", reason);
             self.tracing_state = MonitorTracingState::Stopping;
@@ -1050,6 +1065,7 @@ impl AppMonitor {
     fn request_exit(&mut self) {
         log::info!("prepare for exit ...");
         self.recovery.cancel();
+        self.allow_ptrace_recovery = false;
         let sock_path = self.work_dir.join(MONITOR_SOCKET_NAME);
         let _ = fs::remove_file(sock_path);
         self.tracing_state = MonitorTracingState::Exiting;

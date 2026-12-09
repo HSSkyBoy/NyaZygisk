@@ -147,13 +147,18 @@ bool matches_path_rules(const char *path, const TargetTable &tbl) {
     return false;
 }
 
+bool is_exact_zygote_arg0(const char *base) {
+    return strcmp(base, "zygote") == 0 || strcmp(base, "zygote64") == 0 ||
+           strcmp(base, "zygote32") == 0 || strcmp(base, "zygote_secondary") == 0;
+}
+
 bool matches_argv(char *const argv[], const TargetTable &tbl) {
     if (!argv) return false;
     for (size_t i = 0; i < kMaxArgvScan && argv[i] != nullptr; ++i) {
         const char *arg = argv[i];
         if (i == 0 && arg[0] != '\0') {
             const char *base = path_basename(arg);
-            if (strncmp(base, "zygote", 6) == 0 || matches_path_rules(arg, tbl)) {
+            if (is_exact_zygote_arg0(base) || matches_path_rules(arg, tbl)) {
                 return true;
             }
         }

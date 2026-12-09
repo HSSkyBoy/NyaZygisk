@@ -107,17 +107,18 @@ impl ZygoteRecovery {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchAction {
-    /// Poll interval not elapsed, no bare Zygotes, or awaiting second consecutive sighting.
+    /// Poll interval not elapsed, no bare Zygotes, awaiting second consecutive sighting,
+    /// or all confirmed bare Zygotes have already exhausted their retry budget.
     None,
-    /// Pre-existing bare Zygote(s) observed twice; open another bounded recovery window.
+    /// Known bare Zygote(s) (pre-existing at bootstrap or already reported by the bridge)
+    /// observed twice; open another bounded recovery window.
     ScheduleRecovery { pids: BTreeSet<i32> },
-    /// Bridge missed a live post-bootstrap Zygote spawn or exhausted recovery retries;
-    /// switch to `ptrace` fallback (and optionally recover the bare Zygote).
-    FallbackToPtrace {
-        pids: BTreeSet<i32>,
-        missed_live_spawn: bool,
-        attempt_recovery: bool,
-    },
+    /// Retry budget exhausted for known bare Zygote(s); log error once and keep `Agent` mode
+    /// so an injection failure never exposes PID 1 `TracerPid != 0`.
+    GiveUp { pids: BTreeSet<i32> },
+    /// Bridge missed a live post-bootstrap Zygote spawn (never reported by bridge);
+    /// switch to `ptrace` fallback and schedule recovery attach for the missed Zygote.
+    FallbackToPtrace { pids: BTreeSet<i32> },
 }
 
 /// Persistent watchdog in `Agent` mode that detects untraced, uninjected Zygote processes
@@ -125,6 +126,8 @@ pub enum WatchAction {
 #[derive(Debug, Default)]
 pub struct MissedZygoteWatch {
     bootstrap_existing: BTreeSet<i32>,
+    reported_zygotes: BTreeSet<i32>,
+    exhausted_pids: BTreeSet<i32>,
     last_check: Option<Instant>,
     prev_seen: BTreeSet<i32>,
     recovery_rounds: BTreeMap<i32, u32>,
@@ -138,6 +141,22 @@ impl MissedZygoteWatch {
 
     pub fn record_bootstrap_existing(&mut self, pids: BTreeSet<i32>) {
         self.bootstrap_existing = pids;
+    }
+
+    pub fn record_reported_zygote(&mut self, pid: i32) {
+        if pid > 1 {
+            self.reported_zygotes.insert(pid);
+        }
+    }
+
+    pub fn prune_dead(&mut self, live_zygotes: &BTreeSet<i32>) {
+        self.bootstrap_existing
+            .retain(|pid| live_zygotes.contains(pid));
+        self.reported_zygotes
+            .retain(|pid| live_zygotes.contains(pid));
+        self.exhausted_pids.retain(|pid| live_zygotes.contains(pid));
+        self.recovery_rounds
+            .retain(|pid, _| live_zygotes.contains(pid));
     }
 
     pub fn reset_observation(&mut self) {
@@ -157,8 +176,6 @@ impl MissedZygoteWatch {
             return WatchAction::None;
         }
         self.last_check = Some(now);
-        self.recovery_rounds
-            .retain(|pid, _| bare_pids.contains(pid));
 
         if bare_pids.is_empty() {
             self.prev_seen.clear();
@@ -176,38 +193,46 @@ impl MissedZygoteWatch {
             return WatchAction::None;
         }
 
-        let missed_live = confirmed
+        let missed_pids: BTreeSet<i32> = confirmed
             .iter()
-            .any(|pid| !self.bootstrap_existing.contains(pid));
-        if missed_live {
+            .copied()
+            .filter(|pid| {
+                !self.bootstrap_existing.contains(pid) && !self.reported_zygotes.contains(pid)
+            })
+            .collect();
+        if !missed_pids.is_empty() {
             self.fallback_triggered = true;
             self.prev_seen.clear();
-            return WatchAction::FallbackToPtrace {
-                pids: confirmed,
-                missed_live_spawn: true,
-                attempt_recovery: true,
-            };
+            return WatchAction::FallbackToPtrace { pids: missed_pids };
         }
 
-        let any_has_budget = confirmed.iter().any(|pid| {
-            self.recovery_rounds.get(pid).copied().unwrap_or(0) < MAX_RECOVERY_ROUNDS_PER_PID
-        });
-        if any_has_budget {
-            for &pid in &confirmed {
-                let entry = self.recovery_rounds.entry(pid).or_insert(0);
-                if *entry < MAX_RECOVERY_ROUNDS_PER_PID {
-                    *entry = entry.saturating_add(1);
-                }
+        let active_known: BTreeSet<i32> = confirmed
+            .into_iter()
+            .filter(|pid| !self.exhausted_pids.contains(pid))
+            .collect();
+        if active_known.is_empty() {
+            return WatchAction::None;
+        }
+
+        let mut to_recover = BTreeSet::new();
+        let mut newly_exhausted = BTreeSet::new();
+        for pid in active_known {
+            let rounds = self.recovery_rounds.get(&pid).copied().unwrap_or(0);
+            if rounds < MAX_RECOVERY_ROUNDS_PER_PID {
+                self.recovery_rounds.insert(pid, rounds.saturating_add(1));
+                to_recover.insert(pid);
+            } else {
+                self.exhausted_pids.insert(pid);
+                newly_exhausted.insert(pid);
             }
-            self.prev_seen.clear();
-            WatchAction::ScheduleRecovery { pids: confirmed }
+        }
+        self.prev_seen.clear();
+
+        if !to_recover.is_empty() {
+            WatchAction::ScheduleRecovery { pids: to_recover }
         } else {
-            self.fallback_triggered = true;
-            self.prev_seen.clear();
-            WatchAction::FallbackToPtrace {
-                pids: confirmed,
-                missed_live_spawn: false,
-                attempt_recovery: false,
+            WatchAction::GiveUp {
+                pids: newly_exhausted,
             }
         }
     }
@@ -305,8 +330,6 @@ mod tests {
             watch.poll(t0 + Duration::from_secs(2), BTreeSet::from([1349])),
             WatchAction::FallbackToPtrace {
                 pids: BTreeSet::from([1349]),
-                missed_live_spawn: true,
-                attempt_recovery: true,
             }
         );
         // Once fallback triggered, watch stops polling.
@@ -314,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn missed_watch_retries_preexisting_zygote_up_to_budget_then_falls_back() {
+    fn missed_watch_retries_preexisting_zygote_up_to_budget_then_gives_up() {
         let t0 = Instant::now();
         let mut watch = MissedZygoteWatch::new();
         watch.record_bootstrap_existing(BTreeSet::from([500]));
@@ -332,15 +355,70 @@ mod tests {
             now += WATCH_POLL_INTERVAL;
         }
 
-        // Budget exhausted: next confirmed pair must trigger ptrace fallback.
+        // Budget exhausted: next confirmed pair emits GiveUp once and stays in Agent mode.
         assert_eq!(watch.poll(now, BTreeSet::from([500])), WatchAction::None);
         now += WATCH_POLL_INTERVAL;
         assert_eq!(
             watch.poll(now, BTreeSet::from([500])),
-            WatchAction::FallbackToPtrace {
+            WatchAction::GiveUp {
                 pids: BTreeSet::from([500]),
-                missed_live_spawn: false,
-                attempt_recovery: false,
+            }
+        );
+
+        // Subsequent sightings of the already-exhausted PID are ignored without falling back.
+        now += WATCH_POLL_INTERVAL;
+        assert_eq!(watch.poll(now, BTreeSet::from([500])), WatchAction::None);
+        now += WATCH_POLL_INTERVAL;
+        assert_eq!(watch.poll(now, BTreeSet::from([500])), WatchAction::None);
+        assert!(watch.should_poll(now + WATCH_POLL_INTERVAL));
+    }
+
+    #[test]
+    fn missed_watch_does_not_fallback_on_reported_zygote_injection_failure() {
+        let t0 = Instant::now();
+        let mut watch = MissedZygoteWatch::new();
+        watch.record_bootstrap_existing(BTreeSet::new());
+
+        // Bridge caught post-bootstrap PID 1500, handed it off to injector, and injection failed.
+        watch.record_reported_zygote(1500);
+
+        let mut now = t0;
+        for _round in 0..MAX_RECOVERY_ROUNDS_PER_PID {
+            assert_eq!(watch.poll(now, BTreeSet::from([1500])), WatchAction::None);
+            now += WATCH_POLL_INTERVAL;
+            assert_eq!(
+                watch.poll(now, BTreeSet::from([1500])),
+                WatchAction::ScheduleRecovery {
+                    pids: BTreeSet::from([1500]),
+                }
+            );
+            now += WATCH_POLL_INTERVAL;
+        }
+
+        // After retries exhaust, emits GiveUp once and stays in Agent mode (never FallbackToPtrace).
+        assert_eq!(watch.poll(now, BTreeSet::from([1500])), WatchAction::None);
+        now += WATCH_POLL_INTERVAL;
+        assert_eq!(
+            watch.poll(now, BTreeSet::from([1500])),
+            WatchAction::GiveUp {
+                pids: BTreeSet::from([1500]),
+            }
+        );
+
+        now += WATCH_POLL_INTERVAL;
+        assert_eq!(watch.poll(now, BTreeSet::from([1500])), WatchAction::None);
+        now += WATCH_POLL_INTERVAL;
+        assert_eq!(watch.poll(now, BTreeSet::from([1500])), WatchAction::None);
+
+        // If Zygote later restarts with an unreported PID 1900, watch catches it and falls back.
+        watch.prune_dead(&BTreeSet::from([1900]));
+        now += WATCH_POLL_INTERVAL;
+        assert_eq!(watch.poll(now, BTreeSet::from([1900])), WatchAction::None);
+        now += WATCH_POLL_INTERVAL;
+        assert_eq!(
+            watch.poll(now, BTreeSet::from([1900])),
+            WatchAction::FallbackToPtrace {
+                pids: BTreeSet::from([1900]),
             }
         );
     }
@@ -351,7 +429,7 @@ mod tests {
         let mut watch = MissedZygoteWatch::new();
         watch.record_bootstrap_existing(BTreeSet::from([500]));
 
-        // First sighting of 500, then replaced by new PID 777 (not pre-existing).
+        // First sighting of 500, then replaced by new unreported PID 777.
         assert_eq!(watch.poll(t0, BTreeSet::from([500])), WatchAction::None);
         assert_eq!(
             watch.poll(t0 + WATCH_POLL_INTERVAL, BTreeSet::from([777])),
@@ -361,8 +439,6 @@ mod tests {
             watch.poll(t0 + WATCH_POLL_INTERVAL * 2, BTreeSet::from([777])),
             WatchAction::FallbackToPtrace {
                 pids: BTreeSet::from([777]),
-                missed_live_spawn: true,
-                attempt_recovery: true,
             }
         );
     }
