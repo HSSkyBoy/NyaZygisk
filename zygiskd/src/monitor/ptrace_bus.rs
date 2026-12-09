@@ -146,6 +146,7 @@ pub struct CandidateStepEffects {
     pub request_stop: Option<&'static str>,
     pub schedule_recovery: bool,
     pub status_changed: bool,
+    pub intercepted_zygote: Option<i32>,
 }
 
 pub struct PtraceBus {
@@ -429,6 +430,7 @@ impl PtraceBus {
             };
             if missed_zygote {
                 effects.schedule_recovery = true;
+                effects.intercepted_zygote = Some(pid);
             }
             self.candidates.remove(&pid);
             self.deadlines.remove(&pid);
@@ -551,6 +553,9 @@ impl PtraceBus {
 
         if !(is_zygote || is_hyos_spawner || is_zn_other) {
             return false;
+        }
+        if is_zygote {
+            effects.intercepted_zygote = Some(pid);
         }
 
         let tracer_path: PathBuf = if is_hyos_spawner || is_zn_other {

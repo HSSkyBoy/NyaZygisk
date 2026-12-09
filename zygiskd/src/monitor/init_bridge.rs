@@ -302,7 +302,7 @@ where
                     status: event.status,
                 }))
             } else {
-                log::warn!(
+                log::debug!(
                     "init bridge ignored ChildReaped: cred_pid={} cred_uid={} event_pid={}",
                     cred_pid,
                     cred_uid,
