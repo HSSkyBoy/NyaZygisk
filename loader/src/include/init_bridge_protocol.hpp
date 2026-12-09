@@ -5,6 +5,7 @@
 #include <string_view>
 
 // Versioned datagram protocol between the resident init lifecycle bridge and monitor.
+// Wire layout based on XiaoTong6666/NeoZygisk; frozen for hot-install compatibility.
 namespace init_bridge {
 
 constexpr uint32_t kMagic = 0x53424556U;  // SBEV
@@ -38,6 +39,8 @@ inline void format_abstract_socket_name(std::string_view workdir, char (&out)[32
 
 enum EventKind : uint16_t {
     BeforeExec = 1,
+    // Retained on the receiver for hot-install compatibility with earlier resident bridges;
+    // current bridges no longer hook wait* in PID 1 (monitor tracks Zygote exits via pidfd).
     ChildReaped = 2,
 };
 

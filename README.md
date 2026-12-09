@@ -39,7 +39,7 @@ A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https:
 
 * Clean mount namespaces for apps on the DenyList (see [The DenyList Explained](#the-denylist-explained)).
 * Complete removal of injection traces once all Zygisk modules are unloaded, including traces left by the unloading itself and `ptrace_message` scrubbing.
-* Default resident `init` lifecycle bridge (`init_agent=1`) via ELF PLT/GOT relocation hooking across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64` over an abstract `u:r:init:s0` UNIX datagram socket (no `libc.so` `.text` edits; automatic `ptrace` fallback for statically linked `init`).
+* Default resident `init` lifecycle bridge (`init_agent=1`) via ELF PLT/GOT relocation hooking (including Android APS2 packed relocations) across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64` over an abstract `u:r:init:s0` UNIX datagram socket, paired with `pidfd` Zygote exit tracking (no `libc.so` `.text` edits; automatic `ptrace` fallback if `init` is statically linked or a live Zygote launch is missed).
 * Runtime work directory at `/data/system_de/nyazygisk` using stock AOSP SELinux contexts (`system_file` / `zygote_socket`), with no custom SELinux types.
 * Optional memory map anonymization, custom ELF module loader, and CFI shadow handling.
 * FD-tracked `TracerPid` sanitization.
@@ -66,7 +66,7 @@ NyaZygisk ships an offline 3-tab WebUI (compatible with KernelSU, APatch, and MM
 
 All options are stored in `/data/system_de/nyazygisk/config.prop` and can be toggled in the WebUI. Changes apply to newly started app processes or on the next reboot:
 
-* **Init lifecycle bridge** (`init_agent=1`, on by default): installs resident ELF PLT/GOT relocation hooks (`libsys_bridge.so`, across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64`) into PID 1 (`init`) without modifying `libc.so` `.text` pages, streaming `exec*` and `wait*` events over an abstract `u:r:init:s0` UNIX datagram socket so PID 1 stays untraced (`TracerPid: 0`) during normal operation while catching Zygote, `hyos_spawner`, and `zn_modules.txt` native service launches/restarts. Automatically falls back to `ptrace` if `init` is statically linked, or when `init_agent=0` is set (or disabled in the WebUI).
+* **Init lifecycle bridge** (`init_agent=1`, on by default): installs resident ELF PLT/GOT relocation hooks (`libsys_bridge.so`, supporting standard and Android APS2 packed relocations across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64`) into PID 1 (`init`) without modifying `libc.so` `.text` pages, streaming pre-`exec*` events over an abstract `u:r:init:s0` UNIX datagram socket while tracking Zygote exits via `pidfd_open` so PID 1 stays untraced (`TracerPid: 0`) during normal operation. Automatically falls back to `ptrace` if `init` is statically linked, if the bridge misses a live Zygote spawn, or when `init_agent=0` is set (or disabled in the WebUI).
 * **PLT hook engine** (`plt_engine=yukiplt|bytehook|lsplt`, default `yukiplt`): selects the PLT/GOT hook backend used for ZN modules.
 * **Anonymous memory** (`anonymous_memory=1`, experimental, off by default): after specialization, converts module mappings in `/proc/self/maps` into anonymous mappings. Some devices report stability issues such as SystemUI failing to start or `Monitor: NO`; disable it first if you encounter issues.
 * **Custom linker** (`custom_linker=1`, experimental, off by default): loads modules with NyaZygisk's built-in ELF loader instead of the system linker so they never enter `solist`. Modules using unsupported features (such as `PT_TLS`) fall back automatically to the system linker.
@@ -145,6 +145,7 @@ The module zips are written to `module/build/outputs/release/`.
 ## Credits & Acknowledgements
 
 * [NeoZygisk](https://github.com/JingMatrix/NeoZygisk): the original base project
+* [XiaoTong6666](https://github.com/XiaoTong6666) ([XiaoTong6666/NeoZygisk](https://github.com/XiaoTong6666/NeoZygisk)): resident `init` lifecycle bridge protocol, bounded `ZygoteRecovery` state machine, and `ElfImage` bounds-validation design
 * [Magisk](https://github.com/topjohnwu/Magisk): the foundation of modern Android root and Zygisk
 * [ZygiskNext](https://github.com/Dr-TSNG/ZygiskNext): the original Zygisk Next architecture and API
 * [ZNNext](https://github.com/VeryBaaad/ZNNext): reference implementation of the standalone Zygisk Next API

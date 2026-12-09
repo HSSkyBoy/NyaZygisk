@@ -20,21 +20,17 @@ namespace ElfParser {
 /**
  * @class ElfImage
  * @brief Parses the file backing a loaded ELF binary (typically a shared library) to find symbol
- * addresses and inspect validated executable regions.
+ * addresses.
  *
  * This class finds a shared library loaded in the current process's memory or accepts its
  * path and mapping base, memory-maps the corresponding file, and parses the ELF structures to allow
  * for efficient symbol lookups. It supports GNU hash, System V hash, PT_DYNAMIC fallback, and
  * linear scanning of the symbol table.
+ *
+ * Bounds-validation and PT_DYNAMIC fallback design based on XiaoTong6666/NeoZygisk.
  */
 class ElfImage {
 public:
-    struct Symbol {
-        uintptr_t address;
-        ElfW(Addr) value;
-        size_t size;
-    };
-
     /**
      * @brief Constructs an ElfImage object for a given library in the current process.
      * @param library_name A view of the library's name (e.g., "libc.so").
@@ -64,21 +60,6 @@ public:
      */
     ElfW(Addr) findSymbolAddress(std::string_view symbol_name) const;
 
-    // Returns the recorded ELF symbol size, or zero when no sized symbol exists.
-    ElfW(Xword) findSymbolSize(std::string_view symbol_name) const;
-    // Only an exact function entry is accepted; used to bound direct-branch following.
-    size_t findFunctionSize(uintptr_t address) const;
-    // The existing hash/cache lookup also accepts zero-sized function symbols.
-    std::optional<Symbol> findFunctionSymbol(std::string_view symbol_name) const;
-    enum class SymbolTable { Dynamic, Static };
-    // An explicit table lookup requires a sized function; .dynsym results must be exported.
-    std::optional<Symbol> findFunctionSymbol(std::string_view symbol_name, SymbolTable table) const;
-    // Read from the validated ELF file, never from the tracee's address space.
-    bool readExecutable(uintptr_t address, void* out, size_t size) const;
-    std::vector<uintptr_t> scanExecutable(const unsigned char* pattern, size_t size) const;
-    bool containsExecutable(uintptr_t address, size_t size) const;
-    ElfW(Half) machine() const { return header_ ? header_->e_machine : 0; }
-
     /**
      * @brief A template helper to get the symbol address cast to a specific type.
      */
@@ -105,8 +86,7 @@ public:
 private:
     void mapFile();
     bool inFile(uint64_t offset, uint64_t size) const;
-    std::optional<uint64_t> fileOffset(ElfW(Addr) vaddr, size_t size,
-                                       bool executable = false) const;
+    std::optional<uint64_t> fileOffset(ElfW(Addr) vaddr, size_t size) const;
     bool initDynamic();
     bool initHash(const uint32_t* hash, size_t available, bool gnu);
 
