@@ -319,6 +319,17 @@ struct ZygiskContext {
     bool plt_hook_commit();
 
     static bool update_mount_namespace(zygiskd::MountNamespace namespace_type);
+
+    /// Drops inherited root/module bind mounts from this process' own (private) mount namespace.
+    ///
+    /// The zygote-side scan only runs a few rounds, and the cached `Clean` namespace is a snapshot,
+    /// so a module that bind-mounts over a system file later (LSPosed's `dex2oat` wrappers over
+    /// `/apex/com.android.art/bin/*`, font or `/product` overlays that abort the zygote unmount)
+    /// stays visible to DenyList/excluded processes. Running the same scan in the forked child
+    /// after it unshares its mount namespace removes exactly those entries without touching zygote
+    /// and without switching to a stale snapshot namespace (which is what leaves mount-id gaps in
+    /// the mount table).
+    static bool clean_module_mount_traces();
 };
 
 std::vector<lsplt::MapInfo> scan_map_infos();

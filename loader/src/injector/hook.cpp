@@ -150,6 +150,7 @@ DCL_HOOK_FUNC(int, fork) {
 // Unmount stuffs in the process's private mount namespace
 DCL_HOOK_FUNC(static int, unshare, int flags) {
     int saved_errno = errno;
+    bool clean_after_unshare = false;
     if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE)) {
         bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
                               (g_ctx->flags & DO_REVERT_UNMOUNT);
@@ -160,13 +161,25 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
         // However, checking via `check_zygote_traces` frequently is unnecessary for most users.
         bool is_zygote_clean =
             g_hook->zygote_unmounted_times > 0 && g_hook->zygote_traces.size() == 0;
-        if (should_unmount && !is_zygote_clean) {
-            ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+        if (should_unmount) {
+            if (!is_zygote_clean) {
+                ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+            }
+            // The zygote verdict is cached for the whole boot: a module that bind-mounts over a
+            // system file after the scan rounds ran out (LSPosed's dex2oat wrappers over
+            // /apex/com.android.art/bin, or any overlay whose unmount aborted the zygote path)
+            // would otherwise stay visible in DenyList processes. Re-check after the unshare below
+            // so the removal happens in this process' private namespace only.
+            clean_after_unshare = true;
         }
     }
 
     errno = saved_errno;
-    return old_unshare(flags);
+    const int ret = old_unshare(flags);
+    if (ret == 0 && clean_after_unshare) {
+        ZygiskContext::clean_module_mount_traces();
+    }
+    return ret;
 }
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
