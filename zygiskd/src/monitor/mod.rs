@@ -25,12 +25,15 @@ use crate::monitor::init_bridge::{
 };
 use crate::monitor::proc_utils::{
     get_ppid, get_tracer_pid, has_library_mapped, is_init_agent_enabled, is_zygote_idle,
-    parse_wait_status, resolve_module_dir, spawn_tracer_process, sweep_orphaned_stopped_targets,
+    parse_wait_status, process_start_ticks, resolve_module_dir, spawn_tracer_process,
+    sweep_orphaned_stopped_targets,
 };
 use crate::monitor::ptrace_bus::{
     PtraceBus, block_sigchld_and_open_signalfd, drain_signalfd, seize_init_for_ptrace,
 };
-use crate::monitor::recovery::{MissedZygoteWatch, WatchAction, ZygoteRecovery};
+use crate::monitor::recovery::{
+    MissedZygoteWatch, WatchAction, ZygoteRecovery, classify_bootstrap_zygotes,
+};
 use crate::monitor::status::{MonitorBackendKind, MonitorTracingState, StatusTracker};
 use crate::utils::atomic_write_file;
 use crate::zn_config::{self, ZnTargetRule};
@@ -51,13 +54,25 @@ use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const TOKEN_SIGNAL: u64 = 1;
 const TOKEN_TIMER: u64 = 2;
 const TOKEN_INIT_EVENT: u64 = 3;
 const TOKEN_CTL_SOCK: u64 = 4;
 const TOKEN_PIDFD_BASE: u64 = 1u64 << 32;
+
+/// Budget for the init lifecycle bridge to finish arming before PID 1 is traced instead.
+///
+/// `post-fs-data` keeps init blocked until this monitor publishes its control socket, and
+/// `zygote-start` runs right after that trigger, so a bridge that arms while init is still blocked
+/// can still catch the zygote at its exec. The stage only waits 5s for the control socket and then
+/// lets init continue: a bridge still resolving remote symbols at that point would arm *after*
+/// zygote-start, lose the pre-exec event, and leave every Zygote on that boot uninjected
+/// (`[Monitor: OK, NyaZygisk ...: NO]`, as reported on slower ROMs). 4s keeps the decision inside
+/// that window, so a slow bridge is replaced by the ptrace backend — i.e. the v2.6 behaviour —
+/// instead of arming too late.
+const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(4);
 const TOKEN_PIDFD_MASK: u64 = 0xffff_ffff_0000_0000;
 
 // Unified Linux UAPI `__NR_pidfd_open = 434` across aarch64, arm, x86_64, x86, and riscv64.
@@ -460,6 +475,13 @@ impl AppMonitor {
             self.mark_stopped_on_failure("control socket unavailable");
             return false;
         }
+        // A Zygote that is already running when the ptrace backend takes over will never pass
+        // through the fork/exec path, so without this it stays bare for the whole boot and the
+        // status keeps reading `Monitor: tracing, NyaZygisk: NO`. Enable the bounded live-attach
+        // recovery for it instead of relying on the (Agent-only) missed-spawn watch.
+        if !self.abi.recovery_candidates().is_empty() {
+            self.schedule_fallback_recovery();
+        }
         true
     }
 
@@ -799,17 +821,33 @@ impl AppMonitor {
             return;
         }
         let existing_zygotes = self.abi.live_zygote_pids();
+        // A Zygote that appeared while this monitor was bootstrapping must not be filed as
+        // "pre-existing": the bridge was supposed to report its pre-exec event, so it is a missed
+        // spawn and the missed-zygote watch has to be able to escalate to the ptrace backend for
+        // it. Only Zygotes older than the monitor (hot install, late load) are truly pre-existing.
+        let (preexisting_zygotes, missed_zygotes) = classify_bootstrap_zygotes(
+            &existing_zygotes,
+            process_start_ticks(std::process::id() as i32),
+            process_start_ticks,
+        );
         log::info!(
-            "init lifecycle bridge installed and PID 1 detached in {}ms (pre-existing zygotes={:?}, resumed_orphan={})",
+            "init lifecycle bridge installed and PID 1 detached in {}ms (pre-existing zygotes={:?}, missed zygotes={:?}, resumed_orphan={})",
             elapsed_ms,
-            existing_zygotes,
+            preexisting_zygotes,
+            missed_zygotes,
             self.resumed_orphan_zygote
         );
+        if !missed_zygotes.is_empty() {
+            log::warn!(
+                "init bridge armed after zygote-start and missed zygote spawn {:?}; live attach is required for this boot",
+                missed_zygotes
+            );
+        }
         let need_initial_recovery = !existing_zygotes.is_empty()
             || self.resumed_orphan_zygote
             || self.abi.has_pending_injections();
         self.missed_watch
-            .record_bootstrap_existing(existing_zygotes);
+            .record_bootstrap_existing(preexisting_zygotes);
         if need_initial_recovery {
             self.schedule_recovery();
         }
@@ -822,6 +860,45 @@ impl AppMonitor {
         {
             self.missed_watch.reset_observation();
             log::info!("watching for a missed zygote in a bounded recovery window");
+        }
+    }
+
+    /// Abandons an init bridge that is still arming, so PID 1 can be traced instead.
+    ///
+    /// Only fires while `libsys_bridge.so` is not yet mapped into PID 1: at that point the
+    /// injector has not touched init's GOT, so killing it is safe. Once the library is mapped the
+    /// install is about to complete, and killing the injector mid-patch could corrupt init, so the
+    /// bridge is left alone there.
+    fn enforce_bootstrap_deadline(&mut self) {
+        if self.backend != MonitorBackendKind::Bootstrapping {
+            return;
+        }
+        let Some(started) = self.bootstrap_started else {
+            return;
+        };
+        if started.elapsed() < BOOTSTRAP_DEADLINE || has_library_mapped(1, BRIDGE_LIB_NAME) {
+            return;
+        }
+        let reason = format!(
+            "init bridge bootstrap exceeded {}ms",
+            BOOTSTRAP_DEADLINE.as_millis()
+        );
+        log::error!(
+            "{}; abandoning the bridge while init is still stopped so the ptrace backend can catch zygote-start",
+            reason
+        );
+        if let Some(injector) = self.ptrace_bus.init_injector.take() {
+            // SAFETY: `injector` is the tracer child created by `spawn_tracer_process`; killing
+            // it detaches PID 1 (the kernel releases tracees when their tracer dies).
+            unsafe {
+                libc::kill(injector, libc::SIGKILL);
+                let mut status: libc::c_int = 0;
+                libc::waitpid(injector, &raw mut status, libc::__WALL);
+            }
+        }
+        self.bootstrap_started = None;
+        if !self.enter_ptrace_fallback(&reason, true, false) {
+            self.should_exit = true;
         }
     }
 
@@ -842,6 +919,7 @@ impl AppMonitor {
     fn on_timer_ready(&mut self) {
         let mut buf = [0u8; 8];
         while rustix::io::read(&self.timer_fd, &mut buf).is_ok() {}
+        self.enforce_bootstrap_deadline();
         self.ptrace_bus.sweep_candidates(Instant::now());
         self.poll_unwatched_zygote_liveness();
         self.sweep_recovery();

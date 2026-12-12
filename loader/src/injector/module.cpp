@@ -763,3 +763,27 @@ bool ZygiskContext::update_mount_namespace(zygiskd::MountNamespace namespace_typ
     return true;
 }
 
+bool ZygiskContext::clean_module_mount_traces() {
+    if (g_ctx == nullptr) return false;
+    constexpr uint32_t kKnownRoots =
+        PROCESS_ROOT_IS_MAGISK | PROCESS_ROOT_IS_KSU | PROCESS_ROOT_IS_APATCH;
+    if ((g_ctx->info_flags & kKnownRoots) == 0) {
+        // Without a root implementation there is no way to tell module mounts from system ones.
+        return false;
+    }
+    // `self` is this freshly unshared child, so `MNT_DETACH` here cannot affect zygote or init.
+    auto traces = check_zygote_traces(g_ctx->info_flags, 0);
+    if (traces.empty()) return false;
+    size_t removed = 0;
+    for (const auto &trace : traces) {
+        LOGV("unmounting inherited module mount %s (mnt_id: %u)", trace.target.c_str(), trace.id);
+        if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {
+            ++removed;
+        } else {
+            LOGE("failed to unmount inherited mount %s: %s", trace.target.c_str(), strerror(errno));
+        }
+    }
+    LOGV("removed %zu/%zu inherited module mount(s)", removed, traces.size());
+    return removed > 0;
+}
+

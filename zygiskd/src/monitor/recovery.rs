@@ -238,6 +238,38 @@ impl MissedZygoteWatch {
     }
 }
 
+/// Splits the Zygotes that are already running when the init bridge becomes ready.
+///
+/// A Zygote whose kernel start time is newer than this monitor's own start time appeared while
+/// NyaZygisk was already running, so `libsys_bridge.so` was supposed to report its `exec` and did
+/// not: it is a missed spawn, and the watch must keep the ptrace fallback available for it.
+/// Older Zygotes were running before the monitor existed (hot install, late load, soft reboot) and
+/// can only ever be reached by a live attach.
+///
+/// Returns `(preexisting, missed)`.
+pub fn classify_bootstrap_zygotes<F>(
+    zygotes: &BTreeSet<i32>,
+    monitor_start: Option<u64>,
+    start_of: F,
+) -> (BTreeSet<i32>, BTreeSet<i32>)
+where
+    F: Fn(i32) -> Option<u64>,
+{
+    let mut preexisting = BTreeSet::new();
+    let mut missed = BTreeSet::new();
+    for pid in zygotes.iter().copied() {
+        match (monitor_start, start_of(pid)) {
+            (Some(monitor), Some(zygote)) if zygote > monitor => {
+                missed.insert(pid);
+            }
+            _ => {
+                preexisting.insert(pid);
+            }
+        }
+    }
+    (preexisting, missed)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -439,6 +471,53 @@ mod tests {
             watch.poll(t0 + WATCH_POLL_INTERVAL * 2, BTreeSet::from([777])),
             WatchAction::FallbackToPtrace {
                 pids: BTreeSet::from([777]),
+            }
+        );
+    }
+
+    #[test]
+    fn bootstrap_zygotes_newer_than_the_monitor_are_missed_spawns() {
+        let zygotes = BTreeSet::from([900, 950]);
+        // Monitor started at tick 800: 900 was spawned afterwards (missed), 950 too.
+        let (preexisting, missed) =
+            classify_bootstrap_zygotes(&zygotes, Some(800), |_| Some(900));
+        assert!(preexisting.is_empty());
+        assert_eq!(missed, BTreeSet::from([900, 950]));
+
+        // Zygote older than the monitor (hot install / late load) must stay "preexisting".
+        let (preexisting, missed) =
+            classify_bootstrap_zygotes(&zygotes, Some(1000), |_| Some(900));
+        assert_eq!(preexisting, zygotes);
+        assert!(missed.is_empty());
+
+        // Unknown start times can never be proven to be a missed spawn.
+        let (preexisting, missed) = classify_bootstrap_zygotes(&zygotes, Some(1000), |_| None);
+        assert_eq!(preexisting, zygotes);
+        assert!(missed.is_empty());
+        let (preexisting, missed) = classify_bootstrap_zygotes(&zygotes, None, |_| Some(5));
+        assert_eq!(preexisting, zygotes);
+        assert!(missed.is_empty());
+    }
+
+    #[test]
+    fn missed_bootstrap_zygote_escalates_to_ptrace_after_two_polls() {
+        let t0 = Instant::now();
+        let zygotes = BTreeSet::from([1349]);
+        let (preexisting, missed) =
+            classify_bootstrap_zygotes(&zygotes, Some(1200), |_| Some(1349));
+        assert!(preexisting.is_empty());
+
+        let mut watch = MissedZygoteWatch::new();
+        watch.record_bootstrap_existing(preexisting);
+        for pid in missed {
+            // Not reported by the bridge on purpose: nobody calls `record_reported_zygote`.
+            let _ = pid;
+        }
+        assert_eq!(watch.poll(t0, zygotes.clone()), WatchAction::None);
+        assert_eq!(
+            watch.poll(t0 + WATCH_POLL_INTERVAL, zygotes),
+            WatchAction::FallbackToPtrace {
+                pids: BTreeSet::from([1349]),
             }
         );
     }
