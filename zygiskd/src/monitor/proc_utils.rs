@@ -153,6 +153,19 @@ pub fn get_process_state(pid: i32) -> char {
     read_proc_status(pid).map_or('\0', |s| s.state)
 }
 
+/// Reads a process start time in clock ticks since boot (`/proc/<pid>/stat` field 22).
+///
+/// Used to tell a Zygote that already existed before this monitor started (hot install, late
+/// load: only a live attach can reach it) from one that `init` spawned while the monitor was
+/// bootstrapping (a missed pre-exec event that must keep the ptrace fallback available).
+pub fn process_start_ticks(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` may contain spaces and parentheses, so count fields from the last ')'.
+    let tail = stat.rsplit_once(')')?.1;
+    // Field 3 (`state`) is the first token after `comm`, which makes field 22 index 19.
+    tail.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// Iterates numeric PIDs currently visible in `/proc`.
 pub fn iter_proc_pids() -> Vec<i32> {
     let Ok(dir) = fs::read_dir("/proc") else {
