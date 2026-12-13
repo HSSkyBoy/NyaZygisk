@@ -78,7 +78,11 @@ void send_seccomp_event_if_needed() {
     };
 
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) {
-        PLOGE("seccomp: prctl(PR_SET_SECCOMP)");
+        if (errno == EINVAL) {
+            LOGV("seccomp: PR_SET_SECCOMP(SECCOMP_MODE_FILTER) unsupported (Linux < 3.5); skipping");
+        } else {
+            PLOGE("seccomp: prctl(PR_SET_SECCOMP)");
+        }
         return;
     }
 

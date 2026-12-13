@@ -1,3 +1,6 @@
+#ifndef _LARGEFILE64_SOURCE
+#define _LARGEFILE64_SOURCE
+#endif
 #include "utils.hpp"
 
 #include <dirent.h>
@@ -20,11 +23,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -83,20 +88,197 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
     return info;
 }
 
+namespace {
+
+std::atomic<bool> g_process_vm_unsupported{false};
+
+ssize_t read_proc_mem(int pid, uintptr_t remote_addr, void *buf, size_t len) {
+    if (len == 0) return 0;
+    constexpr uintptr_t kMaxOff = static_cast<uintptr_t>(std::numeric_limits<off64_t>::max());
+    if (remote_addr > kMaxOff || len > kMaxOff - remote_addr) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    auto *out = static_cast<uint8_t *>(buf);
+    size_t total = 0;
+    int saved_errno = 0;
+    while (total < len) {
+        const off64_t off = static_cast<off64_t>(remote_addr + total);
+        ssize_t n = pread64(fd, out + total, len - total, off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            saved_errno = errno;
+            break;
+        }
+        if (n == 0) {
+            saved_errno = EIO;
+            break;
+        }
+        total += static_cast<size_t>(n);
+    }
+
+    close(fd);
+    if (total > 0) return static_cast<ssize_t>(total);
+    errno = saved_errno != 0 ? saved_errno : EIO;
+    return -1;
+}
+
+ssize_t write_proc_mem(int pid, uintptr_t remote_addr, const void *buf, size_t len) {
+    if (len == 0) return 0;
+    constexpr uintptr_t kMaxOff = static_cast<uintptr_t>(std::numeric_limits<off64_t>::max());
+    if (remote_addr > kMaxOff || len > kMaxOff - remote_addr) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    const auto *in = static_cast<const uint8_t *>(buf);
+    size_t total = 0;
+    int saved_errno = 0;
+    while (total < len) {
+        const off64_t off = static_cast<off64_t>(remote_addr + total);
+        ssize_t n = pwrite64(fd, in + total, len - total, off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            saved_errno = errno;
+            break;
+        }
+        if (n == 0) {
+            saved_errno = EIO;
+            break;
+        }
+        total += static_cast<size_t>(n);
+    }
+
+    close(fd);
+    if (total > 0) return static_cast<ssize_t>(total);
+    errno = saved_errno != 0 ? saved_errno : EIO;
+    return -1;
+}
+
+ssize_t read_proc_ptrace(int pid, uintptr_t remote_addr, void *buf, size_t len) {
+    if (len == 0) return 0;
+    constexpr size_t kWordSize = sizeof(long);
+    auto *out = static_cast<uint8_t *>(buf);
+    size_t total = 0;
+    int saved_errno = 0;
+
+    while (total < len) {
+        const uintptr_t cur = remote_addr + total;
+        const size_t offset = static_cast<size_t>(cur & (kWordSize - 1));
+        const uintptr_t aligned = cur & ~(static_cast<uintptr_t>(kWordSize - 1));
+
+        errno = 0;
+        const long word = ptrace(PTRACE_PEEKDATA, pid, reinterpret_cast<void *>(aligned), nullptr);
+        if (word == -1 && errno != 0) {
+            saved_errno = errno;
+            break;
+        }
+
+        const size_t avail = kWordSize - offset;
+        const size_t chunk = std::min(avail, len - total);
+        uint8_t word_bytes[kWordSize];
+        memcpy(word_bytes, &word, kWordSize);
+        memcpy(out + total, word_bytes + offset, chunk);
+        total += chunk;
+    }
+
+    if (total > 0) return static_cast<ssize_t>(total);
+    errno = saved_errno != 0 ? saved_errno : EIO;
+    return -1;
+}
+
+ssize_t write_proc_ptrace(int pid, uintptr_t remote_addr, const void *buf, size_t len) {
+    if (len == 0) return 0;
+    constexpr size_t kWordSize = sizeof(long);
+    const auto *in = static_cast<const uint8_t *>(buf);
+    size_t total = 0;
+    int saved_errno = 0;
+
+    while (total < len) {
+        const uintptr_t cur = remote_addr + total;
+        const size_t offset = static_cast<size_t>(cur & (kWordSize - 1));
+        const uintptr_t aligned = cur & ~(static_cast<uintptr_t>(kWordSize - 1));
+        const size_t avail = kWordSize - offset;
+        const size_t chunk = std::min(avail, len - total);
+
+        uint8_t word_bytes[kWordSize]{};
+        if (offset != 0 || chunk < kWordSize) {
+            errno = 0;
+            const long existing =
+                ptrace(PTRACE_PEEKDATA, pid, reinterpret_cast<void *>(aligned), nullptr);
+            if (existing == -1 && errno != 0) {
+                saved_errno = errno;
+                break;
+            }
+            memcpy(word_bytes, &existing, kWordSize);
+        }
+
+        memcpy(word_bytes + offset, in + total, chunk);
+        long word = 0;
+        memcpy(&word, word_bytes, kWordSize);
+        if (ptrace(PTRACE_POKEDATA, pid, reinterpret_cast<void *>(aligned),
+                   reinterpret_cast<void *>(static_cast<uintptr_t>(word))) == -1) {
+            saved_errno = errno;
+            break;
+        }
+        total += chunk;
+    }
+
+    if (total > 0) return static_cast<ssize_t>(total);
+    errno = saved_errno != 0 ? saved_errno : EIO;
+    return -1;
+}
+
+}  // namespace
+
 /**
- * @brief Writes data to another process's memory using process_vm_writev.
+ * @brief Writes data to another process's memory using process_vm_writev,
+ * falling back to /proc/<pid>/mem and PTRACE_POKEDATA when process_vm_writev returns ENOSYS.
  * @return The number of bytes written, or -1 on error.
  */
 ssize_t write_proc(int pid, uintptr_t remote_addr, const void *buf, size_t len) {
-    // The iovec struct's iov_base is a non-const void*, so we must cast away constness.
-    // This is safe as process_vm_writev treats the local iovec as a source.
-    struct iovec local{.iov_base = const_cast<void *>(buf), .iov_len = len};
-    struct iovec remote{.iov_base = (void *) remote_addr, .iov_len = len};
+    if (len == 0) return 0;
 
-    ssize_t bytes_written = process_vm_writev(pid, &local, 1, &remote, 1, 0);
+    ssize_t bytes_written = -1;
+    if (!g_process_vm_unsupported.load(std::memory_order_relaxed)) {
+        // The iovec struct's iov_base is a non-const void*, so we must cast away constness.
+        // This is safe as process_vm_writev treats the local iovec as a source.
+        struct iovec local{.iov_base = const_cast<void *>(buf), .iov_len = len};
+        struct iovec remote{.iov_base = (void *) remote_addr, .iov_len = len};
+        bytes_written = process_vm_writev(pid, &local, 1, &remote, 1, 0);
+        if (bytes_written >= 0) {
+            if (static_cast<size_t>(bytes_written) != len) {
+                LOGW("not fully written to 0x%" PRIxPTR ": wrote %zd, expected %zu", remote_addr,
+                     bytes_written, len);
+            }
+            return bytes_written;
+        }
+        if (errno != ENOSYS) {
+            PLOGE("process_vm_writev to addr 0x%" PRIxPTR, remote_addr);
+            return -1;
+        }
+        if (!g_process_vm_unsupported.exchange(true, std::memory_order_relaxed)) {
+            LOGW("process_vm_writev unsupported (ENOSYS); falling back to /proc/<pid>/mem and ptrace");
+        }
+    }
 
+    bytes_written = write_proc_mem(pid, remote_addr, buf, len);
     if (bytes_written == -1) {
-        PLOGE("process_vm_writev to addr 0x%" PRIxPTR, remote_addr);
+        bytes_written = write_proc_ptrace(pid, remote_addr, buf, len);
+    }
+    if (bytes_written == -1) {
+        PLOGE("write_proc fallback to addr 0x%" PRIxPTR, remote_addr);
     } else if (static_cast<size_t>(bytes_written) != len) {
         LOGW("not fully written to 0x%" PRIxPTR ": wrote %zd, expected %zu", remote_addr,
              bytes_written, len);
@@ -105,20 +287,43 @@ ssize_t write_proc(int pid, uintptr_t remote_addr, const void *buf, size_t len) 
 }
 
 /**
- * @brief Reads data from another process's memory using process_vm_readv.
+ * @brief Reads data from another process's memory using process_vm_readv,
+ * falling back to /proc/<pid>/mem and PTRACE_PEEKDATA when process_vm_readv returns ENOSYS.
  * @return The number of bytes read, or -1 on error.
  */
 ssize_t read_proc(int pid, uintptr_t remote_addr, void *buf, size_t len) {
-    struct iovec local{.iov_base = buf, .iov_len = len};
-    struct iovec remote{.iov_base = (void *) remote_addr, .iov_len = len};
+    if (len == 0) return 0;
 
-    ssize_t bytes_read = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+    ssize_t bytes_read = -1;
+    if (!g_process_vm_unsupported.load(std::memory_order_relaxed)) {
+        struct iovec local{.iov_base = buf, .iov_len = len};
+        struct iovec remote{.iov_base = (void *) remote_addr, .iov_len = len};
+        bytes_read = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+        if (bytes_read >= 0) {
+            if (static_cast<size_t>(bytes_read) != len) {
+                LOGW("not fully read from 0x%" PRIxPTR ": read %zd, expected %zu", remote_addr,
+                     bytes_read, len);
+            }
+            return bytes_read;
+        }
+        if (errno != ENOSYS) {
+            PLOGE("process_vm_readv from addr 0x%" PRIxPTR, remote_addr);
+            return -1;
+        }
+        if (!g_process_vm_unsupported.exchange(true, std::memory_order_relaxed)) {
+            LOGW("process_vm_readv unsupported (ENOSYS); falling back to /proc/<pid>/mem and ptrace");
+        }
+    }
 
+    bytes_read = read_proc_mem(pid, remote_addr, buf, len);
     if (bytes_read == -1) {
-        PLOGE("process_vm_readv from addr 0x%" PRIxPTR, remote_addr);
+        bytes_read = read_proc_ptrace(pid, remote_addr, buf, len);
+    }
+    if (bytes_read == -1) {
+        PLOGE("read_proc fallback from addr 0x%" PRIxPTR, remote_addr);
     } else if (static_cast<size_t>(bytes_read) != len) {
-        LOGW("not fully read from 0x%" PRIxPTR ": read %zd, expected %zu", remote_addr, bytes_read,
-             len);
+        LOGW("not fully read from 0x%" PRIxPTR ": read %zd, expected %zu", remote_addr,
+             bytes_read, len);
     }
     return bytes_read;
 }

@@ -71,6 +71,27 @@ int main() {
         return 2;
     }
 
+    // Fallback module mapping (pre-3.17 kernels without memfd_create): an unlinked
+    // temporary file whose /proc/self/maps path matches kZygiskModuleFallbackMapsPrefix.
+    char fb_path[128];
+    snprintf(fb_path, sizeof(fb_path), "/tmp/runtime-ext.%d.0", getpid());
+    int fb_fd = open(fb_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fb_fd < 0) {
+        snprintf(fb_path, sizeof(fb_path), "/data/local/tmp/runtime-ext.%d.0", getpid());
+        fb_fd = open(fb_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    }
+    if (fb_fd < 0 || unlink(fb_path) != 0 || ftruncate(fb_fd, pg) != 0) {
+        if (fb_fd >= 0) close(fb_fd);
+        printf("fallback file setup failed\n");
+        return 2;
+    }
+    void* fallback_map = mmap(nullptr, pg, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE, fb_fd, 0);
+    close(fb_fd);
+    if (fallback_map == MAP_FAILED) {
+        printf("fallback mmap failed\n");
+        return 2;
+    }
+
     // "Someone else's subsystem": an unrelated anonymous RWX mapping and a real
     // ART-shaped "/memfd:jit-cache" RWX mapping that must both be left alone.
     void* other_map = mmap(nullptr, pg, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -93,22 +114,26 @@ int main() {
         return 2;
     }
 
-    printf("module_map=%p other_map=%p jit_map=%p (before: prot=0x%x / 0x%x / 0x%x)\n",
-           module_map, other_map, jit_map,
+    printf("module_map=%p fallback_map=%p other_map=%p jit_map=%p (before: prot=0x%x / 0x%x / 0x%x / 0x%x)\n",
+           module_map, fallback_map, other_map, jit_map,
            CurrentProt(reinterpret_cast<uintptr_t>(module_map)),
+           CurrentProt(reinterpret_cast<uintptr_t>(fallback_map)),
            CurrentProt(reinterpret_cast<uintptr_t>(other_map)),
            CurrentProt(reinterpret_cast<uintptr_t>(jit_map)));
 
     spoof_module_maps(/*clear_write_permission=*/true);
 
     int module_prot = CurrentProt(reinterpret_cast<uintptr_t>(module_map));
+    int fallback_prot = CurrentProt(reinterpret_cast<uintptr_t>(fallback_map));
     int other_prot = CurrentProt(reinterpret_cast<uintptr_t>(other_map));
     int jit_prot = CurrentProt(reinterpret_cast<uintptr_t>(jit_map));
-    printf("after: module_prot=0x%x other_prot=0x%x jit_prot=0x%x\n",
-           module_prot, other_prot, jit_prot);
+    printf("after: module_prot=0x%x fallback_prot=0x%x other_prot=0x%x jit_prot=0x%x\n",
+           module_prot, fallback_prot, other_prot, jit_prot);
 
     Check("our module's RWX mapping had its write bit cleared",
           module_prot == (PROT_READ | PROT_EXEC));
+    Check("our module's unlinked fallback RWX mapping had its write bit cleared",
+          fallback_prot == (PROT_READ | PROT_EXEC));
     Check("the unrelated subsystem's RWX mapping was left untouched",
           other_prot == (PROT_READ | PROT_WRITE | PROT_EXEC));
     Check("ART's /memfd:jit-cache RWX mapping was left untouched",

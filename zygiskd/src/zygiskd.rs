@@ -21,16 +21,17 @@ use passfd::FdPassingExt;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::Error;
+use std::io::{Error, ErrorKind, Write};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
-        atomic::{fence, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering, fence},
         mpsc, Arc, Mutex, OnceLock, RwLock,
     },
     thread,
@@ -135,6 +136,8 @@ static DAEMON_LOCK: OnceLock<fs::File> = OnceLock::new();
 static CONTROLLER_SOCKET: OnceLock<String> = OnceLock::new();
 static DAEMON_SOCKET_PATH: OnceLock<String> = OnceLock::new();
 static SHARED_MEMORY: OnceLock<SharedShm> = OnceLock::new();
+static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+static FALLBACK_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct SharedShm {
     _rw_fd: OwnedFd,
@@ -456,7 +459,12 @@ fn initialize_globals(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
             lp_select!("/cp32.sock", "/cp64.sock")
         ))
         .unwrap();
-    initialize_shared_memory()?;
+    if let Err(e) = initialize_shared_memory() {
+        warn!(
+            "Failed to initialize shared memory cache (falling back to RPC): {:#}",
+            e
+        );
+    }
     Ok(())
 }
 
@@ -606,7 +614,7 @@ fn load_modules() -> Result<Vec<Module>> {
                 });
             }
             Err(e) => {
-                warn!("Failed to create memfd for `{}`: {}", name, e);
+                warn!("Failed to create library fd for `{}`: {}", name, e);
             }
         };
     }
@@ -614,31 +622,155 @@ fn load_modules() -> Result<Vec<Module>> {
     Ok(modules)
 }
 
-/// Creates a sealed, read-only memfd containing the module's shared library.
-/// This is a security measure to prevent the library from being tampered with after loading.
-fn create_library_fd(so_path: &Path, memfd_name: &str) -> Result<OwnedFd> {
-    let opts = memfd::MemfdOptions::default().allow_sealing(true);
-    let memfd = opts.create(memfd_name)?;
+fn is_memfd_fallback_error(err: &Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL))
+        || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+        || err.raw_os_error() == Some(libc::ENOTSUP)
+}
 
-    // Copy the library content into the memfd.
-    let file = fs::File::open(so_path)?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut writer = memfd.as_file();
-    std::io::copy(&mut reader, &mut writer)?;
+fn try_create_memfd(name: &str) -> std::result::Result<(memfd::Memfd, bool), Error> {
+    if MEMFD_UNSUPPORTED.load(Ordering::Relaxed) {
+        return Err(Error::from_raw_os_error(libc::ENOSYS));
+    }
+    match memfd::MemfdOptions::default().allow_sealing(true).create(name) {
+        Ok(m) => Ok((m, true)),
+        Err(memfd::Error::Create(e)) if e.raw_os_error() == Some(libc::EINVAL) => {
+            match memfd::MemfdOptions::default().allow_sealing(false).create(name) {
+                Ok(m) => Ok((m, false)),
+                Err(memfd::Error::Create(e2)) => {
+                    if e2.raw_os_error() == Some(libc::ENOSYS)
+                        && !MEMFD_UNSUPPORTED.swap(true, Ordering::Relaxed)
+                    {
+                        warn!(
+                            "memfd_create unsupported by kernel (ENOSYS); falling back to unlinked files in TMP_PATH"
+                        );
+                    }
+                    Err(e2)
+                }
+                Err(other) => Err(Error::other(other)),
+            }
+        }
+        Err(memfd::Error::Create(e)) => {
+            if e.raw_os_error() == Some(libc::ENOSYS)
+                && !MEMFD_UNSUPPORTED.swap(true, Ordering::Relaxed)
+            {
+                warn!(
+                    "memfd_create unsupported by kernel (ENOSYS); falling back to unlinked files in TMP_PATH"
+                );
+            }
+            Err(e)
+        }
+        Err(other) => Err(Error::other(other)),
+    }
+}
 
-    // Apply seals to make the memfd immutable.
-    let mut seals = memfd::SealsHashSet::new();
-    seals.insert(memfd::FileSeal::SealShrink);
-    seals.insert(memfd::FileSeal::SealGrow);
-    seals.insert(memfd::FileSeal::SealWrite);
-    seals.insert(memfd::FileSeal::SealSeal);
+struct UnlinkOnDrop(PathBuf);
 
-    if let Err(e) = memfd.add_seals(&seals) {
-        // Ignore errors for the sake of compatibility
-        warn!("Failed to add seals : {}", e);
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn create_unlinked_backing_files(
+    dir: &Path,
+    name: &str,
+    populate: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<(fs::File, fs::File)> {
+    for _attempt in 0..16 {
+        let seq = FALLBACK_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{}.{}.{}", name, std::process::id(), seq));
+        let mut rw_file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to create memfd fallback file {}", path.display())
+                });
+            }
+        };
+        let _unlink = UnlinkOnDrop(path.clone());
+        rw_file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        set_system_file_xattr(&path);
+        populate(&mut rw_file)?;
+        rw_file.flush()?;
+        let ro_file = fs::File::open(&path).with_context(|| {
+            format!(
+                "Failed to open read-only handle for fallback file {}",
+                path.display()
+            )
+        })?;
+        return Ok((rw_file, ro_file));
+    }
+    bail!(
+        "Failed to create unique unlinked fallback file in {} for `{}`",
+        dir.display(),
+        name
+    );
+}
+
+fn create_library_fd_in(
+    so_path: &Path,
+    memfd_name: &str,
+    fallback_dir: Option<&Path>,
+    allow_memfd: bool,
+) -> Result<OwnedFd> {
+    if allow_memfd {
+        match try_create_memfd(memfd_name) {
+            Ok((memfd, sealing_allowed)) => {
+                // Copy the library content into the memfd.
+                let file = fs::File::open(so_path)?;
+                let mut reader = std::io::BufReader::new(file);
+                let mut writer = memfd.as_file();
+                std::io::copy(&mut reader, &mut writer)?;
+
+                if sealing_allowed {
+                    // Apply seals to make the memfd immutable.
+                    let mut seals = memfd::SealsHashSet::new();
+                    seals.insert(memfd::FileSeal::SealShrink);
+                    seals.insert(memfd::FileSeal::SealGrow);
+                    seals.insert(memfd::FileSeal::SealWrite);
+                    seals.insert(memfd::FileSeal::SealSeal);
+
+                    if let Err(e) = memfd.add_seals(&seals) {
+                        // Ignore errors for the sake of compatibility
+                        warn!("Failed to add seals : {}", e);
+                    }
+                }
+
+                return Ok(OwnedFd::from(memfd.into_file()));
+            }
+            Err(e) if is_memfd_fallback_error(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
 
-    Ok(OwnedFd::from(memfd.into_file()))
+    let dir = fallback_dir
+        .ok_or_else(|| anyhow::anyhow!("TMP_PATH not initialized for memfd fallback"))?;
+    let (_rw_file, ro_file) = create_unlinked_backing_files(dir, memfd_name, |writer| {
+        let file = fs::File::open(so_path)?;
+        let mut reader = std::io::BufReader::new(file);
+        std::io::copy(&mut reader, writer)?;
+        Ok(())
+    })?;
+    Ok(OwnedFd::from(ro_file))
+}
+
+/// Creates a sealed, read-only memfd (or unlinked fallback file on pre-3.17 kernels)
+/// containing the module's shared library.
+fn create_library_fd(so_path: &Path, memfd_name: &str) -> Result<OwnedFd> {
+    create_library_fd_in(
+        so_path,
+        memfd_name,
+        TMP_PATH.get().map(Path::new),
+        true,
+    )
 }
 
 /// Creates and binds the main daemon Unix socket.
@@ -1234,7 +1366,7 @@ fn set_system_file_xattr(path: &Path) {
         if err.raw_os_error() != Some(libc::ENOTSUP)
             && err.raw_os_error() != Some(libc::EOPNOTSUPP)
         {
-            warn!("ZN: lsetxattr {} failed: {}", path.display(), err);
+            warn!("lsetxattr {} failed: {}", path.display(), err);
         }
     }
 }
@@ -1415,55 +1547,86 @@ fn handle_get_shared_memory_fd(stream: &mut UnixStream) -> Result<()> {
     Ok(())
 }
 
-fn initialize_shared_memory() -> Result<()> {
-    let size = size_of::<constants::ShmLayout>();
-    let memfd = memfd::MemfdOptions::default()
-        .allow_sealing(true)
-        .create(SHM_MEMFD_NAME)?;
-
-    {
-        let file = memfd.as_file();
-        file.set_len(size as u64)?;
-    }
-
-    let owned_fd = OwnedFd::from(memfd.into_file());
+fn map_shared_memory_rw(fd: RawFd, size: usize) -> Result<*mut libc::c_void> {
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
             size,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
-            owned_fd.as_raw_fd(),
+            fd,
             0,
         )
     };
     if ptr == libc::MAP_FAILED {
-        bail!(
-            "mmap shared memory failed: {}",
-            Error::last_os_error()
-        );
+        bail!("mmap shared memory failed: {}", Error::last_os_error());
     }
+    Ok(ptr)
+}
 
-    // Apply F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL after our own
-    // writable mapping is established, and hand out a read-only fd opened via /proc/self/fd
-    // so clients can never map or write to the shared memory memfd even on kernels without
-    // F_SEAL_FUTURE_WRITE.
-    const F_SEAL_FUTURE_WRITE: libc::c_int = 0x0010;
-    let seals_with_future =
-        libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | F_SEAL_FUTURE_WRITE | libc::F_SEAL_SEAL;
-    if unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_ADD_SEALS, seals_with_future) } != 0 {
-        let basic_seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        if unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_ADD_SEALS, basic_seals) } != 0 {
-            warn!(
-                "Failed to add seals to shared memory memfd: {}",
-                Error::last_os_error()
-            );
+fn create_shared_memory_in(fallback_dir: Option<&Path>, allow_memfd: bool) -> Result<SharedShm> {
+    let size = size_of::<constants::ShmLayout>();
+    let memfd_res = if allow_memfd {
+        match try_create_memfd(SHM_MEMFD_NAME) {
+            Ok((memfd, sealing_allowed)) => Some((memfd, sealing_allowed)),
+            Err(e) if is_memfd_fallback_error(&e) => None,
+            Err(e) => return Err(e.into()),
         }
-    }
+    } else {
+        None
+    };
 
-    let ro_fd = fs::File::open(format!("/proc/self/fd/{}", owned_fd.as_raw_fd()))
-        .map(OwnedFd::from)
-        .context("Failed to open read-only handle for shared memory")?;
+    let (rw_fd, ro_fd, ptr) = if let Some((memfd, sealing_allowed)) = memfd_res {
+        {
+            let file = memfd.as_file();
+            file.set_len(size as u64)?;
+        }
+
+        let rw_fd = OwnedFd::from(memfd.into_file());
+        let ptr = map_shared_memory_rw(rw_fd.as_raw_fd(), size)?;
+
+        if sealing_allowed {
+            // Apply F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL after our own
+            // writable mapping is established, and hand out a read-only fd opened via /proc/self/fd
+            // so clients can never map or write to the shared memory memfd even on kernels without
+            // F_SEAL_FUTURE_WRITE.
+            const F_SEAL_FUTURE_WRITE: libc::c_int = 0x0010;
+            let seals_with_future =
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | F_SEAL_FUTURE_WRITE | libc::F_SEAL_SEAL;
+            if unsafe { libc::fcntl(rw_fd.as_raw_fd(), libc::F_ADD_SEALS, seals_with_future) } != 0
+            {
+                let basic_seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+                if unsafe { libc::fcntl(rw_fd.as_raw_fd(), libc::F_ADD_SEALS, basic_seals) } != 0 {
+                    warn!(
+                        "Failed to add seals to shared memory memfd: {}",
+                        Error::last_os_error()
+                    );
+                }
+            }
+        }
+
+        let ro_fd = match fs::File::open(format!("/proc/self/fd/{}", rw_fd.as_raw_fd())) {
+            Ok(f) => OwnedFd::from(f),
+            Err(e) => {
+                unsafe {
+                    libc::munmap(ptr, size);
+                }
+                return Err(e).context("Failed to open read-only handle for shared memory");
+            }
+        };
+        (rw_fd, ro_fd, ptr)
+    } else {
+        let dir = fallback_dir
+            .ok_or_else(|| anyhow::anyhow!("TMP_PATH not initialized for shared memory fallback"))?;
+        let (rw_file, ro_file) = create_unlinked_backing_files(dir, SHM_MEMFD_NAME, |file| {
+            file.set_len(size as u64)?;
+            Ok(())
+        })?;
+        let rw_fd = OwnedFd::from(rw_file);
+        let ro_fd = OwnedFd::from(ro_file);
+        let ptr = map_shared_memory_rw(rw_fd.as_raw_fd(), size)?;
+        (rw_fd, ro_fd, ptr)
+    };
 
     let layout = unsafe { &mut *(ptr as *mut constants::ShmLayout) };
     layout.version.store(0, Ordering::Relaxed);
@@ -1472,21 +1635,20 @@ fn initialize_shared_memory() -> Result<()> {
         entry.flags.store(0, Ordering::Relaxed);
     }
 
-    SHARED_MEMORY
-        .set(SharedShm {
-            _rw_fd: owned_fd,
-            ro_fd,
-            layout: ptr as *mut _,
-            len: size,
-            write_lock: Mutex::new(()),
-        })
-        .map_err(|_| {
-            unsafe {
-                libc::munmap(ptr, size);
-            }
-            anyhow::anyhow!("Shared memory already initialized")
-        })?;
+    Ok(SharedShm {
+        _rw_fd: rw_fd,
+        ro_fd,
+        layout: ptr as *mut _,
+        len: size,
+        write_lock: Mutex::new(()),
+    })
+}
 
+fn initialize_shared_memory() -> Result<()> {
+    let shm = create_shared_memory_in(TMP_PATH.get().map(Path::new), true)?;
+    SHARED_MEMORY
+        .set(shm)
+        .map_err(|_| anyhow::anyhow!("Shared memory already initialized"))?;
     Ok(())
 }
 
@@ -1948,3 +2110,111 @@ mod watcher_tests {
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod memfd_fallback_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn unlinked_library_fallback_is_readable_unlinked_and_readonly() {
+        let base = std::env::temp_dir().join(format!(
+            "nyazygisk_memfd_lib_test_{}",
+            std::process::id()
+        ));
+        let tmp_dir = base.join("work");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let src_so = base.join("module.so");
+        let payload = b"\x7fELFdummy-zygisk-module-payload";
+        fs::write(&src_so, payload).unwrap();
+
+        let fd = create_library_fd_in(&src_so, ZYGISK_MODULE_MEMFD_NAME, Some(&tmp_dir), false)
+            .expect("unlinked fallback library fd should succeed");
+
+        assert_eq!(
+            fs::read_dir(&tmp_dir).unwrap().count(),
+            0,
+            "fallback library file must be unlinked before returning"
+        );
+
+        let write_byte = 0u8;
+        let rc = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                &write_byte as *const u8 as *const libc::c_void,
+                1,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+
+        let mut ro_file = fs::File::from(fd);
+        let mut read_back = Vec::new();
+        ro_file.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back.as_slice(), payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unlinked_shm_fallback_shares_updates_and_denies_client_write() {
+        let base = std::env::temp_dir().join(format!(
+            "nyazygisk_memfd_shm_test_{}",
+            std::process::id()
+        ));
+        let tmp_dir = base.join("work");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let shm = create_shared_memory_in(Some(&tmp_dir), false)
+            .expect("unlinked fallback shared memory should succeed");
+
+        assert_eq!(
+            fs::read_dir(&tmp_dir).unwrap().count(),
+            0,
+            "fallback shared memory file must be unlinked before returning"
+        );
+
+        let rw_layout = shm.layout();
+        rw_layout.entries[0].uid.store(10123, Ordering::Relaxed);
+        rw_layout.entries[0].flags.store(0x55, Ordering::Relaxed);
+        rw_layout.version.store(2, Ordering::Release);
+
+        let ro_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                shm.len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                shm.ro_fd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ro_ptr, libc::MAP_FAILED);
+        let ro_layout = unsafe { &*(ro_ptr as *const constants::ShmLayout) };
+        assert_eq!(ro_layout.version.load(Ordering::Acquire), 2);
+        assert_eq!(ro_layout.entries[0].uid.load(Ordering::Relaxed), 10123);
+        assert_eq!(ro_layout.entries[0].flags.load(Ordering::Relaxed), 0x55);
+        unsafe {
+            libc::munmap(ro_ptr, shm.len);
+        }
+
+        let bad_rw_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                shm.len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                shm.ro_fd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_eq!(bad_rw_ptr, libc::MAP_FAILED);
+        assert_eq!(Error::last_os_error().raw_os_error(), Some(libc::EACCES));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
