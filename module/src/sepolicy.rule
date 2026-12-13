@@ -14,6 +14,13 @@ allow zygote zygote_socket sock_file {read write getattr}
 allow system_server zygote_socket sock_file {read write getattr}
 allow system_server zygote unix_stream_socket connectto
 
+# Android 17 assigns versioned domains to platform apps. HyperOS 4's dex-less
+# apps are spawned by hyos_spawner instead of zygote and connect to the same
+# companion socket as system_server above from their versioned domain. The
+# launcher runs in platform_app_36, and without this rule its connection is
+# denied and the process is never injected.
+allow platform_app_36 zygote unix_stream_socket connectto
+
 allow zygote magisk lnk_file read
 allow zygote unlabeled file {read open}
 allow zygote zygote capability sys_chroot
