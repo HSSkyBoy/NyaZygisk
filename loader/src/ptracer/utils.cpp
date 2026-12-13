@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <cinttypes>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1288,6 +1289,19 @@ bool wait_for_trace(int pid, int *status, int flags) {
         return true;
     }
 }
+
+namespace {
+volatile sig_atomic_t g_ptrace_abort_requested = 0;
+volatile sig_atomic_t g_remote_mutation_active = 0;
+}  // namespace
+
+void request_ptrace_abort() { g_ptrace_abort_requested = 1; }
+
+bool is_ptrace_abort_requested() { return g_ptrace_abort_requested != 0; }
+
+void set_remote_mutation_active(bool active) { g_remote_mutation_active = active ? 1 : 0; }
+
+bool is_remote_mutation_active() { return g_remote_mutation_active != 0; }
 
 std::string parse_status(int status) {
     char head[24];

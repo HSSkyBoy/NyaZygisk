@@ -25,12 +25,15 @@ use crate::monitor::init_bridge::{
 };
 use crate::monitor::proc_utils::{
     get_ppid, get_tracer_pid, has_library_mapped, is_init_agent_enabled, is_zygote_idle,
-    parse_wait_status, resolve_module_dir, spawn_tracer_process, sweep_orphaned_stopped_targets,
+    parse_wait_status, process_start_ticks, resolve_module_dir, spawn_tracer_process,
+    sweep_orphaned_stopped_targets,
 };
 use crate::monitor::ptrace_bus::{
     PtraceBus, block_sigchld_and_open_signalfd, drain_signalfd, seize_init_for_ptrace,
 };
-use crate::monitor::recovery::{MissedZygoteWatch, WatchAction, ZygoteRecovery};
+use crate::monitor::recovery::{
+    MissedZygoteWatch, WatchAction, ZygoteRecovery, classify_bootstrap_zygotes,
+};
 use crate::monitor::status::{MonitorBackendKind, MonitorTracingState, StatusTracker};
 use crate::utils::atomic_write_file;
 use crate::zn_config::{self, ZnTargetRule};
@@ -51,13 +54,25 @@ use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const TOKEN_SIGNAL: u64 = 1;
 const TOKEN_TIMER: u64 = 2;
 const TOKEN_INIT_EVENT: u64 = 3;
 const TOKEN_CTL_SOCK: u64 = 4;
 const TOKEN_PIDFD_BASE: u64 = 1u64 << 32;
+
+/// Budget for the init lifecycle bridge to finish arming before PID 1 is traced instead.
+///
+/// `post-fs-data` keeps init blocked until this monitor publishes its control socket, and
+/// `zygote-start` runs right after that trigger, so a bridge that arms while init is still blocked
+/// can still catch the zygote at its exec. The stage only waits 5s for the control socket and then
+/// lets init continue: a bridge still resolving remote symbols at that point would arm *after*
+/// zygote-start, lose the pre-exec event, and leave every Zygote on that boot uninjected
+/// (`[Monitor: OK, NyaZygisk ...: NO]`, as reported on slower ROMs). 4s keeps the decision inside
+/// that window, so a slow bridge is replaced by the ptrace backend — i.e. the v2.6 behaviour —
+/// instead of arming too late.
+const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(4);
 const TOKEN_PIDFD_MASK: u64 = 0xffff_ffff_0000_0000;
 
 // Unified Linux UAPI `__NR_pidfd_open = 434` across aarch64, arm, x86_64, x86, and riscv64.
@@ -135,6 +150,7 @@ struct AppMonitor {
     missed_watch: MissedZygoteWatch,
     allow_ptrace_recovery: bool,
     bootstrap_started: Option<Instant>,
+    bootstrap_abort_sent: bool,
     resumed_orphan_zygote: bool,
     status_tracker: StatusTracker,
     zn_targets: Vec<ZnTargetRule>,
@@ -272,6 +288,7 @@ impl AppMonitor {
             missed_watch: MissedZygoteWatch::new(),
             allow_ptrace_recovery: false,
             bootstrap_started: None,
+            bootstrap_abort_sent: false,
             resumed_orphan_zygote: false,
             status_tracker,
             zn_targets: Vec::new(),
@@ -459,6 +476,13 @@ impl AppMonitor {
         if !self.publish_ready() {
             self.mark_stopped_on_failure("control socket unavailable");
             return false;
+        }
+        // A Zygote that is already running when the ptrace backend takes over will never pass
+        // through the fork/exec path, so without this it stays bare for the whole boot and the
+        // status keeps reading `Monitor: tracing, NyaZygisk: NO`. Enable the bounded live-attach
+        // recovery for it instead of relying on the (Agent-only) missed-spawn watch.
+        if attempted_agent && !self.abi.recovery_candidates().is_empty() {
+            self.schedule_fallback_recovery();
         }
         true
     }
@@ -770,6 +794,7 @@ impl AppMonitor {
     }
 
     fn finish_bootstrap(&mut self, status: i32) {
+        self.bootstrap_abort_sent = false;
         let elapsed_ms = self
             .bootstrap_started
             .take()
@@ -799,12 +824,24 @@ impl AppMonitor {
             return;
         }
         let existing_zygotes = self.abi.live_zygote_pids();
+        let (preexisting_zygotes, spawned_during_bootstrap) = classify_bootstrap_zygotes(
+            &existing_zygotes,
+            process_start_ticks(std::process::id() as i32),
+            process_start_ticks,
+        );
         log::info!(
-            "init lifecycle bridge installed and PID 1 detached in {}ms (pre-existing zygotes={:?}, resumed_orphan={})",
+            "init lifecycle bridge installed and PID 1 detached in {}ms (pre-existing zygotes={:?}, spawned-during-bootstrap={:?}, resumed_orphan={})",
             elapsed_ms,
-            existing_zygotes,
+            preexisting_zygotes,
+            spawned_during_bootstrap,
             self.resumed_orphan_zygote
         );
+        if !spawned_during_bootstrap.is_empty() {
+            log::warn!(
+                "zygote {:?} spawned while init bridge was arming; attempting bounded live-attach recovery while keeping init bridge active for subsequent spawns",
+                spawned_during_bootstrap
+            );
+        }
         let need_initial_recovery = !existing_zygotes.is_empty()
             || self.resumed_orphan_zygote
             || self.abi.has_pending_injections();
@@ -825,6 +862,37 @@ impl AppMonitor {
         }
     }
 
+    /// Requests a cooperative abort if `init_injector` exceeds `BOOTSTRAP_DEADLINE`.
+    ///
+    /// Sends `SIGTERM` rather than `SIGKILL` so `ptracer` never dies while mutating PID 1's
+    /// registers, stack, or signal mask: if `ptracer` has not started remote mutation yet it
+    /// detaches cleanly and exits so `finish_bootstrap()` falls back to `ptrace`; if remote
+    /// mutation is already underway it finishes restoring PID 1 cleanly and completes.
+    fn enforce_bootstrap_deadline(&mut self) {
+        if self.backend != MonitorBackendKind::Bootstrapping || self.bootstrap_abort_sent {
+            return;
+        }
+        let Some(started) = self.bootstrap_started else {
+            return;
+        };
+        if started.elapsed() < BOOTSTRAP_DEADLINE {
+            return;
+        }
+        let Some(injector) = self.ptrace_bus.init_injector else {
+            return;
+        };
+        self.bootstrap_abort_sent = true;
+        log::warn!(
+            "init bridge bootstrap exceeded {}ms; requesting cooperative SIGTERM abort of injector {}",
+            BOOTSTRAP_DEADLINE.as_millis(),
+            injector
+        );
+        // SAFETY: `injector` is the tracked child created by `spawn_tracer_process` and not yet reaped.
+        unsafe {
+            libc::kill(injector, libc::SIGTERM);
+        }
+    }
+
     fn schedule_fallback_recovery(&mut self) {
         if self.backend == MonitorBackendKind::Ptrace
             && self.tracing_state == MonitorTracingState::Tracing
@@ -842,6 +910,7 @@ impl AppMonitor {
     fn on_timer_ready(&mut self) {
         let mut buf = [0u8; 8];
         while rustix::io::read(&self.timer_fd, &mut buf).is_ok() {}
+        self.enforce_bootstrap_deadline();
         self.ptrace_bus.sweep_candidates(Instant::now());
         self.poll_unwatched_zygote_liveness();
         self.sweep_recovery();
