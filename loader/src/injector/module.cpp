@@ -643,8 +643,13 @@ bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_f
     // directly inside init's mount namespace (or holds non-slave MS_SHARED mounts).
     // Unmounting there would strip root binaries globally; fall back to per-app Clean setns.
     struct stat self_ns{}, init_ns{};
-    if (stat("/proc/self/ns/mnt", &self_ns) == 0 && stat("/proc/1/ns/mnt", &init_ns) == 0 &&
-        self_ns.st_dev == init_ns.st_dev && self_ns.st_ino == init_ns.st_ino) {
+    if (stat("/proc/self/ns/mnt", &self_ns) != 0) {
+        if (errno == ENOENT) {
+            LOGV("abort unmounting zygote: /proc/self/ns/mnt unavailable");
+            return true;
+        }
+    } else if (stat("/proc/1/ns/mnt", &init_ns) == 0 &&
+               self_ns.st_dev == init_ns.st_dev && self_ns.st_ino == init_ns.st_ino) {
         LOGV("abort unmounting zygote: shares mount namespace with init");
         return true;
     }

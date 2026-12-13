@@ -1033,7 +1033,11 @@ static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
 static void arm_seccomp_events(int pid, int options) {
     if (!kernel_keeps_ptrace_message()) return;
     if (ptrace(PTRACE_SETOPTIONS, pid, 0, options | PTRACE_O_TRACESECCOMP) == -1) {
-        PLOGE("set PTRACE_O_TRACESECCOMP on pid %d", pid);
+        if (errno == EINVAL) {
+            LOGV("kernel does not support PTRACE_O_TRACESECCOMP (Linux < 3.5); skipping");
+        } else {
+            PLOGE("set PTRACE_O_TRACESECCOMP on pid %d", pid);
+        }
     }
 }
 
@@ -1071,8 +1075,17 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
 
     int options = process_started ? 0 : PTRACE_O_EXITKILL;
     if (ptrace(PTRACE_SEIZE, pid, 0, options) == -1) {
-        if (seize_errno) *seize_errno = errno;
-        return false;
+        if (options != 0 && errno == EINVAL) {
+            LOGW("PTRACE_SEIZE rejected PTRACE_O_EXITKILL (EINVAL, Linux < 3.8); retrying without it");
+            options = 0;
+            if (ptrace(PTRACE_SEIZE, pid, 0, 0) == -1) {
+                if (seize_errno) *seize_errno = errno;
+                return false;
+            }
+        } else {
+            if (seize_errno) *seize_errno = errno;
+            return false;
+        }
     }
 
     if (process_started) {
@@ -1209,8 +1222,13 @@ static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
 
     if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
         int options = mode == TraceMode::SPAWN ? PTRACE_O_EXITKILL : 0;
-        if (options != 0) {
-            ptrace(PTRACE_SETOPTIONS, pid, 0, options);
+        if (options != 0 && ptrace(PTRACE_SETOPTIONS, pid, 0, options) == -1) {
+            if (errno == EINVAL) {
+                LOGW("PTRACE_SETOPTIONS rejected PTRACE_O_EXITKILL (EINVAL, Linux < 3.8); continuing without it");
+                options = 0;
+            } else {
+                PLOGE("set PTRACE_O_EXITKILL on pid %d", pid);
+            }
         }
         arm_seccomp_events(pid, options);
 
