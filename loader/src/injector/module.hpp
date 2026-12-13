@@ -319,6 +319,14 @@ struct ZygiskContext {
     bool plt_hook_commit();
 
     static bool update_mount_namespace(zygiskd::MountNamespace namespace_type);
+
+    /// Drops remaining root/module bind mounts inside this child's newly unshared namespace.
+    ///
+    /// Because Android only applies `MS_SLAVE | MS_REC` after `unshare(CLONE_NEWNS)` returns,
+    /// this breaks shared mount propagation (`MS_SLAVE | MS_REC` on `/`) before detaching mounts
+    /// that appeared after the `zygote_unmounted_times` budget or aborted the zygote-side pass,
+    /// complementing the cached `Clean` namespace path without affecting zygote or `init`.
+    static bool clean_module_mount_traces();
 };
 
 std::vector<lsplt::MapInfo> scan_map_infos();

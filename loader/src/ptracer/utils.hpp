@@ -98,6 +98,11 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
 
 bool wait_for_trace(int pid, int *status, int flags);
 
+void request_ptrace_abort();
+bool is_ptrace_abort_requested();
+void set_remote_mutation_active(bool active);
+bool is_remote_mutation_active();
+
 std::string parse_status(int status);
 
 #define WPTEVENT(x) (x >> 16)

@@ -238,6 +238,38 @@ impl MissedZygoteWatch {
     }
 }
 
+/// Splits the Zygotes that are already running when the init bridge becomes ready.
+///
+/// A Zygote whose kernel start time is newer than this monitor's own start time appeared while
+/// NyaZygisk was already running, so `libsys_bridge.so` was supposed to report its `exec` and did
+/// not: it is a missed spawn, and the watch must keep the ptrace fallback available for it.
+/// Older Zygotes were running before the monitor existed (hot install, late load, soft reboot) and
+/// can only ever be reached by a live attach.
+///
+/// Returns `(preexisting, missed)`.
+pub fn classify_bootstrap_zygotes<F>(
+    zygotes: &BTreeSet<i32>,
+    monitor_start: Option<u64>,
+    start_of: F,
+) -> (BTreeSet<i32>, BTreeSet<i32>)
+where
+    F: Fn(i32) -> Option<u64>,
+{
+    let mut preexisting = BTreeSet::new();
+    let mut missed = BTreeSet::new();
+    for pid in zygotes.iter().copied() {
+        match (monitor_start, start_of(pid)) {
+            (Some(monitor), Some(zygote)) if zygote > monitor => {
+                missed.insert(pid);
+            }
+            _ => {
+                preexisting.insert(pid);
+            }
+        }
+    }
+    (preexisting, missed)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -439,6 +471,66 @@ mod tests {
             watch.poll(t0 + WATCH_POLL_INTERVAL * 2, BTreeSet::from([777])),
             WatchAction::FallbackToPtrace {
                 pids: BTreeSet::from([777]),
+            }
+        );
+    }
+
+    #[test]
+    fn bootstrap_zygotes_newer_than_the_monitor_are_missed_spawns() {
+        let zygotes = BTreeSet::from([900, 950]);
+        // Monitor started at tick 800: 900 was spawned afterwards (missed), 950 too.
+        let (preexisting, missed) =
+            classify_bootstrap_zygotes(&zygotes, Some(800), |_| Some(900));
+        assert!(preexisting.is_empty());
+        assert_eq!(missed, BTreeSet::from([900, 950]));
+
+        // Zygote older than the monitor (hot install / late load) must stay "preexisting".
+        let (preexisting, missed) =
+            classify_bootstrap_zygotes(&zygotes, Some(1000), |_| Some(900));
+        assert_eq!(preexisting, zygotes);
+        assert!(missed.is_empty());
+
+        // Unknown start times can never be proven to be a missed spawn.
+        let (preexisting, missed) = classify_bootstrap_zygotes(&zygotes, Some(1000), |_| None);
+        assert_eq!(preexisting, zygotes);
+        assert!(missed.is_empty());
+        let (preexisting, missed) = classify_bootstrap_zygotes(&zygotes, None, |_| Some(5));
+        assert_eq!(preexisting, zygotes);
+        assert!(missed.is_empty());
+    }
+
+    #[test]
+    fn bootstrap_zygotes_retry_without_ptrace_escalation_while_new_missed_spawns_escalate() {
+        let t0 = Instant::now();
+        let at_bootstrap = BTreeSet::from([1349]);
+        let (preexisting, during_bootstrap) =
+            classify_bootstrap_zygotes(&at_bootstrap, Some(1200), |_| Some(1349));
+        assert!(preexisting.is_empty());
+        assert_eq!(during_bootstrap, BTreeSet::from([1349]));
+
+        // Recording all bootstrap-observed zygotes allows bounded --recover retries
+        // without forcing permanent ptrace on PID 1 just because bootstrap raced zygote-start.
+        let mut watch = MissedZygoteWatch::new();
+        watch.record_bootstrap_existing(at_bootstrap.clone());
+        assert_eq!(watch.poll(t0, at_bootstrap.clone()), WatchAction::None);
+        assert_eq!(
+            watch.poll(t0 + WATCH_POLL_INTERVAL, at_bootstrap),
+            WatchAction::ScheduleRecovery {
+                pids: BTreeSet::from([1349]),
+            }
+        );
+
+        // A genuinely new unreported zygote spawned after bootstrap still escalates to ptrace.
+        let post_bootstrap = BTreeSet::from([1900]);
+        watch.prune_dead(&post_bootstrap);
+        assert_eq!(
+            watch.poll(t0 + WATCH_POLL_INTERVAL * 2, post_bootstrap.clone()),
+            WatchAction::None
+        );
+        assert_eq!(
+            watch.poll(t0 + WATCH_POLL_INTERVAL * 3, post_bootstrap),
+            WatchAction::FallbackToPtrace {
+                pids: BTreeSet::from([1900]),
             }
         );
     }

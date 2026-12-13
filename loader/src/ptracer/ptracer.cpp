@@ -497,6 +497,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             LOGE("could not find address of dlopen in the target process");
             return false;
         }
+        if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
+            LOGW("abort requested for PID %d before remote dlopen", pid);
+            return false;
+        }
         if (init_bridge_resident && !mapped_bridge_path.empty()) {
             auto remote_resident_path = stack_cleaner.push(regs, mapped_bridge_path.c_str());
             if (remote_resident_path != 0) {
@@ -911,6 +915,17 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
     regs.a0 = 0;
 #endif
 
+    // Before mutating target registers or signal mask, honor any pending cooperative abort.
+    if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
+        LOGW("abort requested before mutating PID %d", pid);
+        return false;
+    }
+
+    struct RemoteMutationGuard {
+        RemoteMutationGuard() { set_remote_mutation_active(true); }
+        ~RemoteMutationGuard() { set_remote_mutation_active(false); }
+    } mutation_guard;
+
     // Defer async signals while executing remote calls so SIGCHLD or ART RT signals
     // do not interrupt dlopen() while holding bionic's g_dl_mutex.
     struct AsyncSigMaskGuard {
@@ -969,9 +984,15 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 #define STOPPED_WITH(sig, event)                                                                   \
     (WIFSTOPPED(status) && WSTOPSIG(status) == (sig) && (status >> 16) == (event))
 
-static bool wait_for_process(int pid, int *status) {
+static bool wait_for_process(int pid, int *status, bool honor_abort = false) {
     while (waitpid(pid, status, __WALL) < 0) {
-        if (errno == EINTR) continue;
+        if (errno == EINTR) {
+            if (honor_abort && is_ptrace_abort_requested()) {
+                LOGW("abort requested while waiting for PID %d", pid);
+                return false;
+            }
+            continue;
+        }
         PLOGE("waitpid on PID %d", pid);
         return false;
     }
@@ -1104,7 +1125,7 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
 
     bool valid_stop = false;
     for (;;) {
-        if (!wait_for_process(pid, &status)) {
+        if (!wait_for_process(pid, &status, mode == TraceMode::INIT_AGENT)) {
             BAIL_AND_DETACH
         }
         valid_stop = process_started
@@ -1141,6 +1162,10 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
                 if (ptrace(PTRACE_DETACH, pid, 0, 0) == 0 && deferred) *deferred = true;
                 return false;
             }
+        }
+        if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
+            LOGW("abort requested before injecting PID %d; detaching cleanly", pid);
+            BAIL_AND_DETACH
         }
         if (mode != TraceMode::INIT_AGENT) {
             arm_seccomp_events(pid, options);

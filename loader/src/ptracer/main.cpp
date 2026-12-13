@@ -30,8 +30,16 @@ namespace {
 
 volatile sig_atomic_t g_traced_pid = 0;
 volatile sig_atomic_t g_traced_running_mode = 0;
+volatile sig_atomic_t g_traced_init_agent = 0;
 
 void handle_interrupt(int /*sig*/) {
+    request_ptrace_abort();
+    // Never PTRACE_DETACH or _exit() directly from a signal handler while targeting PID 1
+    // (INIT_AGENT) or while remote stack/register/sigmask mutation is active; let the main
+    // path reach a safe checkpoint or finish restoring tracee state before detaching cleanly.
+    if (g_traced_init_agent != 0 || is_remote_mutation_active()) {
+        return;
+    }
     if (g_traced_pid > 0) {
         static constexpr char msg[] =
             "\n[!] received interrupt signal, detaching from tracee to prevent crash...\n";
@@ -105,9 +113,15 @@ int handle_trace(int argc, char **argv) {
         (mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER ||
          mode == TraceMode::INIT_AGENT);
     g_traced_running_mode = is_running_target ? 1 : 0;
+    g_traced_init_agent = (mode == TraceMode::INIT_AGENT) ? 1 : 0;
     g_traced_pid = pid;
-    signal(SIGINT, handle_interrupt);
-    signal(SIGTERM, handle_interrupt);
+
+    struct sigaction sa{};
+    sa.sa_handler = handle_interrupt;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // Do not set SA_RESTART so waitpid wakes immediately with EINTR.
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
 
     const char *target = mode == TraceMode::UNKNOWN ? "process" : "zygote";
     if (mode == TraceMode::SPAWN) {
