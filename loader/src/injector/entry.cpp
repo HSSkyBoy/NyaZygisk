@@ -2,6 +2,7 @@
 
 #include "daemon.hpp"
 #include "logging.hpp"
+#include "module.hpp"
 #include "module_loader.hpp"
 #include "system_server.hpp"
 #include "trace.hpp"
@@ -76,6 +77,10 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode) {
         // A zygote caught at its entry point runs these itself on the way up. One that
         // was already running is past that point, so drive them here.
         if (!trigger_zygote_hooks()) return 0;
+        if (g_hook != nullptr && !g_hook->mount_ns_cached &&
+            zygiskd::CacheMountNamespace(getpid())) {
+            g_hook->mount_ns_cached = true;
+        }
         return 1;
     default:
         if (!hook_entry(addr, size)) return 0;

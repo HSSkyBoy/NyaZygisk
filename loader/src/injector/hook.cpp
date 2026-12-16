@@ -150,33 +150,34 @@ DCL_HOOK_FUNC(int, fork) {
 // Unmount stuffs in the process's private mount namespace
 DCL_HOOK_FUNC(static int, unshare, int flags) {
     int saved_errno = errno;
-    bool clean_after_unshare = false;
-    if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE)) {
+    bool fallback_clean_after_unshare = false;
+    if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE) &&
+        !(g_ctx->flags & MOUNT_NS_UPDATED)) {
+        g_ctx->flags |= MOUNT_NS_UPDATED;
         bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
                               (g_ctx->flags & DO_REVERT_UNMOUNT);
         if (!should_unmount && g_hook->zygote_unmounted_times > 0) {
             ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Root);
         }
-        // WARNING: we may miss traces (with low possibility) due to lack of unmounted times.
-        // However, checking via `check_zygote_traces` frequently is unnecessary for most users.
-        bool is_zygote_clean =
-            g_hook->zygote_unmounted_times > 0 && g_hook->zygote_traces.size() == 0;
         if (should_unmount) {
-            if (!is_zygote_clean) {
-                ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+            // Always switch to the daemon's cached Clean namespace BEFORE old_unshare():
+            // 1. zygiskd keeps Clean refreshed on-demand whenever PID 1 gains late root/module
+            //    mounts (e.g. LSPosed dex2oat wrappers or overlays that aborted zygote unmount),
+            //    so relying on zygote's bounded scan rounds is no longer needed.
+            // 2. Performing setns() before old_unshare(CLONE_NEWNS) lets copy_mnt_ns() assign
+            //    fresh, contiguous Mount IDs with zero post-unshare umount2() gaps and without
+            //    ever touching /proc/self/mountinfo in the app child.
+            if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean)) {
+                // Emergency fallback when the daemon's Clean namespace is unavailable:
+                // detach leftover mounts in the child's private namespace after unshare().
+                fallback_clean_after_unshare = true;
             }
-            // The zygote verdict is cached for the whole boot: a module that bind-mounts over a
-            // system file after the scan rounds ran out (LSPosed's dex2oat wrappers over
-            // /apex/com.android.art/bin, or any overlay whose unmount aborted the zygote path)
-            // would otherwise stay visible in DenyList processes. Re-check after the unshare below
-            // so the removal happens in this process' private namespace only.
-            clean_after_unshare = true;
         }
     }
 
     errno = saved_errno;
     const int ret = old_unshare(flags);
-    if (ret == 0 && clean_after_unshare) {
+    if (ret == 0 && fallback_clean_after_unshare) {
         const int post_errno = errno;
         ZygiskContext::clean_module_mount_traces();
         errno = post_errno;

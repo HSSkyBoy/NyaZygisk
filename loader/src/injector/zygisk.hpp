@@ -62,4 +62,5 @@ void send_seccomp_event_if_needed();
 
 bool trigger_zygote_hooks();
 
-std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round);
+std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round,
+                                            const char *proc_target = "self");

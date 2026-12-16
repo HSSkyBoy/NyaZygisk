@@ -1,6 +1,7 @@
 #include "module.hpp"
 
 #include <android/dlext.h>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -548,6 +549,14 @@ void ZygiskContext::app_specialize_pre() {
         flags |= DO_REVERT_UNMOUNT;
     }
 
+    // Plain isolated processes (99000..99999) have no app_data_dir to resolve back to
+    // their owning app's UID, so Magisk, APatch, and exclude_apps cannot match them by
+    // UID. Route unresolved isolated processes down the revert-unmount path so they stay
+    // aligned with webview_zygote and never get switched into the Root mount namespace.
+    if (is_isolated_aid && uid == static_cast<uid_t>(args.app->uid)) {
+        flags |= DO_REVERT_UNMOUNT;
+    }
+
     // User apps picked in the WebUI never load any module. The daemon only ever sets this
     // flag for regular app uids, so system_server and system apps are not affected.
     bool excluded = (info_flags & PROCESS_EXCLUDED) == PROCESS_EXCLUDED;
@@ -586,6 +595,14 @@ void ZygiskContext::nativeSpecializeAppProcess_pre() {
     LOGV("pre specialize [%s]", process);
     g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
     zn::initHookEngine();
+    if (!g_hook->mount_ns_cached) {
+        // Cache from parent zygote rather than self so zygiskd never reads this
+        // app process's /proc/<pid>/mountinfo (which would advance its inode ctime).
+        pid_t ppid = getppid();
+        if (ppid > 1 && zygiskd::CacheMountNamespace(ppid)) {
+            g_hook->mount_ns_cached = true;
+        }
+    }
     // App specialize does not check FD
     flags |= SKIP_CLOSE_LOG_PIPE;
     app_specialize_pre();
@@ -616,9 +633,15 @@ void ZygiskContext::nativeForkSystemServer_pre() {
         }
     }
 
+    if (!g_hook->mount_ns_cached && zygiskd::CacheMountNamespace(getpid())) {
+        g_hook->mount_ns_cached = true;
+    }
+
     fork_pre();
     if (is_child()) {
-        zygiskd::CacheMountNamespace(getpid());
+        if (!g_hook->mount_ns_cached) {
+            zygiskd::CacheMountNamespace(getpid());
+        }
         server_specialize_pre();
     }
     sanitize_fds();
@@ -700,6 +723,10 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
     g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
     flags |= APP_FORK_AND_SPECIALIZE;
 
+    if (!g_hook->mount_ns_cached && zygiskd::CacheMountNamespace(getpid())) {
+        g_hook->mount_ns_cached = true;
+    }
+
     if (g_hook->zygote_unmounted_times < 5 && g_hook->zygote_traces.size() == 0) {
         info_flags = zygiskd::GetProcessFlags(args.app->uid);
 
@@ -776,10 +803,16 @@ bool ZygiskContext::clean_module_mount_traces() {
         // Without a root implementation there is no way to tell module mounts from system ones.
         return false;
     }
+    // Read the per-thread mountinfo entry (/proc/self/task/<tid>/mountinfo) rather than
+    // /proc/self/mountinfo so this emergency fallback never instantiates the tgid-level
+    // procfs inode (leaving /proc/self/mountinfo's ctime untouched, while remaining
+    // compatible with pre-3.17 kernels that lack /proc/thread-self).
+    char proc_target[64];
+    snprintf(proc_target, sizeof(proc_target), "self/task/%ld", static_cast<long>(gettid()));
     // `unshare(CLONE_NEWNS)` clones the mount table while preserving `MS_SHARED` peer groups,
     // and Android only applies `MS_SLAVE | MS_REC` after `unshare()` returns. Break shared
     // propagation first so `umount2(MNT_DETACH)` stays strictly private to this child.
-    auto traces = check_zygote_traces(g_ctx->info_flags, 0);
+    auto traces = check_zygote_traces(g_ctx->info_flags, 0, proc_target);
     if (traces.empty()) return false;
     if (mount(nullptr, "/", nullptr, MS_SLAVE | MS_REC, nullptr) != 0) {
         PLOGE("clean_module_mount_traces: mount(/, MS_SLAVE|MS_REC) failed; aborting unmount");

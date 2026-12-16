@@ -100,7 +100,7 @@ std::vector<Module> ReadModules();
 
 uint32_t GetProcessFlags(uid_t uid);
 
-void CacheMountNamespace(pid_t pid);
+bool CacheMountNamespace(pid_t pid);
 
 int UpdateMountNamespace(MountNamespace type);
 

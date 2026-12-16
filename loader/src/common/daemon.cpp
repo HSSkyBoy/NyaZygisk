@@ -172,20 +172,22 @@ uint32_t GetProcessFlags(uid_t uid) {
     return socket_utils::read_u32(fd);
 }
 
-void CacheMountNamespace(pid_t pid) {
+bool CacheMountNamespace(pid_t pid) {
     UniqueFd fd = Connect(1);
     if (fd == -1) {
         PLOGE("CacheMountNamespace");
-        return;
+        return false;
     }
     if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace) ||
         !socket_utils::write_u32(fd, (uint32_t) pid)) {
         PLOGE("CacheMountNamespace: write request");
-        return;
+        return false;
     }
-    if (socket_utils::read_u8(fd) == 0) {
+    if (socket_utils::read_u8(fd) != 1) {
         LOGW("CacheMountNamespace: daemon failed to cache mount namespaces for pid %d", pid);
+        return false;
     }
+    return true;
 }
 
 // Returns the file descriptor >= 0 on success, or -1 on failure.
