@@ -258,22 +258,25 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     UniqueFd local_lib_fd;
     UniqueFd boot_host_fd;
     UniqueFd boot_remote_fd;
+    std::string zn_proc_path;
+    std::string zn_proc_name;
 
     if (mode == TraceMode::ZN_OTHER) {
-        std::string proc_path = get_program(pid);
+        zn_proc_path = get_program(pid);
         constexpr std::string_view kDeleted = " (deleted)";
-        if (proc_path.size() > kDeleted.size() &&
-            proc_path.compare(proc_path.size() - kDeleted.size(), kDeleted.size(), kDeleted) == 0) {
-            proc_path.resize(proc_path.size() - kDeleted.size());
+        if (zn_proc_path.size() > kDeleted.size() &&
+            zn_proc_path.compare(zn_proc_path.size() - kDeleted.size(), kDeleted.size(), kDeleted) ==
+                0) {
+            zn_proc_path.resize(zn_proc_path.size() - kDeleted.size());
         }
-        const auto slash = proc_path.rfind('/');
-        const std::string proc_name =
-            (slash == std::string::npos) ? proc_path : proc_path.substr(slash + 1);
+        const auto slash = zn_proc_path.rfind('/');
+        zn_proc_name =
+            (slash == std::string::npos) ? zn_proc_path : zn_proc_path.substr(slash + 1);
 
-        zn_plan = zygiskd::GetZnFilePlan(proc_name, proc_path, 5);
+        zn_plan = zygiskd::GetZnFilePlan(zn_proc_name, zn_proc_path, 5);
         if (zn_plan.empty()) {
             LOGI("ZN_OTHER: no matching ZN modules for pid %d (%s), skipping", pid,
-                 proc_path.c_str());
+                 zn_proc_path.c_str());
             if (hooked) *hooked = false;
             return true;
         }
@@ -477,11 +480,26 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             close_remote_fd(remote_boot_fd);
             return false;
         }
+        // Use a non-executable address inside the target main executable as the
+        // return address so bionic resolves the caller to somain's default linker
+        // namespace rather than libc.so's com_android_runtime namespace.
+        void *dlopen_return_addr = find_module_return_addr(map, zn_proc_path);
+        if (dlopen_return_addr == nullptr && !zn_proc_name.empty()) {
+            dlopen_return_addr = find_module_return_addr(map, zn_proc_name);
+        }
+        if (dlopen_return_addr == nullptr) {
+            LOGW("ZN_OTHER: failed to locate return addr in %s, falling back to libc",
+                 zn_proc_path.c_str());
+            dlopen_return_addr = libc_return_addr;
+        } else {
+            LOGV("ZN_OTHER: using target executable return addr %p (%s) for android_dlopen_ext",
+                 dlopen_return_addr, zn_proc_path.c_str());
+        }
         args = {static_cast<long>(remote_lib_name), RTLD_NOW, static_cast<long>(remote_dlext)};
         bool dlopen_ext_ok = false;
         remote_handle =
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
-                        reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlopen_ext_ok);
+                        reinterpret_cast<uintptr_t>(dlopen_return_addr), args, &dlopen_ext_ok);
         if (!dlopen_ext_ok) {
             LOGE("ZN_OTHER: android_dlopen_ext did not return cleanly in pid %d", pid);
             return false;

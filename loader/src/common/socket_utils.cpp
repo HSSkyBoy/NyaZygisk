@@ -197,7 +197,9 @@ bool send_fd(int sockfd, int fd) {
         return false;
     }
 
-    uint8_t dummy = 1;
+    // Match recv_fds() and Rust passfd::send_fd(), both of which frame
+    // SCM_RIGHTS transfers with a 4-byte int dummy payload.
+    int dummy = 1;
     struct iovec iov = {
         .iov_base = &dummy,
         .iov_len = sizeof(dummy),

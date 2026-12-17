@@ -1371,35 +1371,71 @@ fn set_system_file_xattr(path: &Path) {
     }
 }
 
-fn create_staged_library_fd(so_path: &Path, slot_idx: usize) -> Result<OwnedFd> {
-    let tmp = TMP_PATH
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("TMP_PATH not initialized"))?;
-    let dir = PathBuf::from(tmp).join("zn_libs");
-    fs::create_dir_all(&dir)?;
-    if let Ok(c_dir) = CString::new(dir.to_string_lossy().as_bytes()) {
-        unsafe { libc::chmod(c_dir.as_ptr(), 0o555) };
+fn stable_path_hash64(path: &Path) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in path.as_os_str().as_encoded_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    set_system_file_xattr(&dir);
+    hash
+}
+
+fn create_staged_library_fd_in(dir: &Path, so_path: &Path) -> Result<OwnedFd> {
+    fs::create_dir_all(dir)?;
+    if let Ok(c_dir) = CString::new(dir.to_string_lossy().as_bytes()) {
+        // On Android (uid 0), lock the staging dir to 0o555 while still allowing
+        // root to stage new files via CAP_DAC_OVERRIDE; non-root test runs keep 0o755.
+        let mode = if unsafe { libc::geteuid() == 0 } {
+            0o555
+        } else {
+            0o755
+        };
+        unsafe { libc::chmod(c_dir.as_ptr(), mode) };
+    }
+    set_system_file_xattr(dir);
 
     let file_name = so_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("module.so");
-    let dst = dir.join(format!("{}_{}", slot_idx, file_name));
-    let staging = dir.join(format!("{}_{}.new", slot_idx, file_name));
+    let path_hash = stable_path_hash64(so_path);
+    let seq = FALLBACK_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dst = dir.join(format!("{:016x}_{}", path_hash, file_name));
+    let staging = dir.join(format!(
+        ".{:016x}_{}.new.{}.{}",
+        path_hash,
+        file_name,
+        std::process::id(),
+        seq
+    ));
 
-    fs::copy(so_path, &staging)?;
-    if let Ok(c_staging) = CString::new(staging.to_string_lossy().as_bytes()) {
-        unsafe { libc::chmod(c_staging.as_ptr(), 0o644) };
+    let stage_result = (|| -> Result<OwnedFd> {
+        fs::copy(so_path, &staging)?;
+        if let Ok(c_staging) = CString::new(staging.to_string_lossy().as_bytes()) {
+            unsafe { libc::chmod(c_staging.as_ptr(), 0o644) };
+        }
+        set_system_file_xattr(&staging);
+        // Open before rename so concurrent staging for the same module cannot
+        // swap or unlink the inode out from under our handle.
+        let file = fs::File::open(&staging)?;
+        fs::rename(&staging, &dst)?;
+        // Re-apply context after rename for filesystems that evaluate parent rules on link/rename.
+        set_system_file_xattr(&dst);
+        Ok(OwnedFd::from(file))
+    })();
+
+    if stage_result.is_err() {
+        let _ = fs::remove_file(&staging);
     }
-    set_system_file_xattr(&staging);
-    fs::rename(&staging, &dst)?;
-    // Re-apply context after rename for filesystems that evaluate parent rules on link/rename.
-    set_system_file_xattr(&dst);
+    stage_result
+}
 
-    let file = fs::File::open(&dst)?;
-    Ok(OwnedFd::from(file))
+fn create_staged_library_fd(so_path: &Path) -> Result<OwnedFd> {
+    let tmp = TMP_PATH
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("TMP_PATH not initialized"))?;
+    let dir = PathBuf::from(tmp).join("zn_libs");
+    create_staged_library_fd_in(&dir, so_path)
 }
 
 fn scan_zn_modules_for_target(
@@ -1414,7 +1450,6 @@ fn scan_zn_modules_for_target(
         process_path,
     );
     let mut seen_libs = std::collections::HashSet::new();
-    let mut staged_idx = 0usize;
 
     for spec in specs {
         let canonical_lib = spec.canonical_lib;
@@ -1436,9 +1471,7 @@ fn scan_zn_modules_for_target(
         let fd_res = if use_memfd {
             create_library_fd(&canonical_lib, ZN_MODULE_MEMFD_NAME)
         } else {
-            let idx = staged_idx;
-            staged_idx += 1;
-            create_staged_library_fd(&canonical_lib, idx)
+            create_staged_library_fd(&canonical_lib)
         };
 
         match fd_res {
@@ -2213,6 +2246,65 @@ mod memfd_fallback_tests {
         };
         assert_eq!(bad_rw_ptr, libc::MAP_FAILED);
         assert_eq!(Error::last_os_error().raw_os_error(), Some(libc::EACCES));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_staged_library_fd_no_race_or_basename_collision() {
+        let base = std::env::temp_dir().join(format!(
+            "nyazygisk_zn_stage_test_{}",
+            std::process::id()
+        ));
+        let mod_a = base.join("mod_a");
+        let mod_b = base.join("mod_b");
+        let stage_dir = base.join("zn_libs");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::create_dir_all(&mod_b).unwrap();
+
+        let so_a = mod_a.join("libzn.so");
+        let so_b = mod_b.join("libzn.so");
+        let payload_a = b"MODULE_A_ELF_PAYLOAD_11111111";
+        let payload_b = b"MODULE_B_ELF_PAYLOAD_22222222";
+        fs::write(&so_a, payload_a).unwrap();
+        fs::write(&so_b, payload_b).unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let dir = stage_dir.clone();
+            let path = if i % 2 == 0 { so_a.clone() } else { so_b.clone() };
+            let expected: &'static [u8] = if i % 2 == 0 { payload_a } else { payload_b };
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..16 {
+                    let fd = create_staged_library_fd_in(&dir, &path)
+                        .expect("concurrent staging must succeed");
+                    let mut buf = Vec::new();
+                    fs::File::from(fd).read_to_end(&mut buf).unwrap();
+                    assert_eq!(buf.as_slice(), expected);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Only the two stable hashed destination files should remain, with no leaked .new files.
+        let entries: Vec<String> = fs::read_dir(&stage_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "expected exactly two hashed dst files, found: {:?}",
+            entries
+        );
+        assert!(
+            entries.iter().all(|name| !name.contains(".new.")),
+            "staging temp files leaked: {:?}",
+            entries
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

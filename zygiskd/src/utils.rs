@@ -291,13 +291,15 @@ pub fn is_socket_alive(stream: &UnixStream) -> bool {
     }
 }
 
-/// Receives a single file descriptor accompanied by a 1-byte payload via `SCM_RIGHTS`,
-/// setting `FD_CLOEXEC` atomically. Works on both `SOCK_STREAM` and `SOCK_DGRAM` Unix sockets.
+/// Receives a single file descriptor accompanied by a 1..=4 byte payload via `SCM_RIGHTS`,
+/// setting `FD_CLOEXEC` atomically. Works on both `SOCK_STREAM` and `SOCK_DGRAM` Unix sockets,
+/// consuming C++ `socket_utils::send_fd`'s 4-byte `int` frame without leftover bytes while
+/// staying compatible with legacy 1-byte senders.
 pub fn recv_fd_cloexec(sockfd: RawFd) -> std::io::Result<OwnedFd> {
-    let mut dummy: u8 = 0;
+    let mut dummy = [0u8; std::mem::size_of::<libc::c_int>()];
     let mut iov = libc::iovec {
-        iov_base: &mut dummy as *mut u8 as *mut libc::c_void,
-        iov_len: 1,
+        iov_base: dummy.as_mut_ptr() as *mut libc::c_void,
+        iov_len: dummy.len(),
     };
     #[repr(C)]
     union ControlBuf {
@@ -385,4 +387,140 @@ pub fn recv_fd_cloexec(sockfd: RawFd) -> std::io::Result<OwnedFd> {
 unsafe extern "C" {
     fn __system_property_get(name: *const c_char, value: *mut c_char) -> libc::c_int;
     // Other __system_property functions could be declared here if needed.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    fn make_socketpair(sock_type: libc::c_int) -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, sock_type | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair failed: {}", std::io::Error::last_os_error());
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn send_fd_with_payload(sockfd: RawFd, fd: RawFd, payload: &[u8]) {
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        #[repr(C)]
+        union ControlBuf {
+            _align: libc::cmsghdr,
+            buf: [u8; 64],
+        }
+        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+        let mut control = ControlBuf { buf: [0u8; 64] };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = unsafe { control.buf.as_mut_ptr() as *mut libc::c_void };
+        msg.msg_controllen = cmsg_space as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                &fd as *const RawFd as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<RawFd>(),
+            );
+            msg.msg_controllen = (*cmsg).cmsg_len;
+            let sent = libc::sendmsg(sockfd, &msg, libc::MSG_NOSIGNAL);
+            assert_eq!(sent, payload.len() as isize);
+        }
+    }
+
+    fn assert_cloexec(fd: RawFd) {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "received fd must have FD_CLOEXEC");
+    }
+
+    fn make_pipe_with_byte(b: u8) -> OwnedFd {
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (r, mut w) = unsafe {
+            (
+                OwnedFd::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        w.write_all(&[b]).unwrap();
+        r
+    }
+
+    #[test]
+    fn recv_fd_cloexec_stream_4byte_no_desync() {
+        let (tx, rx) = make_socketpair(libc::SOCK_STREAM);
+        let p1 = make_pipe_with_byte(0xA1);
+        let p2 = make_pipe_with_byte(0xB2);
+
+        let dummy4 = 1i32.to_ne_bytes();
+        send_fd_with_payload(tx.as_raw_fd(), p1.as_raw_fd(), &dummy4);
+        let marker = [0x5Au8];
+        assert_eq!(
+            unsafe { libc::write(tx.as_raw_fd(), marker.as_ptr() as *const _, marker.len()) },
+            1
+        );
+        send_fd_with_payload(tx.as_raw_fd(), p2.as_raw_fd(), &dummy4);
+
+        let r1 = recv_fd_cloexec(rx.as_raw_fd()).expect("receive first 4-byte fd");
+        assert_cloexec(r1.as_raw_fd());
+        let mut tag = [0u8; 1];
+        assert_eq!(
+            unsafe { libc::read(rx.as_raw_fd(), tag.as_mut_ptr() as *mut _, 1) },
+            1
+        );
+        assert_eq!(tag[0], 0x5A, "4-byte send_fd must leave no leftover framing bytes");
+
+        let r2 = recv_fd_cloexec(rx.as_raw_fd()).expect("receive second 4-byte fd");
+        assert_cloexec(r2.as_raw_fd());
+
+        let mut b1 = [0u8; 1];
+        let mut b2 = [0u8; 1];
+        std::fs::File::from(r1).read_exact(&mut b1).unwrap();
+        std::fs::File::from(r2).read_exact(&mut b2).unwrap();
+        assert_eq!(b1[0], 0xA1);
+        assert_eq!(b2[0], 0xB2);
+    }
+
+    #[test]
+    fn recv_fd_cloexec_stream_legacy_1byte() {
+        let (tx, rx) = make_socketpair(libc::SOCK_STREAM);
+        let p = make_pipe_with_byte(0xC3);
+        send_fd_with_payload(tx.as_raw_fd(), p.as_raw_fd(), &[1u8]);
+
+        let got = recv_fd_cloexec(rx.as_raw_fd()).expect("receive legacy 1-byte fd");
+        assert_cloexec(got.as_raw_fd());
+        let mut b = [0u8; 1];
+        std::fs::File::from(got).read_exact(&mut b).unwrap();
+        assert_eq!(b[0], 0xC3);
+    }
+
+    #[test]
+    fn recv_fd_cloexec_dgram_1byte_and_4byte() {
+        let (tx, rx) = make_socketpair(libc::SOCK_DGRAM);
+        let p1 = make_pipe_with_byte(0x11);
+        let p2 = make_pipe_with_byte(0x22);
+
+        send_fd_with_payload(tx.as_raw_fd(), p1.as_raw_fd(), &1i32.to_ne_bytes());
+        send_fd_with_payload(tx.as_raw_fd(), p2.as_raw_fd(), &[1u8]);
+
+        let r1 = recv_fd_cloexec(rx.as_raw_fd()).expect("dgram 4-byte fd");
+        let r2 = recv_fd_cloexec(rx.as_raw_fd()).expect("dgram 1-byte fd");
+        assert_cloexec(r1.as_raw_fd());
+        assert_cloexec(r2.as_raw_fd());
+
+        let mut b1 = [0u8; 1];
+        let mut b2 = [0u8; 1];
+        std::fs::File::from(r1).read_exact(&mut b1).unwrap();
+        std::fs::File::from(r2).read_exact(&mut b2).unwrap();
+        assert_eq!(b1[0], 0x11);
+        assert_eq!(b2[0], 0x22);
+    }
 }

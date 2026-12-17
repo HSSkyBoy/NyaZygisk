@@ -137,6 +137,11 @@ int api_connectCompanion(void* handle) {
         // SEPolicy and 0550 workdir DAC), so fail closed without noisy AVC denials.
         if (hyosInChild()) return -1;
     }
+    // TraceMode::ZN_OTHER never calls zygiskd::Init(path), so GetTmpPath() is empty
+    // and direct cp64.sock fallback would attempt to connect to "/cp64.sock".
+    if (zygiskd::GetTmpPath().empty()) {
+        return -1;
+    }
     return zygiskd::ConnectZnCompanion(h->lib_path);
 }
 
