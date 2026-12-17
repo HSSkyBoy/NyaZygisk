@@ -71,7 +71,7 @@ public:
     /**
      * @brief Finds the full name of a symbol that starts with a given prefix.
      */
-    std::string_view findSymbolNameByPrefix(std::string_view prefix);
+    std::string_view findSymbolNameByPrefix(std::string_view prefix) const;
 
     /**
      * @brief Checks if the ELF image was successfully loaded, validated, and parsed.
@@ -82,6 +82,11 @@ public:
      * @brief Gets the full path of the loaded library file.
      */
     const std::string& getLibraryPath() const { return library_path_; }
+
+    /**
+     * @brief Gets the runtime load bias (dlpi_addr) of the loaded library.
+     */
+    uintptr_t getLoadBias() const { return runtime_bias_; }
 
 private:
     void mapFile();

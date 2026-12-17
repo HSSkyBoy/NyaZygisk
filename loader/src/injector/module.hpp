@@ -345,6 +345,7 @@ struct HookContext {
     bool should_spoof_maps = false;
     bool anonymous_memory_enabled = false;
     bool should_unmap = false;
+    bool linker_trace_cleaned = false;
     bool skip_hooking_unloader = false;
     bool unloader_hooked = false;
     bool unloader_attempted = false;

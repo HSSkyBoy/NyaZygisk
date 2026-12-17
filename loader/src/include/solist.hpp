@@ -108,20 +108,25 @@ private:
     };
 };
 
-static SoInfoWrapper *solinker = nullptr;
-static SoInfoWrapper *somain = nullptr;
+struct HeuristicOffsets {
+    size_t base_offset = 0;
+    size_t size_offset = 0;
+    size_t next_offset = 0;
+    size_t constructor_called_offset = 0;
+    size_t realpath_offset = 0;
+    bool realpath_found = false;
+};
 
-static uint64_t *g_module_load_counter = nullptr;
-static uint64_t *g_module_unload_counter = nullptr;
-
-const size_t size_block_range = 1024;
-const size_t size_maximal = 0x100000;
-const size_t size_minimal = 0x100;
-const size_t llvm_suffix_length = 25;
+constexpr size_t size_block_range = 1024;
+constexpr size_t size_maximal = 0x4000000;
+constexpr size_t size_minimal = 0x1000;
 
 bool initialize();
-bool findHeuristicOffsets(std::string linker_name, SoInfoWrapper *vdso);
-bool dropSoPath(const char *target_pathn, bool unload, uintptr_t *out_base = nullptr,
+bool findHeuristicOffsets(const SoInfoWrapper *somain, const SoInfoWrapper *solinker,
+                          const SoInfoWrapper *vdso, std::string_view linker_name,
+                          uintptr_t linker_load_bias, bool need_realpath_offset,
+                          HeuristicOffsets &offsets);
+bool dropSoPath(const char *target_path, bool unload, uintptr_t *out_base = nullptr,
                 size_t *out_size = nullptr);
 
 void dumpSoPath(const char *needle, const char *when);

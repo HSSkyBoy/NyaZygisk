@@ -393,16 +393,25 @@ const ElfW(Sym) * ElfImage::findSymbolByLinearScan(std::string_view symbol_name)
     return nullptr;
 }
 
-std::string_view ElfImage::findSymbolNameByPrefix(std::string_view prefix) {
+std::string_view ElfImage::findSymbolNameByPrefix(std::string_view prefix) const {
     if (!isValid()) return "";
     buildSymbolCache();
+    if (auto it = symbol_cache_.find(prefix); it != symbol_cache_.end()) {
+        return it->first;
+    }
+    std::string_view fallback;
     for (const auto& pair : symbol_cache_) {
         std::string_view symbol_name = pair.first;
-        if (symbol_name.size() >= prefix.size() && symbol_name.substr(0, prefix.size()) == prefix) {
-            return symbol_name;
+        if (symbol_name.size() > prefix.size() && symbol_name.substr(0, prefix.size()) == prefix) {
+            if (symbol_name[prefix.size()] == '.') {
+                return symbol_name;
+            }
+            if (fallback.empty()) {
+                fallback = symbol_name;
+            }
         }
     }
-    return "";
+    return fallback;
 }
 
 bool ElfImage::findLoadedLibraryInfo(std::string_view library_name) {

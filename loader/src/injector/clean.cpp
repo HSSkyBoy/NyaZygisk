@@ -46,16 +46,17 @@ void clean_libc_trace() {
     }
 }
 
-void clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded_modules,
+bool clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded_modules,
                         bool unload_soinfo, uintptr_t *out_base, size_t *out_size) {
     LOGV("cleaning linker trace for path %s", path);
-    Linker::dropSoPath(path, unload_soinfo, out_base, out_size);
+    const bool dropped = Linker::dropSoPath(path, unload_soinfo, out_base, out_size);
 
-    if (unload_soinfo) {
+    if (unload_soinfo && dropped) {
         Linker::resetCounters(loaded_modules, loaded_modules);
     } else {
         Linker::resetCounters(loaded_modules, unloaded_modules);
     }
+    return dropped;
 }
 
 // Reads the trimmed value of the last `key=...` line in config.prop into `out`.

@@ -225,7 +225,12 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
         // Only perform unloading on the main thread
 
         g_hook->restore_plt_hook();
-        if (modloader::HasLoadedImages() || zn::hasResidentState()) {
+        if (!g_hook->linker_trace_cleaned) {
+            // Unmapping libzygisk.so while its soinfo is still linked in the linker's
+            // solist leaves a dangling dlpi_phdr pointer, crashing dl_iterate_phdr callers.
+            LOGW("keep libzygisk.so mapped: solist entry was not dropped");
+            g_hook->should_unmap = false;
+        } else if (modloader::HasLoadedImages() || zn::hasResidentState()) {
             // Surviving custom-linker modules bind dl_iterate_phdr / dladdr / dlsym /
             // dlclose through their GOT to interpose.cpp inside libzygisk.so, and ZN
             // modules / ByteHook trampolines retain function pointers into libzygisk.so.
@@ -604,7 +609,12 @@ bool hook_entry(void *start_addr, size_t block_size) {
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
-    clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true, &reserved_base, &reserved_size);
+    g_hook->linker_trace_cleaned = clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true,
+                                                      &reserved_base, &reserved_size);
+    if (!g_hook->linker_trace_cleaned) {
+        LOGE("failed to drop libzygisk.so from linker solist; keeping mapping to prevent "
+             "dl_iterate_phdr crashes");
+    }
 
     // The ptracer sums only path-matched mappings, missing the anonymous .bss zeromap at
     // the top of the reservation. soinfo::size is the real figure; trust it only when the
