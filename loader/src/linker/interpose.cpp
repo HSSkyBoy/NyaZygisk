@@ -13,9 +13,13 @@ namespace linker {
 namespace {
 
 // ---- dl_iterate_phdr -------------------------------------------------------
-// Report each of our images, then defer to the real implementation for the
-// system-visible ones. Exception unwinding relies on this to find a module's
-// .eh_frame (and PT_GNU_EH_FRAME) via its program headers.
+// Defer to the real implementation first so the main executable (somain) and
+// system libraries appear in standard load order before dynamically loaded
+// modules, matching bionic's solist order. ZN modules commonly locate the host
+// executable's base address (e.g. artd) by taking the first entry whose
+// dlpi_addr != getauxval(AT_BASE); reporting custom-loaded modules first would
+// hand them their own base instead. Exception unwinding and self-lookups still
+// reach our images once the system list returns 0.
 
 struct IterateCtx {
     int (*cb)(dl_phdr_info *, size_t, void *);
@@ -44,15 +48,18 @@ void EmitImage(Image *img, void *arg) {
 }
 
 int MyIteratePhdr(int (*cb)(dl_phdr_info *, size_t, void *), void *data) {
+    if (cb == nullptr) return 0;
+    int r = dl_iterate_phdr(cb, data);
+    if (r != 0) return r;
     IterateCtx ctx{cb, data, 0, false};
     ForEachImage(EmitImage, &ctx);
-    if (ctx.stop) return ctx.result;
-    return dl_iterate_phdr(cb, data);
+    return ctx.result;
 }
 
 // ---- dladdr ----------------------------------------------------------------
 
 int MyDladdr(const void *addr, Dl_info *info) {
+    if (info == nullptr) return 0;
     std::shared_ptr<Image> img = FindImageByAddress(addr);
     if (img == nullptr) return dladdr(addr, info);
 

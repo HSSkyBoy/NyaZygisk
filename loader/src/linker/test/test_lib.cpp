@@ -5,6 +5,9 @@
 // (unwinder inside the module calling our interposed dl_iterate_phdr), weak
 // undefined symbols, and self-identification via dladdr.
 #include <dlfcn.h>
+#include <link.h>
+#include <sys/auxv.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -119,6 +122,63 @@ const char* tl_who_sym() {
         return info.dli_sname;
     }
     return "(none)";
+}
+
+// --- dl_iterate_phdr ordering and self-identification probes ---------------
+// Mirrors the standard ZN module pattern for finding the host executable base:
+// take the first phdr entry whose dlpi_addr != getauxval(AT_BASE).
+uintptr_t tl_iterate_first_non_interp_addr() {
+    struct Ctx {
+        uintptr_t interp_base;
+        uintptr_t found_addr;
+    } ctx{static_cast<uintptr_t>(getauxval(AT_BASE)), 0};
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* data) -> int {
+            auto* c = static_cast<Ctx*>(data);
+            if (static_cast<uintptr_t>(info->dlpi_addr) != c->interp_base) {
+                c->found_addr = static_cast<uintptr_t>(info->dlpi_addr);
+                return 1;
+            }
+            return 0;
+        },
+        &ctx);
+    return ctx.found_addr;
+}
+
+static int FindSelfPhdr(const char** out_name) {
+    struct Ctx {
+        uintptr_t self_addr;
+        int idx;
+        int found_idx;
+        const char* found_name;
+    } ctx{reinterpret_cast<uintptr_t>(&tl_get42), 0, -1, "(none)"};
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* data) -> int {
+            auto* c = static_cast<Ctx*>(data);
+            const int cur = c->idx++;
+            for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+                if (info->dlpi_phdr[i].p_type != PT_LOAD) continue;
+                uintptr_t start = static_cast<uintptr_t>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+                uintptr_t end = start + static_cast<uintptr_t>(info->dlpi_phdr[i].p_memsz);
+                if (c->self_addr >= start && c->self_addr < end) {
+                    c->found_idx = cur;
+                    c->found_name = info->dlpi_name ? info->dlpi_name : "(null)";
+                    return 1;
+                }
+            }
+            return 0;
+        },
+        &ctx);
+    if (out_name) *out_name = ctx.found_name;
+    return ctx.found_idx;
+}
+
+int tl_iterate_self_index() { return FindSelfPhdr(nullptr); }
+
+const char* tl_iterate_self_name() {
+    const char* name = "(none)";
+    FindSelfPhdr(&name);
+    return name;
 }
 
 }  // extern "C"

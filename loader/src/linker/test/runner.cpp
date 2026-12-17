@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -137,8 +138,10 @@ int ExerciseCustom(const char* path, bool anonymous) {
         printf("  cannot open %s\n", path);
         return 1;
     }
+    static constexpr const char* kSyntheticModulePath =
+        "/data/adb/modules/test_mod/zygisk/test_lib.so";
     linker::LoadError err = linker::LoadError::kNone;
-    void* h = linker::Dlopen(fd, "test_lib.so", anonymous, &err);
+    void* h = linker::Dlopen(fd, kSyntheticModulePath, anonymous, &err);
     close(fd);
     if (h == nullptr) {
         printf("  Dlopen failed (err=%d)\n", static_cast<int>(err));
@@ -174,16 +177,49 @@ int ExerciseCustom(const char* path, bool anonymous) {
     auto ifsym = Sym<int (*)()>(h, "tl_ifunc", true);
     Check("dlsym of ifunc resolves to impl", ifsym && ifsym() == 111);
 
+    auto* img = static_cast<linker::Image*>(h);
+
     auto who = Sym<const char* (*)()>(h, "tl_who_am_i", true);
-    Check("dladdr self reports our name", who && strstr(who(), "test_lib.so") != nullptr,
-          who ? who() : "");
+    Check("dladdr self reports exact module path",
+          who && strcmp(who(), kSyntheticModulePath) == 0, who ? who() : "");
     auto whosym = Sym<const char* (*)()>(h, "tl_who_sym", true);
     Check("dladdr reverse-resolves the symbol name",
           whosym && strcmp(whosym(), "tl_get42") == 0, whosym ? whosym() : "");
 
+    // dl_iterate_phdr ordering: system images (including somain) must appear
+    // before custom-loaded modules so ZN modules looking for the host binary
+    // base never grab their own load bias.
+    uintptr_t host_first_addr = 0;
+    {
+        struct HostCtx {
+            uintptr_t interp_base;
+            uintptr_t found;
+        } hctx{static_cast<uintptr_t>(getauxval(AT_BASE)), 0};
+        dl_iterate_phdr(
+            [](dl_phdr_info* info, size_t, void* data) -> int {
+                auto* c = static_cast<HostCtx*>(data);
+                if (static_cast<uintptr_t>(info->dlpi_addr) != c->interp_base) {
+                    c->found = static_cast<uintptr_t>(info->dlpi_addr);
+                    return 1;
+                }
+                return 0;
+            },
+            &hctx);
+        host_first_addr = hctx.found;
+    }
+    auto first_addr = Sym<uintptr_t (*)()>(h, "tl_iterate_first_non_interp_addr", true);
+    Check("dl_iterate_phdr visits host executable before custom module",
+          first_addr && first_addr() == host_first_addr && first_addr() != img->base());
+    auto self_idx = Sym<int (*)()>(h, "tl_iterate_self_index", true);
+    Check("dl_iterate_phdr appends custom module after system objects",
+          self_idx && self_idx() > 0);
+    auto self_name = Sym<const char* (*)()>(h, "tl_iterate_self_name", true);
+    Check("dl_iterate_phdr reports exact module path for custom image",
+          self_name && strcmp(self_name(), kSyntheticModulePath) == 0,
+          self_name ? self_name() : "");
+
     // Maps footprint: anonymous mode must leave no file/memfd name on the
     // module's mapping; file-backed mode shows the fd path.
-    auto* img = static_cast<linker::Image*>(h);
     uintptr_t base = img->map_start();
     uintptr_t limit = base + img->size();
     std::string mpath = MapsPathAt(base);
