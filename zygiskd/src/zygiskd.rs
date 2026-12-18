@@ -261,6 +261,9 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 warn!("CacheMountNamespace: rejecting request from untrusted peer {:?} for pid {}", peer, pid);
                 let _ = stream.write_u8(0);
             } else {
+                // Re-assert unmount ownership before caching mount namespaces in case
+                // late boot stages or manager settings re-enabled KernelSU kernel_umount.
+                root_impl::take_over_umount();
                 // Snapshot `Root` BEFORE `Clean` and reply synchronously once both are cached,
                 // so Zygote can never detach root mounts from its own namespace before `Root`
                 // has been isolated.
@@ -297,6 +300,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 return Ok(());
             }
             info!("Zygote restarted, dropping companions, resetting mount namespaces, and rescanning modules.");
+            root_impl::take_over_umount();
             context.mount_manager.reset();
             // Drop the companions first and unconditionally: they served a framework that
             // no longer exists, and leaving it to the snapshot swap would strand them if
@@ -325,6 +329,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 warn!("SystemServerStarted: rejecting request from untrusted peer {:?}", peer);
                 return Ok(());
             }
+            root_impl::take_over_umount();
             let value = constants::SYSTEM_SERVER_STARTED;
             utils::unix_datagram_sendto(CONTROLLER_SOCKET.get().unwrap(), &value.to_le_bytes())?;
         }

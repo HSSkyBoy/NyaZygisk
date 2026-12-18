@@ -179,7 +179,11 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
     const int ret = old_unshare(flags);
     if (ret == 0 && fallback_clean_after_unshare) {
         const int post_errno = errno;
-        ZygiskContext::clean_module_mount_traces();
+        if (ZygiskContext::clean_module_mount_traces()) {
+            // Re-clone the cleaned mount table so copy_mnt_ns() allocates fresh
+            // contiguous Mount IDs without post-unshare umount2() gaps.
+            (void) old_unshare(CLONE_NEWNS);
+        }
         errno = post_errno;
     }
     return ret;

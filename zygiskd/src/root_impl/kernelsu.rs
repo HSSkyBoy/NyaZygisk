@@ -81,10 +81,12 @@ const KSU_IOCTL_GET_INFO: u32 = 0x80004B02;          // nr=2, dir=R
 const KSU_IOCTL_UID_GRANTED_ROOT: u32 = 0xC0004B08;  // nr=8, dir=RW
 const KSU_IOCTL_UID_SHOULD_UMOUNT: u32 = 0xC0004B09; // nr=9, dir=RW
 const KSU_IOCTL_GET_MANAGER_UID: u32 = 0x80004B0A;   // nr=10, dir=R
+const KSU_IOCTL_GET_FEATURE: u32 = 0xC0004B0D;       // nr=13, dir=RW
 const KSU_IOCTL_SET_FEATURE: u32 = 0x40004B0E;       // nr=14, dir=W
 
 /// KernelSU feature identifier for in-kernel per-app module unmounting.
 const KSU_FEATURE_KERNEL_UMOUNT: u32 = 1;
+const KSU_FEATURE_FLAG_SUPPORTED: u8 = 1 << 0;
 
 /// Data structures for ioctl commands.
 /// The `#[repr(C)]` attribute is critical to ensure that the memory layout of these
@@ -112,6 +114,14 @@ struct KsuUidShouldUmountCmd {
 #[repr(C)]
 struct KsuGetManagerUidCmd {
     uid: u32,
+}
+
+/// Mirrors `struct ksu_get_feature_cmd` from KernelSU's UAPI.
+#[repr(C)]
+struct KsuGetFeatureCmd {
+    feature_id: u32,
+    value: u64,
+    supported: u8,
 }
 
 /// Mirrors `struct ksu_set_feature_cmd` from KernelSU's UAPI.
@@ -294,6 +304,12 @@ pub fn disable_kernel_umount() {
         return;
     };
 
+    if let Ok((value, supported)) = get_feature_ioctl(fd, KSU_FEATURE_KERNEL_UMOUNT) {
+        if (supported & KSU_FEATURE_FLAG_SUPPORTED) == 0 || value == 0 {
+            return;
+        }
+    }
+
     match set_feature_ioctl(fd, KSU_FEATURE_KERNEL_UMOUNT, 0) {
         Ok(()) => info!("KernelSU kernel_umount disabled; NyaZygisk owns mount cleanup"),
         Err(error) => warn!("Failed to disable KernelSU kernel_umount: {}", error),
@@ -350,6 +366,17 @@ fn ksuctl_ioctl<T>(fd: RawFd, request: u32, arg: *mut T) -> std::io::Result<()> 
     } else {
         Ok(())
     }
+}
+
+/// Queries a KernelSU feature's value and support flags through the modern ioctl interface.
+fn get_feature_ioctl(fd: RawFd, feature_id: u32) -> std::io::Result<(u64, u8)> {
+    let mut cmd = KsuGetFeatureCmd {
+        feature_id,
+        value: 0,
+        supported: 0,
+    };
+    ksuctl_ioctl(fd, KSU_IOCTL_GET_FEATURE, &mut cmd)?;
+    Ok((cmd.value, cmd.supported))
 }
 
 /// Updates a KernelSU feature through the modern ioctl interface.

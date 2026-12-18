@@ -184,6 +184,10 @@ fn is_adb_path(path: &str) -> bool {
     path == "/data/adb" || path.starts_with("/data/adb/")
 }
 
+fn is_adb_root(root: &str) -> bool {
+    root == "/adb" || root.starts_with("/adb/") || is_adb_path(root)
+}
+
 fn is_adb_overlay(entry: &MountEntry) -> bool {
     if entry.fs_type != "overlay" && entry.fs_type != "overlayfs" {
         return false;
@@ -260,48 +264,46 @@ fn read_mount_entries(pid: i32) -> Result<Vec<MountEntry>> {
     parse_mountinfo_reader(BufReader::new(file))
 }
 
-fn find_module_loop_source(entries: &[MountEntry]) -> Option<String> {
-    entries
+fn find_adb_loop_sources(entries: &[MountEntry]) -> Vec<String> {
+    let mut sources: Vec<String> = entries
         .iter()
-        .find(|info| {
-            info.mount_point == "/data/adb/modules"
-                && info
-                    .mount_source
-                    .as_deref()
-                    .is_some_and(|src| src.starts_with("/dev/block/loop"))
-        })
-        .and_then(|info| info.mount_source.clone())
+        .filter(|info| is_adb_path(&info.mount_point))
+        .filter_map(|info| info.mount_source.as_ref())
+        .filter(|src| src.starts_with("/dev/block/loop"))
+        .cloned()
+        .collect();
+    sources.sort();
+    sources.dedup();
+    sources
 }
 
-fn is_root_mount(info: &MountEntry, module_loop_source: Option<&str>) -> bool {
+fn is_root_mount(info: &MountEntry, adb_loop_sources: &[String]) -> bool {
     if info.mount_point == "/" {
         return false;
     }
     let mount_source_str = info.mount_source.as_deref();
-    info.root.starts_with("/adb/modules")
-        || info.root.starts_with("/data/adb/modules")
-        || info.mount_point.starts_with("/data/adb/modules")
+    is_adb_path(&info.mount_point)
+        || is_adb_root(&info.root)
         || mount_source_str.is_some_and(|source| ROOT_SOURCES.contains(&source))
-        || (module_loop_source.is_some() && mount_source_str == module_loop_source)
+        || mount_source_str
+            .is_some_and(|source| adb_loop_sources.iter().any(|loop_src| loop_src == source))
         || is_adb_overlay(info)
 }
 
 fn collect_unmount_targets_from_entries(
     entries: &[MountEntry],
-    init_loop_source: Option<&str>,
+    init_loop_sources: &[String],
 ) -> Vec<CString> {
-    let owned_loop;
-    let effective_loop_source = match init_loop_source {
-        Some(src) => Some(src),
-        None => {
-            owned_loop = find_module_loop_source(entries);
-            owned_loop.as_deref()
+    let mut effective_loop_sources = find_adb_loop_sources(entries);
+    for src in init_loop_sources {
+        if !effective_loop_sources.iter().any(|existing| existing == src) {
+            effective_loop_sources.push(src.clone());
         }
-    };
+    }
 
     let mut unmount_targets: Vec<&MountEntry> = entries
         .iter()
-        .filter(|info| is_root_mount(info, effective_loop_source))
+        .filter(|info| is_root_mount(info, &effective_loop_sources))
         .collect();
 
     // Unmount in reverse order of mnt_id to handle nested and stacked mounts correctly.
@@ -320,11 +322,11 @@ fn collect_unmount_targets_from_entries(
     cpaths
 }
 
-fn extract_init_root_snapshot(entries: &[MountEntry]) -> (Vec<MountSignature>, Option<String>) {
-    let loop_source = find_module_loop_source(entries);
+fn extract_init_root_snapshot(entries: &[MountEntry]) -> (Vec<MountSignature>, Vec<String>) {
+    let loop_sources = find_adb_loop_sources(entries);
     let mut sigs: Vec<MountSignature> = entries
         .iter()
-        .filter(|info| is_root_mount(info, loop_source.as_deref()))
+        .filter(|info| is_root_mount(info, &loop_sources))
         .map(|info| MountSignature {
             mnt_id: info.mnt_id,
             mount_point: info.mount_point.clone(),
@@ -335,7 +337,7 @@ fn extract_init_root_snapshot(entries: &[MountEntry]) -> (Vec<MountSignature>, O
         .collect();
     sigs.sort();
     sigs.dedup();
-    (sigs, loop_source)
+    (sigs, loop_sources)
 }
 
 /// Returns `true` if `current` contains any root/module mount not present in `previous`.
@@ -432,7 +434,7 @@ unsafe fn child_write_byte(fd: RawFd, byte: u8) -> bool {
 /// Enters an existing cached `Clean` mount namespace inside a short-lived helper child,
 /// inspects `Clean`'s own `/proc/<child>/mountinfo`, and detaches any newly propagated
 /// root/module mounts while leaving real system mounts untouched.
-fn refresh_clean_namespace_fd(clean_fd: RawFd, init_loop_source: Option<&str>) -> Result<usize> {
+fn refresh_clean_namespace_fd(clean_fd: RawFd, init_loop_sources: &[String]) -> Result<usize> {
     let (c2p_read, c2p_write) = rustix::pipe::pipe()?;
     let (p2c_read, p2c_write) = rustix::pipe::pipe()?;
     let c2p_read_fd = c2p_read.as_raw_fd();
@@ -526,7 +528,7 @@ fn refresh_clean_namespace_fd(clean_fd: RawFd, init_loop_source: Option<&str>) -
 
             let clean_entries = read_mount_entries(child_pid)?;
             let targets: Vec<CString> =
-                collect_unmount_targets_from_entries(&clean_entries, init_loop_source)
+                collect_unmount_targets_from_entries(&clean_entries, init_loop_sources)
                     .into_iter()
                     .filter(|cstr| {
                         let ok = cstr.as_bytes_with_nul().len() <= MAX_UNMOUNT_PATH_BYTES;
@@ -676,7 +678,7 @@ impl MountNamespaceManager {
         // Slow path: serialize on-demand Clean refresh across workers.
         let _ops = self.ops_lock.lock().ok()?;
 
-        let (fresh_sigs, fresh_loop_source) = match read_mount_entries(1) {
+        let (fresh_sigs, fresh_loop_sources) = match read_mount_entries(1) {
             Ok(entries) => extract_init_root_snapshot(&entries),
             Err(e) => {
                 warn!("Failed to re-read /proc/1/mountinfo for Clean refresh: {}", e);
@@ -708,7 +710,7 @@ impl MountNamespaceManager {
             return Some(fd);
         }
 
-        match refresh_clean_namespace_fd(fd.as_raw_fd(), fresh_loop_source.as_deref()) {
+        match refresh_clean_namespace_fd(fd.as_raw_fd(), &fresh_loop_sources) {
             Ok(detached) => {
                 debug!(
                     "Refreshed cached Clean mount namespace (detached {} late mount(s))",
@@ -780,19 +782,18 @@ impl MountNamespaceManager {
             // Capture PID 1's root-mount snapshot BEFORE inspecting `pid` so any mount
             // arriving mid-setup is absent from `init_root_mounts` and triggers a Clean
             // refresh on the next lookup.
-            let (init_sigs, init_loop_source) = match read_mount_entries(1) {
+            let (init_sigs, init_loop_sources) = match read_mount_entries(1) {
                 Ok(entries) => extract_init_root_snapshot(&entries),
                 Err(e) => {
                     warn!(
                         "Failed to read /proc/1/mountinfo while caching Clean namespace: {}",
                         e
                     );
-                    (Vec::new(), None)
+                    (Vec::new(), Vec::new())
                 }
             };
             let pid_entries = read_mount_entries(pid)?;
-            let targets =
-                collect_unmount_targets_from_entries(&pid_entries, init_loop_source.as_deref());
+            let targets = collect_unmount_targets_from_entries(&pid_entries, &init_loop_sources);
             (init_sigs, targets)
         } else {
             (Vec::new(), Vec::new())
@@ -965,8 +966,8 @@ mod tests {
 389 92 7:38 /zygisk_lsposed/bin/dex2oat64 /apex/com.android.art/bin/dex2oat64 ro,relatime shared:88 - ext4 /dev/block/loop38 ro,seclabel
 ";
         let init_entries = parse_fixture(init_mountinfo);
-        let (sigs, init_loop_source) = extract_init_root_snapshot(&init_entries);
-        assert_eq!(init_loop_source.as_deref(), Some("/dev/block/loop38"));
+        let (sigs, init_loop_sources) = extract_init_root_snapshot(&init_entries);
+        assert_eq!(init_loop_sources, vec!["/dev/block/loop38"]);
         assert_eq!(sigs.len(), 2);
 
         // Clean namespace already detached /data/adb/modules, but late dex2oat64 propagated in.
@@ -976,16 +977,68 @@ mod tests {
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
 
-        // Without init_loop_source, Clean cannot identify /dev/block/loop38 once /data/adb/modules is gone.
-        assert!(collect_unmount_targets_from_entries(&clean_entries, None).is_empty());
+        // Without init_loop_sources, Clean cannot identify /dev/block/loop38 once /data/adb/modules is gone.
+        assert!(collect_unmount_targets_from_entries(&clean_entries, &[]).is_empty());
 
-        // With init_loop_source from /proc/1/mountinfo, it catches the late bind mount cleanly.
-        let targets =
-            collect_unmount_targets_from_entries(&clean_entries, init_loop_source.as_deref());
+        // With init_loop_sources from /proc/1/mountinfo, it catches the late bind mount cleanly.
+        let targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources);
         assert_eq!(
             targets,
             vec![CString::new("/apex/com.android.art/bin/dex2oat64").unwrap()]
         );
+    }
+
+    #[test]
+    fn detects_metamodule_and_general_adb_mounts_without_false_positives() {
+        let init_mountinfo = "\
+35 1 254:0 / / ro,relatime shared:1 - erofs /dev/block/dm-0 ro,seclabel
+48 35 254:40 / /data rw,relatime shared:20 - f2fs /dev/block/dm-40 rw,seclabel
+95 35 7:5 / /apex/com.android.art ro,relatime shared:10 - erofs /dev/block/loop5 ro,seclabel
+96 48 7:5 / /data/adblock/cache rw,relatime shared:20 - ext4 /dev/block/loop5 rw,seclabel
+97 35 254:40 /adblock/etc /system/etc/adblock ro,relatime shared:1 - f2fs /dev/block/dm-40 ro,seclabel
+110 48 0:60 / /data/adb/ksu/tmp rw,relatime shared:20 - tmpfs tmpfs rw,seclabel
+112 48 7:42 / /data/adb/metamodule/mnt rw,relatime shared:45 - ext4 /dev/block/loop42 rw,seclabel
+113 48 7:43 / /data/adb/hybrid-mount/mnt rw,relatime shared:46 - ext4 /dev/block/loop43 rw,seclabel
+114 35 0:61 / /data_mirror rw,relatime shared:21 - tmpfs tmpfs rw,seclabel
+210 95 7:42 /zygisk_lsposed/bin/dex2oat64 /apex/com.android.art/bin/dex2oat64 ro,relatime shared:88 - ext4 /dev/block/loop42 ro,seclabel
+211 35 254:40 /adb/lspd/bin/foo /system/bin/foo ro,relatime shared:1 - f2fs /dev/block/dm-40 ro,seclabel
+212 35 254:40 /data/adb/custom/bar /vendor/bin/bar ro,relatime shared:1 - f2fs /dev/block/dm-40 ro,seclabel
+";
+        let init_entries = parse_fixture(init_mountinfo);
+        let (sigs, init_loop_sources) = extract_init_root_snapshot(&init_entries);
+        assert_eq!(
+            init_loop_sources,
+            vec!["/dev/block/loop42", "/dev/block/loop43"]
+        );
+        assert_eq!(sigs.len(), 6);
+
+        let targets = collect_unmount_targets_from_entries(&init_entries, &[]);
+        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/vendor/bin/bar",
+                "/system/bin/foo",
+                "/apex/com.android.art/bin/dex2oat64",
+                "/data/adb/hybrid-mount/mnt",
+                "/data/adb/metamodule/mnt",
+                "/data/adb/ksu/tmp",
+            ]
+        );
+
+        // Once Clean detached all /data/adb/* mounts, init_loop_sources still identifies
+        // late bind mounts from either metamodule loop image without touching stock loop5.
+        let clean_mountinfo = "\
+35 1 254:0 / / ro,relatime master:1 - erofs /dev/block/dm-0 ro,seclabel
+95 35 7:5 / /apex/com.android.art ro,relatime master:10 - erofs /dev/block/loop5 ro,seclabel
+96 48 7:5 / /data/adblock/cache rw,relatime master:20 - ext4 /dev/block/loop5 rw,seclabel
+310 95 7:42 /mod/bin/a /apex/com.android.art/bin/a ro,relatime master:88 - ext4 /dev/block/loop42 ro,seclabel
+311 35 7:43 /mod/bin/b /vendor/bin/b ro,relatime master:89 - ext4 /dev/block/loop43 ro,seclabel
+";
+        let clean_entries = parse_fixture(clean_mountinfo);
+        let late_targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources);
+        let late_paths: Vec<&str> = late_targets.iter().map(|c| c.to_str().unwrap()).collect();
+        assert_eq!(late_paths, vec!["/vendor/bin/b", "/apex/com.android.art/bin/a"]);
     }
 
     #[test]
@@ -1000,7 +1053,7 @@ mod tests {
 183 35 0:81 / /vendor/bin ro,relatime shared:1 - tmpfs kpatch rw,seclabel
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, None);
+        let targets = collect_unmount_targets_from_entries(&entries, &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
 
         // Reverse mnt_id order; stock overlays (/odm/etc, /vendor/etc) excluded.
@@ -1058,7 +1111,7 @@ mod tests {
 80 75 254:55 /adb/modules/c /system/etc/My\\040Dir/sub ro,relatime - f2fs /dev/block/dm-55 ro
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, None);
+        let targets = collect_unmount_targets_from_entries(&entries, &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
 
         assert_eq!(
@@ -1077,7 +1130,7 @@ mod tests {
 1 0 0:20 / / ro,relatime - overlay overlay ro,lowerdir=/data/adb/weird:/
 ";
         let entries = parse_fixture(mountinfo);
-        assert!(collect_unmount_targets_from_entries(&entries, None).is_empty());
+        assert!(collect_unmount_targets_from_entries(&entries, &[]).is_empty());
     }
 
     #[test]
@@ -1088,7 +1141,7 @@ mod tests {
 202 35 0:84 / /system/media ro,relatime - overlay overlay ro,lowerdir=/system/foo\\:bar:/system/media
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, None);
+        let targets = collect_unmount_targets_from_entries(&entries, &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
 
         assert_eq!(paths, vec!["/system/fonts", "/vendor/app"]);

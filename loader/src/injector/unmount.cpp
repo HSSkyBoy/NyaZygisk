@@ -107,6 +107,10 @@ static bool is_adb_path(std::string_view path) {
     return path == "/data/adb" || starts_with(path, "/data/adb/");
 }
 
+static bool is_adb_root(std::string_view root) {
+    return root == "/adb" || starts_with(root, "/adb/") || is_adb_path(root);
+}
+
 template <typename Callback>
 static bool for_each_unescaped_token(std::string_view str, char sep, Callback&& cb) {
     size_t start = 0;
@@ -229,15 +233,12 @@ std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round,
 
     std::string_view mount_source_name;
     std::string_view alt_mount_source_name;
-    bool supports_loop_modules = false;
 
     if (info_flags & PROCESS_ROOT_IS_APATCH) {
         mount_source_name = "APatch";
         alt_mount_source_name = "kpatch";
-        supports_loop_modules = true;
     } else if (info_flags & PROCESS_ROOT_IS_KSU) {
         mount_source_name = "KSU";
-        supports_loop_modules = true;
     } else if (info_flags & PROCESS_ROOT_IS_MAGISK) {
         mount_source_name = "magisk";
     } else {
@@ -245,26 +246,30 @@ std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round,
         return traces;
     }
 
-    std::string_view module_loop_source;
-    if (supports_loop_modules) {
-        for (const auto& info : mount_infos) {
-            if (info.target == "/data/adb/modules" && starts_with(info.source, "/dev/block/loop")) {
-                module_loop_source = info.source;
-                LOGV("detected loop device module source: %s", info.source.c_str());
-                break;
+    std::vector<std::string_view> adb_loop_sources;
+    for (const auto& info : mount_infos) {
+        if (is_adb_path(info.target) && starts_with(info.source, "/dev/block/loop")) {
+            if (std::find(adb_loop_sources.begin(), adb_loop_sources.end(),
+                          std::string_view(info.source)) == adb_loop_sources.end()) {
+                adb_loop_sources.push_back(info.source);
+                LOGV("detected /data/adb loop device source: %s (at %s)", info.source.c_str(),
+                     info.target.c_str());
             }
         }
     }
 
     for (const auto& info : mount_infos) {
         if (info.target == "/") continue;
+        const bool matches_adb_loop =
+            !adb_loop_sources.empty() &&
+            std::find(adb_loop_sources.begin(), adb_loop_sources.end(),
+                      std::string_view(info.source)) != adb_loop_sources.end();
         const bool should_unmount =
-            starts_with(info.root, "/adb/modules") ||
-            starts_with(info.root, "/data/adb/modules") ||
-            starts_with(info.target, "/data/adb/modules") ||
+            is_adb_path(info.target) ||
+            is_adb_root(info.root) ||
             (info.source == mount_source_name) ||
             (!alt_mount_source_name.empty() && info.source == alt_mount_source_name) ||
-            (!module_loop_source.empty() && info.source == module_loop_source) ||
+            matches_adb_loop ||
             is_adb_overlay(info.type, info.fs_options);
 
         if (should_unmount) {
