@@ -677,16 +677,30 @@ bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_f
         return true;
     }
 
-    bool has_non_slave_shared = false;
+    // mountinfo optional fields are whitespace-separated tokens. Any token starting with
+    // "shared:" marks a peer-group member, even for slave-and-shared mounts that also
+    // carry master:N. Those mounts can propagate a detach sideways to already-forked
+    // siblings, so abort direct zygote unmount and fall back to per-app Clean setns.
+    bool has_shared_propagation = false;
     for (const auto &trace : traces) {
-        if (trace.vfs_options.find("shared:") != std::string::npos &&
-            trace.vfs_options.find("master:") == std::string::npos) {
-            has_non_slave_shared = true;
-            break;
+        std::string_view opts(trace.vfs_options);
+        while (!opts.empty()) {
+            const size_t end = opts.find_first_of(" \t");
+            const std::string_view token = opts.substr(0, end);
+            if (token.rfind("shared:", 0) == 0) {
+                has_shared_propagation = true;
+                break;
+            }
+            if (end == std::string_view::npos) break;
+            opts.remove_prefix(end + 1);
+            const size_t next = opts.find_first_not_of(" \t");
+            if (next == std::string_view::npos) break;
+            opts.remove_prefix(next);
         }
+        if (has_shared_propagation) break;
     }
-    if (has_non_slave_shared) {
-        LOGV("abort unmounting zygote: trace mount has non-slave MS_SHARED propagation");
+    if (has_shared_propagation) {
+        LOGV("abort unmounting zygote: trace mount has MS_SHARED propagation");
         return true;
     }
 
@@ -700,17 +714,41 @@ bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_f
         return true;
     }
 
-    // Protect /product overlays from direct zygote unmount.
-    // Only /product/bin is safe to unmount (system binaries, not resource overlays).
-    bool is_magisk = info_flags & PROCESS_ROOT_IS_MAGISK;
-    bool has_product_overlay = std::any_of(traces.begin(), traces.end(), [&](const mount_info &trace) {
-        if (trace.target.rfind("/product", 0) != 0) return false;
-        if (trace.target.rfind("/product/bin", 0) == 0) return false;
-        if (!is_magisk && trace.target != "/product") return false;
-        return true;
-    });
-    if (has_product_overlay) {
-        LOGV("abort unmounting zygote: /product overlay detected");
+    // Protect /product (except /product/bin) and resource overlays from direct zygote
+    // unmount regardless of root implementation: Magic Mount / HybridMount can mount
+    // /product/overlay or OEM resource partitions under KSU/APatch just like Magisk,
+    // and detaching them from zygote makes forked children hit ENOENT when reopening
+    // inherited APKs/overlays. Fall back to per-app Clean setns instead.
+    // Keep the caller's signature stable; root identity is already filtered in
+    // check_zygote_traces().
+    (void) info_flags;
+    static constexpr std::string_view protected_overlay_roots[] = {
+        "/system/overlay", "/system_ext/overlay", "/vendor/overlay",
+        "/odm/overlay", "/my_product",
+    };
+    auto path_under = [](std::string_view path, std::string_view root) {
+        return path == root ||
+               (path.size() > root.size() && path.rfind(root, 0) == 0 && path[root.size()] == '/');
+    };
+    bool has_resource_overlay = false;
+    for (const auto &trace : traces) {
+        std::string_view target(trace.target);
+        // /product/bin holds system binaries; keep that legacy exception with a real
+        // path boundary so /product/binary is not treated as /product/bin.
+        if (path_under(target, "/product") && !path_under(target, "/product/bin")) {
+            has_resource_overlay = true;
+            break;
+        }
+        for (std::string_view root : protected_overlay_roots) {
+            if (path_under(target, root)) {
+                has_resource_overlay = true;
+                break;
+            }
+        }
+        if (has_resource_overlay) break;
+    }
+    if (has_resource_overlay) {
+        LOGV("abort unmounting zygote: resource overlay detected");
         return true;
     }
 
