@@ -16,8 +16,16 @@ using namespace std;
 #include <unistd.h>
 
 extern "C" [[gnu::visibility("default")]]
-int entry(void* addr, size_t size, const char* path, TraceMode mode) {
+int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t config_bits) {
     LOGI("zygisk library injected, version %s [mode: %d]", ZKSU_VERSION, mode);
+
+    if ((config_bits & kEntryConfigValid) != 0) {
+        const bool anon_mem = (config_bits & kEntryConfigAnonMem) != 0;
+        const bool custom_linker = (config_bits & kEntryConfigCustomLinker) != 0;
+        const int plt_engine =
+            static_cast<int>((config_bits >> kEntryConfigPltShift) & kEntryConfigPltMask);
+        set_config_overrides(anon_mem, custom_linker, plt_engine);
+    }
 
     if (mode == TraceMode::ZN_OTHER) {
         int boot_fd = static_cast<int>(reinterpret_cast<uintptr_t>(path));

@@ -5,9 +5,9 @@
     clippy::panic
 )]
 
-//! `ctl` and `status` CLI client commands over `<work_dir>/init_monitor` and `<work_dir>/module.prop`.
+//! `ctl` and `status` CLI client commands over the monitor's abstract control socket and `<work_dir>/module.prop`.
 
-use crate::constants::{MONITOR_SOCKET_NAME, MonitorCommand, RearmResult};
+use crate::constants::{MonitorCommand, RearmResult};
 use crate::monitor::proc_utils::get_tracer_pid;
 use rustix::fd::AsRawFd;
 use rustix::net::{
@@ -16,7 +16,7 @@ use rustix::net::{
 };
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -26,14 +26,15 @@ const REARM_REPLY_TIMEOUT_MS: i32 = 3000;
 const WAIT_MONITOR_RETRIES: u32 = 250;
 const WAIT_MONITOR_STEP: Duration = Duration::from_millis(20);
 
-pub fn monitor_socket_path(work_dir: &Path) -> PathBuf {
-    work_dir.join(MONITOR_SOCKET_NAME)
+/// Abstract address of the monitor control socket for `work_dir`.
+pub fn monitor_socket_addr(work_dir: &Path) -> Option<SocketAddrUnix> {
+    let name = crate::utils::monitor_socket_name(&work_dir.to_string_lossy());
+    SocketAddrUnix::new_abstract_name(name.as_bytes()).ok()
 }
 
-/// Reports whether a monitor is currently bound to `<work_dir>/init_monitor`.
+/// Reports whether a monitor is currently bound to the workdir's abstract control socket.
 pub fn monitor_is_running(work_dir: &Path) -> bool {
-    let sock_path = monitor_socket_path(work_dir);
-    let Ok(addr) = SocketAddrUnix::new(&sock_path) else {
+    let Some(addr) = monitor_socket_addr(work_dir) else {
         return false;
     };
     let Ok(sock) = socket_with(
@@ -47,7 +48,7 @@ pub fn monitor_is_running(work_dir: &Path) -> bool {
     connect(&sock, &addr).is_ok()
 }
 
-/// Polls until `<work_dir>/init_monitor` is bound (up to 5 seconds).
+/// Polls until the monitor control socket is bound (up to 5 seconds).
 pub fn wait_for_monitor(work_dir: &Path) -> bool {
     for _ in 0..WAIT_MONITOR_RETRIES {
         if monitor_is_running(work_dir) {
@@ -58,12 +59,11 @@ pub fn wait_for_monitor(work_dir: &Path) -> bool {
     false
 }
 
-/// Sends a 4-byte `MonitorCommand` datagram to `<work_dir>/init_monitor` with bounded retries.
+/// Sends a 4-byte `MonitorCommand` datagram to the monitor control socket with bounded retries.
 pub fn send_control_command(work_dir: &Path, cmd: MonitorCommand, quiet: bool) -> bool {
-    let sock_path = monitor_socket_path(work_dir);
-    let Ok(addr) = SocketAddrUnix::new(&sock_path) else {
+    let Some(addr) = monitor_socket_addr(work_dir) else {
         if !quiet {
-            eprintln!("error: control socket path too long: {}", sock_path.display());
+            eprintln!("error: invalid monitor control socket address");
         }
         return false;
     };
@@ -123,10 +123,9 @@ pub fn send_control_command(work_dir: &Path, cmd: MonitorCommand, quiet: bool) -
 
 /// Sends `MonitorCommand::Rearm` from an abstract reply socket and waits up to 3s for the 1-byte `RearmResult`.
 pub fn send_rearm_command(work_dir: &Path, quiet: bool) -> Option<RearmResult> {
-    let sock_path = monitor_socket_path(work_dir);
-    let Ok(addr) = SocketAddrUnix::new(&sock_path) else {
+    let Some(addr) = monitor_socket_addr(work_dir) else {
         if !quiet {
-            eprintln!("error: control socket path too long: {}", sock_path.display());
+            eprintln!("error: invalid monitor control socket address");
         }
         return None;
     };

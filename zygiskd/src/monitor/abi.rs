@@ -18,7 +18,6 @@ use crate::monitor::proc_utils::{
 use crate::monitor::status::AbiStatus;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,7 +40,7 @@ pub struct ZygoteAbiManager {
     tracer_path: PathBuf,
     daemon_path: PathBuf,
     work_dir: PathBuf,
-    cp_sock_path: PathBuf,
+    cp_sock_name: String,
     status: AbiStatus,
     crash_count: u32,
     last_start_time: Option<Instant>,
@@ -67,7 +66,8 @@ impl ZygoteAbiManager {
         } else {
             "bin/zygiskd32"
         });
-        let cp_sock_path = work_dir.join(if is_64bit { "cp64.sock" } else { "cp32.sock" });
+        let cp_sock_name =
+            crate::utils::daemon_socket_name_for_abi(&work_dir.to_string_lossy(), is_64bit);
 
         Self {
             abi_name,
@@ -75,7 +75,7 @@ impl ZygoteAbiManager {
             tracer_path,
             daemon_path,
             work_dir: work_dir.to_path_buf(),
-            cp_sock_path,
+            cp_sock_name,
             status: AbiStatus::new(),
             crash_count: 0,
             last_start_time: None,
@@ -297,7 +297,7 @@ impl ZygoteAbiManager {
                 log::warn!("retrying to connect to zygiskd for RefreshModules, sleep 1s");
                 thread::sleep(Duration::from_secs(1));
             }
-            match UnixStream::connect(&self.cp_sock_path) {
+            match crate::utils::connect_abstract_stream(&self.cp_sock_name) {
                 Ok(mut stream) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));

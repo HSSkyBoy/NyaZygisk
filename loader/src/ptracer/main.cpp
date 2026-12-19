@@ -23,7 +23,7 @@ using namespace std::string_view_literals;
 #ifdef WORK_DIRECTORY
 const char *const kWorkDirectory = STRINGIFY(WORK_DIRECTORY);
 #else
-const char *const kWorkDirectory = "/data/system_de/nyazygisk";
+const char *const kWorkDirectory = "/data/system_de/0/.nz";
 #endif
 
 namespace {

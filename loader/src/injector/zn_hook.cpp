@@ -844,14 +844,24 @@ size_t getStubSlabCount() {
 void initPltEngineFromConfig() {
     g_plt_engine_initialized.store(true, std::memory_order_release);
     PltEngine selected = PltEngine::kYukiPlt;
-    char engine_val[32] = {};
-    if (read_config_value("plt_engine", engine_val, sizeof(engine_val))) {
-        if (strcmp(engine_val, "lsplt") == 0) {
+    int override_engine = 0;
+    if (get_plt_engine_override(&override_engine)) {
+        // Config bits come from the root ptracer; no work-directory file access needed.
+        if (override_engine == 2) {
             selected = PltEngine::kLsplt;
-        } else if (strcmp(engine_val, "bytehook") == 0) {
+        } else if (override_engine == 1) {
             selected = PltEngine::kByteHook;
-        } else if (strcmp(engine_val, "yukiplt") == 0) {
-            selected = PltEngine::kYukiPlt;
+        }
+    } else {
+        char engine_val[32] = {};
+        if (read_config_value("plt_engine", engine_val, sizeof(engine_val))) {
+            if (strcmp(engine_val, "lsplt") == 0) {
+                selected = PltEngine::kLsplt;
+            } else if (strcmp(engine_val, "bytehook") == 0) {
+                selected = PltEngine::kByteHook;
+            } else if (strcmp(engine_val, "yukiplt") == 0) {
+                selected = PltEngine::kYukiPlt;
+            }
         }
     }
     g_plt_engine.store(selected, std::memory_order_release);

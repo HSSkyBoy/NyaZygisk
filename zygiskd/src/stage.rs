@@ -32,8 +32,7 @@ use std::time::Duration;
 
 const AID_ROOT: libc::uid_t = 0;
 const GID_ROOT: libc::gid_t = 0;
-const AID_SYSTEM: libc::uid_t = 1000;
-const GID_SYSTEM: libc::gid_t = 1000;
+/// SELinux label of the root-only work directory (stock AOSP type, same as the old layout).
 const SYSTEM_FILE_CONTEXT: &[u8] = b"u:object_r:system_file:s0\0";
 
 fn caller_fans_out() -> bool {
@@ -141,17 +140,19 @@ fn chown_path(path: &Path, uid: libc::uid_t, gid: libc::gid_t) {
     }
 }
 
-/// Ensures `dir` exists with `0550`, `u:object_r:system_file:s0`, and `system:system` (`1000:1000`).
-fn create_sys_perm(dir: &Path) -> bool {
+/// Ensures `dir` exists with `0700`, `u:object_r:system_file:s0`, and `root:root`.
+/// The work directory lives under the app-untraversable `/data/system_de/0`, so apps
+/// can never stat or open anything inside it.
+fn create_workdir_perm(dir: &Path) -> bool {
     if let Err(e) = fs::create_dir_all(dir) {
         log::error!("stage: mkdir {}: {}", dir.display(), e);
         return false;
     }
-    if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o550)) {
-        log::warn!("stage: chmod 0550 {} failed: {}", dir.display(), e);
+    if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+        log::warn!("stage: chmod 0700 {} failed: {}", dir.display(), e);
     }
     set_selinux_context(dir);
-    chown_path(dir, AID_SYSTEM, GID_SYSTEM);
+    chown_path(dir, AID_ROOT, GID_ROOT);
     dir.is_dir()
 }
 
@@ -172,7 +173,7 @@ fn copy_file_mode(src: &Path, dst: &Path, mode: u32) -> bool {
     true
 }
 
-/// Atomically installs `src` over `dst` (`0644`, `system_file`, `system:system`) via `<dst>.new`.
+/// Atomically installs `src` over `dst` (`0600`, `system_file`, `root:root`) via `<dst>.new`.
 fn install_lib(src: &Path, dst: &Path) -> bool {
     if !src.is_file() {
         return true;
@@ -180,18 +181,18 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
     let Some(parent) = dst.parent() else {
         return false;
     };
-    if !create_sys_perm(parent) {
+    if !create_workdir_perm(parent) {
         return false;
     }
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(".new");
     let tmp = PathBuf::from(tmp_os);
 
-    if !copy_file_mode(src, &tmp, 0o644) {
+    if !copy_file_mode(src, &tmp, 0o600) {
         return false;
     }
     set_selinux_context(&tmp);
-    chown_path(&tmp, AID_SYSTEM, GID_SYSTEM);
+    chown_path(&tmp, AID_ROOT, GID_ROOT);
     if let Err(e) = fs::rename(&tmp, dst) {
         log::error!(
             "stage: rename {} -> {} failed: {}",
@@ -406,7 +407,7 @@ fn fan_out_modules(moddir: &Path, script_name: &str, async_exec: bool) {
 
 fn bootstrap_monitor(moddir: &Path, work_dir: &Path) -> bool {
     let first_init = !work_dir.is_dir();
-    if !create_sys_perm(work_dir) {
+    if !create_workdir_perm(work_dir) {
         return false;
     }
 
@@ -805,7 +806,7 @@ mod tests {
         assert!(!is_monitor_argv(&s(&[
             "zygiskd64",
             "--workdir",
-            "/data/system_de/nyazygisk"
+            "/data/system_de/0/.nz"
         ])));
         assert!(!is_monitor_argv(&s(&["zygiskd64-lsposed", "companion", "7"])));
         assert!(!is_monitor_argv(&s(&[

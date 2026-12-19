@@ -1,6 +1,6 @@
 // Exercises the real is_custom_linker_enabled() / is_anonymous_memory_enabled()
 // (clean.cpp) against an actual config.prop at the hardcoded path they read
-// (kConfigPath = /data/system_de/nyazygisk/config.prop) — safe to create for real
+// (kConfigPath = /data/system_de/0/.nz/config.prop) — safe to create for real
 // inside this chroot. Links clean.cpp directly, same as spoof_rwx_test.cpp.
 #include <stdio.h>
 #include <string.h>
@@ -15,8 +15,8 @@ void Check(const char* what, bool ok) {
     if (!ok) g_failures++;
 }
 
-constexpr const char* kConfigDir = "/data/system_de/nyazygisk";
-constexpr const char* kConfigPath = "/data/system_de/nyazygisk/config.prop";
+constexpr const char* kConfigDir = "/data/system_de/0/.nz";
+constexpr const char* kConfigPath = "/data/system_de/0/.nz/config.prop";
 
 void WriteConfig(const char* contents) {
     remove(kConfigPath);
@@ -33,6 +33,7 @@ void WriteConfig(const char* contents) {
 
 int main() {
     mkdir("/data/system_de", 0755);  // mkdir doesn't create parents; the rootfs may lack this
+    mkdir("/data/system_de/0", 0755);
     mkdir(kConfigDir, 0755);
 
     printf("== custom_linker: opt-in semantics\n");

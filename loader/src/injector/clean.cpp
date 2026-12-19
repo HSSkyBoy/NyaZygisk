@@ -105,14 +105,22 @@ namespace {
 std::atomic<bool> g_has_config_overrides{false};
 std::atomic<bool> g_override_anon_mem{false};
 std::atomic<bool> g_override_custom_linker{false};
-std::atomic<bool> g_override_lsplt_engine{false};
+std::atomic<int> g_override_plt_engine{0};
 }  // namespace
 
-void set_config_overrides(bool anon_mem, bool custom_linker, bool lsplt_engine) {
+void set_config_overrides(bool anon_mem, bool custom_linker, int plt_engine) {
     g_override_anon_mem.store(anon_mem, std::memory_order_relaxed);
     g_override_custom_linker.store(custom_linker, std::memory_order_relaxed);
-    g_override_lsplt_engine.store(lsplt_engine, std::memory_order_relaxed);
+    g_override_plt_engine.store(plt_engine, std::memory_order_relaxed);
     g_has_config_overrides.store(true, std::memory_order_release);
+}
+
+bool get_plt_engine_override(int *plt_engine) {
+    if (!g_has_config_overrides.load(std::memory_order_acquire)) return false;
+    if (plt_engine != nullptr) {
+        *plt_engine = g_override_plt_engine.load(std::memory_order_relaxed);
+    }
+    return true;
 }
 
 // True if config.prop configures `key` to match `value` exactly.
@@ -142,7 +150,7 @@ bool is_custom_linker_enabled() {
 // PLT hook engine for ZN modules: yukiplt (default), bytehook, or lsplt.
 bool is_lsplt_engine_configured() {
     if (g_has_config_overrides.load(std::memory_order_acquire)) {
-        return g_override_lsplt_engine.load(std::memory_order_relaxed);
+        return g_override_plt_engine.load(std::memory_order_relaxed) == 2;
     }
     return config_line_present("plt_engine", "lsplt");
 }

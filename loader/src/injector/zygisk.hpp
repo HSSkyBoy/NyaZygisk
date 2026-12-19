@@ -34,7 +34,11 @@ bool clean_self_linker_trace(size_t loaded_modules, size_t unloaded_modules, boo
                              uintptr_t *out_base = nullptr, size_t *out_size = nullptr);
 
 bool read_config_value(const char *key, char *out, size_t out_len);
-void set_config_overrides(bool anon_mem, bool custom_linker, bool lsplt_engine);
+// plt_engine uses the encoding shared with trace.hpp / the ZN bootstrap header:
+// 0 = yukiplt, 1 = bytehook, 2 = lsplt.
+void set_config_overrides(bool anon_mem, bool custom_linker, int plt_engine);
+// Returns true and writes the overridden PLT engine code when overrides are active.
+bool get_plt_engine_override(int *plt_engine);
 bool is_anonymous_memory_enabled();
 bool is_custom_linker_enabled();
 bool is_lsplt_engine_configured();

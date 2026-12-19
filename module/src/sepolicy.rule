@@ -2,16 +2,14 @@
 # newlines and semicolons, and the tail of a split comment no longer starts with a hash,
 # so it is parsed as a rule and aborts the install.
 
-# Use the AOSP built-in zygote_socket label on the daemon control socket instead of
-# declaring a custom SELinux type that DirtySepolicy and similar auditors probe for.
-allow zygote zygote_socket sock_file {read write getattr}
+# The daemon listens on an abstract AF_UNIX socket whose SID is set to u:r:zygote:s0
+# via sockcreate, so zygote and a late-injected system_server can connect using stock
+# AOSP connectto rules instead of a custom SELinux type. No socket file is created.
+allow zygote zygote unix_stream_socket connectto
 
 # Late load injects a system_server that is already running, and the injected library
 # pings the daemon before any mode-specific work, returning when that fails. It connects
-# as u:r:system_server:s0, so it needs the socket file and the listening socket. The
-# daemon creates that socket with the context u:r:zygote:s0, which is why connectto names
-# zygote rather than the daemon's own domain.
-allow system_server zygote_socket sock_file {read write getattr}
+# as u:r:system_server:s0 to the same abstract socket.
 allow system_server zygote unix_stream_socket connectto
 
 allow zygote magisk lnk_file read

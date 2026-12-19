@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn fnv1a_abstract_socket_name_matches_cpp_protocol() {
-        let name = format_abstract_socket_bytes("/data/system_de/nyazygisk");
+        let name = format_abstract_socket_bytes("/data/system_de/0/.nz");
         assert_eq!(name[0], 0);
         assert_eq!(&name[1..7], b"sb_ev_");
         assert_eq!(name.len(), 23);

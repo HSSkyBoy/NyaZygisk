@@ -40,7 +40,7 @@ A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https:
 * Clean mount namespaces for apps on the DenyList (see [The DenyList Explained](#the-denylist-explained)).
 * Complete removal of injection traces once all Zygisk modules are unloaded, including traces left by the unloading itself and `ptrace_message` scrubbing.
 * Default resident `init` lifecycle bridge (`init_agent=1`) via ELF PLT/GOT relocation hooking (including Android APS2 packed relocations) across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64` over an abstract `u:r:init:s0` UNIX datagram socket, paired with `pidfd` Zygote exit tracking (no `libc.so` `.text` edits; automatic `ptrace` fallback if `init` is statically linked or a live Zygote launch is missed).
-* Runtime work directory at `/data/system_de/nyazygisk` using stock AOSP SELinux contexts (`system_file` / `zygote_socket`), with no custom SELinux types.
+* Runtime work directory at `/data/system_de/0/.nz` (root-only `0700`, `system_file` label, no custom SELinux types). It lives under `/data/system_de` (`0550 system:system`) and `/data/system_de/0` (`0770 system:system`), so apps cannot traverse or stat it even if they know the path. Configuration is read by the root daemon/tracer and passed into the injected library, and IPC uses hash-named abstract UNIX sockets, so the directory path never appears in app memory or `/proc/net/unix`.
 * Optional memory map anonymization, custom ELF module loader, and CFI shadow handling.
 * FD-tracked `TracerPid` sanitization.
 * System property spoofing via `spoof.prop` (see [Property Spoofing](#property-spoofing)).
@@ -64,7 +64,7 @@ NyaZygisk ships an offline 3-tab WebUI (compatible with KernelSU, APatch, and MM
 
 ### Runtime options
 
-All options are stored in `/data/system_de/nyazygisk/config.prop` and can be toggled in the WebUI. Changes apply to newly started app processes or on the next reboot:
+All options are stored in `/data/system_de/0/.nz/config.prop` and can be toggled in the WebUI. Changes apply to newly started app processes or on the next reboot:
 
 * **Init lifecycle bridge** (`init_agent=1`, on by default): installs resident ELF PLT/GOT relocation hooks (`libsys_bridge.so`, supporting standard and Android APS2 packed relocations across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64`) into PID 1 (`init`) without modifying `libc.so` `.text` pages, streaming pre-`exec*` events over an abstract `u:r:init:s0` UNIX datagram socket while tracking Zygote exits via `pidfd_open` so PID 1 stays untraced (`TracerPid: 0`) during normal operation. Automatically falls back to `ptrace` if `init` is statically linked, if the bridge misses a live Zygote spawn, or when `init_agent=0` is set (or disabled in the WebUI).
 * **PLT hook engine** (`plt_engine=yukiplt|bytehook|lsplt`, default `yukiplt`): selects the PLT/GOT hook backend used for ZN modules.
@@ -124,13 +124,13 @@ NyaZygisk uses two strategies to provide a clean mount namespace:
 
 ## Property Spoofing
 
-During the `service` boot stage, `spoof-props.sh` waits asynchronously for `sys.boot_completed=1` before applying `/data/system_de/nyazygisk/spoof.prop` via `resetprop -n`, so early-boot ADB debugging and vendor HALs (such as OPlus/OnePlus fingerprint HAL and TEE services) initialize cleanly against the genuine boot state. User edits to `/data/system_de/nyazygisk/spoof.prop` are preserved across module updates. The default file covers:
+During the `service` boot stage, `spoof-props.sh` waits asynchronously for `sys.boot_completed=1` before applying `/data/system_de/0/.nz/spoof.prop` via `resetprop -n`, so early-boot ADB debugging and vendor HALs (such as OPlus/OnePlus fingerprint HAL and TEE services) initialize cleanly against the genuine boot state. User edits to `/data/system_de/0/.nz/spoof.prop` are preserved across module updates. The default file covers:
 
 * bootloader and verified boot state (`ro.boot.verifiedbootstate`, `ro.boot.vbmeta.device_state`, `ro.boot.flash.locked`, ...);
 * build type and debuggable flags;
 * vendor-specific properties for MIUI, Realme, OPlus, and Samsung (OEM-specific keys are only rewritten when already present on the ROM so foreign vendor properties are never fabricated).
 
-If not explicitly specified in `spoof.prop`, `ro.boot.vbmeta.digest` is preserved when already a valid non-zero 64-hex digest, and generated randomly otherwise. Edit `/data/system_de/nyazygisk/spoof.prop` to add, change, or remove entries (or remove the file to disable property spoofing); lines starting with `#` are ignored.
+If not explicitly specified in `spoof.prop`, `ro.boot.vbmeta.digest` is preserved when already a valid non-zero 64-hex digest, and generated randomly otherwise. Edit `/data/system_de/0/.nz/spoof.prop` to add, change, or remove entries (or remove the file to disable property spoofing); lines starting with `#` are ignored.
 
 ## Building
 

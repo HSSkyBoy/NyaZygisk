@@ -9,6 +9,8 @@
 #include <atomic>
 #include <array>
 #include <climits>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 
 #include "logging.hpp"
@@ -44,6 +46,17 @@ std::atomic<size_t> g_tmp_path_len{0};
 
 inline unsigned char tmp_path_mask(size_t i) {
     return static_cast<unsigned char>(kTmpPathKey + static_cast<unsigned char>(i * 0x9dU));
+}
+
+// 64-bit FNV-1a over the work directory; zygiskd derives the same value to bind the
+// daemon socket under an abstract name (see utils::daemon_socket_name in Rust).
+uint64_t Fnv1a64(const char *data, size_t len) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        hash ^= static_cast<unsigned char>(data[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
 }
 }  // namespace
 
@@ -98,28 +111,34 @@ static void SetSocketTimeout(int fd, int timeout_ms) {
 }
 
 int Connect(uint8_t retry) {
-    struct sockaddr_un addr{
-        .sun_family = AF_UNIX,
-        .sun_path = {0},
-    };
+    // The daemon listens on an abstract AF_UNIX socket named
+    // "nz_cp{32|64}_<fnv1a64(workdir)>". An abstract name has no filesystem path, so
+    // it never shows up in /proc/net/unix and uid-1000 system_server can connect
+    // without traversing the root-only /data/adb work directory.
     char tmp_path[kMaxTmpPath + 1];
-    size_t tmp_len = GetTmpPath(tmp_path, sizeof(tmp_path));
-    const size_t name_len = strlen(kCPSocketName);
-    char socket_path[sizeof(addr.sun_path)];
-    const bool path_ok = tmp_len > 0 && tmp_len + name_len < sizeof(socket_path);
-    if (path_ok) {
-        memcpy(socket_path, tmp_path, tmp_len);
-        memcpy(socket_path + tmp_len, kCPSocketName, name_len + 1);
+    const size_t tmp_len = GetTmpPath(tmp_path, sizeof(tmp_path));
+    if (tmp_len == 0) {
+        memset(tmp_path, 0, sizeof(tmp_path));
+        LOGE("work directory is not initialized");
+        errno = ENOENT;
+        return -1;
     }
+    const uint64_t hash = Fnv1a64(tmp_path, tmp_len);
     memset(tmp_path, 0, sizeof(tmp_path));
-    if (!path_ok) {
-        LOGE("socket path invalid or too long");
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    // sun_path[0] remains '\0' (abstract namespace); the name starts at sun_path + 1.
+    const int name_len =
+        snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "nz_cp" LP_SELECT("32", "64") "_%016llx",
+                 static_cast<unsigned long long>(hash));
+    if (name_len <= 0 || static_cast<size_t>(name_len) >= sizeof(addr.sun_path) - 1) {
+        LOGE("daemon socket name invalid");
         errno = ENAMETOOLONG;
         return -1;
     }
-    memcpy(addr.sun_path, socket_path, tmp_len + name_len + 1);
-    memset(socket_path, 0, sizeof(socket_path));
-    socklen_t socklen = sizeof(addr);
+    const socklen_t socklen = static_cast<socklen_t>(
+        offsetof(struct sockaddr_un, sun_path) + 1 + static_cast<size_t>(name_len));
 
     while (retry--) {
         int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

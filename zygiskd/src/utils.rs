@@ -9,14 +9,14 @@
 
 use anyhow::Result;
 use rustix::net::{
-    AddressFamily, SendFlags, SocketAddrUnix, SocketType, bind, connect, listen, sendto, socket,
+    AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
+    sendto, socket, socket_with,
 };
 use rustix::thread as rustix_thread;
 #[cfg(target_os = "android")]
 use std::ffi::{CString, c_char};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Command;
 use std::{
     fs,
     io::{Read, Write},
@@ -224,43 +224,60 @@ pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
     peer_cred(stream).map(|cred| cred.uid)
 }
 
-/// Creates a `UnixListener` bound to a given path, handling file cleanup and SELinux contexts.
-pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
-    let _ = fs::remove_file(path);
-    let addr = SocketAddrUnix::new(path)?;
+/// 64-bit FNV-1a hash used to derive abstract socket names shared with the C++ loader.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Abstract name of a daemon control stream socket for `workdir` and ABI:
+/// `nz_cp{32|64}_<16 lowercase hex>` (without the leading NUL rustix adds).
+pub fn daemon_socket_name_for_abi(workdir: &str, is_64bit: bool) -> String {
+    let abi = if is_64bit { "64" } else { "32" };
+    format!("nz_cp{}_{:016x}", abi, fnv1a64(workdir.as_bytes()))
+}
+
+/// Abstract name of the daemon control stream socket matching this process's ABI.
+pub fn daemon_socket_name(workdir: &str) -> String {
+    daemon_socket_name_for_abi(workdir, cfg!(target_pointer_width = "64"))
+}
+
+/// Connects to an abstract stream socket by name (without the leading NUL).
+pub fn connect_abstract_stream(name: &str) -> Result<UnixStream> {
+    let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    connect(&sock, &addr)?;
+    Ok(UnixStream::from(sock))
+}
+
+/// Abstract name of the monitor control datagram socket for `workdir`:
+/// `nz_mo_<16 lowercase hex>`.
+pub fn monitor_socket_name(workdir: &str) -> String {
+    format!("nz_mo_{:016x}", fnv1a64(workdir.as_bytes()))
+}
+
+/// Creates a `UnixListener` bound to an abstract UNIX socket name (no filesystem entry).
+pub fn unix_listener_abstract(name: &str) -> Result<UnixListener> {
+    let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
     let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     bind(&socket, &addr)?;
     listen(&socket, 128)?;
-    // Label the socket with the AOSP built-in zygote_socket type so zygote and
-    // system_server may connect on enforcing-SELinux devices without declaring a custom type.
-    match Command::new("chcon")
-        .arg("u:object_r:zygote_socket:s0")
-        .arg(path)
-        .status()
-    {
-        Ok(status) if !status.success() => {
-            log::warn!("chcon on {} exited with {}", path, status);
-        }
-        Err(e) => {
-            log::warn!("failed to run chcon on {}: {}", path, e);
-        }
-        Ok(_) => {}
-    }
-    // Open by DAC, so a late-injected system_server can reach the socket as uid 1000.
-    // This is not the gate: access is controlled by the `0550 system:system` parent
-    // directory, the `zygote_socket` label above on an enforcing device, and the
-    // per-action SO_PEERCRED checks in `handle_connection`.
-    let chmod_status = Command::new("chmod").arg("777").arg(path).status()?;
-    if !chmod_status.success() {
-        log::warn!("chmod 777 on {} exited with {}", path, chmod_status);
-    }
     Ok(UnixListener::from(socket))
 }
 
-/// Sends a datagram packet to a Unix socket path.
-pub fn unix_datagram_sendto(path: &str, buf: &[u8]) -> Result<()> {
+/// Sends a datagram packet to an abstract Unix socket by name (without the leading NUL).
+pub fn unix_datagram_sendto(name: &str, buf: &[u8]) -> Result<()> {
     let _ = set_socket_create_context(&get_current_attr().unwrap_or_default());
-    let addr = SocketAddrUnix::new(path.as_bytes())?;
+    let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
     let socket = socket(AddressFamily::UNIX, SocketType::DGRAM, None)?;
     connect(&socket, &addr)?;
     let res = sendto(socket, buf, SendFlags::empty(), &addr);

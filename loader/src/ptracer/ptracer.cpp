@@ -71,6 +71,33 @@ bool read_local_config_value(const char *key, std::string &out) {
     return found;
 }
 
+struct EntryConfig {
+    uint8_t anon_mem = 0;
+    uint8_t custom_linker = 0;
+    uint8_t plt_engine = kPltEngineYuki;
+};
+
+// Reads the runtime config once as root; the result is forwarded to libzygisk's entry()
+// as a bitmask so the injected process never opens config.prop itself.
+EntryConfig read_entry_config() {
+    EntryConfig cfg;
+    std::string value;
+    if (read_local_config_value("anonymous_memory", value) && value == "1") {
+        cfg.anon_mem = 1;
+    }
+    if (read_local_config_value("custom_linker", value) && value == "1") {
+        cfg.custom_linker = 1;
+    }
+    if (read_local_config_value("plt_engine", value)) {
+        if (value == "lsplt") {
+            cfg.plt_engine = kPltEngineLsplt;
+        } else if (value == "bytehook") {
+            cfg.plt_engine = kPltEngineByteHook;
+        }
+    }
+    return cfg;
+}
+
 std::string read_proc_selinux_ctx(pid_t pid) {
     const std::string path = "/proc/" + std::to_string(pid) + "/attr/current";
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -651,19 +678,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
          start_addr, block_size, major(lib_dev), minor(lib_dev), (unsigned long) lib_inode);
 
     if (mode == TraceMode::ZN_OTHER) {
-        std::string cfg_val;
-        const uint8_t anon_mem =
-            (read_local_config_value("anonymous_memory", cfg_val) && cfg_val == "1") ? 1 : 0;
-        const uint8_t custom_linker =
-            (read_local_config_value("custom_linker", cfg_val) && cfg_val == "1") ? 1 : 0;
-        uint8_t plt_engine = 0;
-        if (read_local_config_value("plt_engine", cfg_val)) {
-            if (cfg_val == "lsplt") {
-                plt_engine = 2;
-            } else if (cfg_val == "bytehook") {
-                plt_engine = 1;
-            }
-        }
+        const EntryConfig cfg = read_entry_config();
+        const uint8_t anon_mem = cfg.anon_mem;
+        const uint8_t custom_linker = cfg.custom_linker;
+        const uint8_t plt_engine = cfg.plt_engine;
 
         std::thread boot_thread([&]() {
             const int bfd = boot_host_fd.get();
@@ -698,6 +716,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         args.push_back(block_size);
         args.push_back(static_cast<long>(static_cast<uintptr_t>(remote_boot_fd)));
         args.push_back(mode);
+        // Config arrives in the bootstrap header for this mode; keep the 5th slot defined.
+        args.push_back(0);
         bool entry_returned = false;
         auto reported = remote_call(pid, regs, injector_entry,
                                     reinterpret_cast<uintptr_t>(libc_return_addr), args,
@@ -727,6 +747,15 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     if (remote_tmp_path == 0) return false;
     args.push_back((long) remote_tmp_path);
     args.push_back(mode);
+    uint32_t config_bits = 0;
+    if (mode != TraceMode::INIT_AGENT) {
+        const EntryConfig cfg = read_entry_config();
+        config_bits = kEntryConfigValid |
+                      (cfg.anon_mem ? kEntryConfigAnonMem : 0u) |
+                      (cfg.custom_linker ? kEntryConfigCustomLinker : 0u) |
+                      (static_cast<uint32_t>(cfg.plt_engine) << kEntryConfigPltShift);
+    }
+    args.push_back(static_cast<long>(config_bits));
 
     uintptr_t reported = 0;
     bool entry_returned = false;

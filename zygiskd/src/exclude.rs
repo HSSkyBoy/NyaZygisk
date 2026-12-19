@@ -17,7 +17,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-const DEFAULT_WORK_DIR: &str = "/data/system_de/nyazygisk";
 pub const CONFIG_FILE_NAME: &str = "config.prop";
 pub const PACKAGES_LIST_DIR: &str = "/data/system";
 pub const PACKAGES_LIST_FILE_NAME: &str = "packages.list";
@@ -42,7 +41,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            config_path: format!("{}/{}", DEFAULT_WORK_DIR, CONFIG_FILE_NAME),
+            config_path: format!("{}/{}", crate::constants::DEFAULT_WORK_DIR, CONFIG_FILE_NAME),
             packages_list_path: PACKAGES_LIST_PATH.to_owned(),
             loaded: false,
             config_mtime: None,
@@ -167,7 +166,7 @@ fn reload_if_mtime_changed(state: &mut State) -> bool {
 pub fn init(work_dir: &str) {
     let trimmed = work_dir.trim_end_matches('/');
     let base = if trimmed.is_empty() {
-        DEFAULT_WORK_DIR
+        crate::constants::DEFAULT_WORK_DIR
     } else {
         trimmed
     };

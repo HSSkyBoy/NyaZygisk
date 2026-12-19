@@ -52,7 +52,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -208,19 +207,8 @@ fn create_sweep_timer() -> io::Result<OwnedFd> {
 }
 
 fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
-    let sock_path = work_dir.join(MONITOR_SOCKET_NAME);
-    match fs::remove_file(&sock_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            log::warn!(
-                "unlink stale control socket {}: {}",
-                sock_path.display(),
-                e
-            );
-        }
-    }
-    let addr = SocketAddrUnix::new(&sock_path).map_err(io::Error::from)?;
+    let name = crate::utils::monitor_socket_name(&work_dir.to_string_lossy());
+    let addr = SocketAddrUnix::new_abstract_name(name.as_bytes()).map_err(io::Error::from)?;
     let sock = socket_with(
         AddressFamily::UNIX,
         SocketType::DGRAM,
@@ -229,9 +217,6 @@ fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
     )
     .map_err(io::Error::from)?;
     bind(&sock, &addr).map_err(io::Error::from)?;
-    if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
-        log::warn!("chmod 0600 {}: {}", sock_path.display(), e);
-    }
     Ok(sock)
 }
 
@@ -1135,8 +1120,8 @@ impl AppMonitor {
         log::info!("prepare for exit ...");
         self.recovery.cancel();
         self.allow_ptrace_recovery = false;
-        let sock_path = self.work_dir.join(MONITOR_SOCKET_NAME);
-        let _ = fs::remove_file(sock_path);
+        // Remove a stale file socket left by pre-abstract releases.
+        let _ = fs::remove_file(self.work_dir.join(MONITOR_SOCKET_NAME));
         self.tracing_state = MonitorTracingState::Exiting;
         self.stop_reason = "user requested".to_string();
         self.sync_status();

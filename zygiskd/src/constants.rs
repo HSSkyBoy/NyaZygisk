@@ -38,13 +38,14 @@ pub const MAX_LOG_LEVEL: LevelFilter = LevelFilter::Info;
 /// or hot install invalidates by renaming the live module directory away.
 pub const PATH_MODULES_DIR: &str = "/data/adb/modules";
 
-/// Default runtime work directory (`/data/system_de/nyazygisk` unless overridden at build time).
+/// Default runtime work directory (`/data/system_de/0/.nz` unless overridden at build time).
 pub const DEFAULT_WORK_DIR: &str = match option_env!("WORK_DIRECTORY") {
     Some(v) => v,
-    None => "/data/system_de/nyazygisk",
+    None => "/data/system_de/0/.nz",
 };
 
-/// Control socket filename inside the work directory (`<work_dir>/init_monitor`).
+/// Legacy file-socket filename inside the work directory (`<work_dir>/init_monitor`),
+/// only removed if left behind by pre-abstract releases.
 pub const MONITOR_SOCKET_NAME: &str = "init_monitor";
 /// Exclusive flock filename inside the work directory (`<work_dir>/init_monitor.lock`),
 /// matching `init_bridge::kLockName` for seamless hotinstall interoperability with v2.7.
@@ -75,7 +76,7 @@ pub const DAEMON_SET_ERROR_INFO: i32 = 6;
 /// IPC code indicating that the Android system server has started.
 pub const SYSTEM_SERVER_STARTED: i32 = 7;
 
-/// Commands sent over the `init_monitor` UNIX datagram control socket.
+/// Commands sent over the monitor's abstract UNIX datagram control socket.
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
 #[repr(i32)]
 pub enum MonitorCommand {
@@ -138,9 +139,9 @@ pub enum DaemonSocketAction {
     /// without connecting to `cp64.sock`.
     RegisterZnCompanionBroker,
     /// Same target plan as `GetZnPlan`, but backed by regular files labeled
-    /// `u:object_r:system_file:s0` under `<TMP_PATH>/zn_libs` for non-zygote
-    /// services whose SELinux domain forbids `su:memfd_file`. Must stay last to
-    /// match `SocketAction` in `daemon.hpp`.
+    /// `u:object_r:system_file:s0` under `<TMP_PATH>/zn_libs` (passed to the target
+    /// as an open fd, never by path) for non-zygote services whose SELinux domain
+    /// forbids `su:memfd_file`. Must stay last to match `SocketAction` in `daemon.hpp`.
     GetZnFilePlan,
 }
 
