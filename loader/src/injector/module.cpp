@@ -503,6 +503,63 @@ void ZygiskContext::run_modules_post() {
     }
 }
 
+static bool is_same_or_subpath(std::string_view path, std::string_view root) {
+    return path == root ||
+           (path.size() > root.size() && path.rfind(root, 0) == 0 && path[root.size()] == '/');
+}
+
+// Unlike leaf app processes, child zygotes (webview_zygote, app_zygote) run
+// ForkCommon() -> FileDescriptorTable::ReopenOrDetach() again on every future fork.
+// If switching the child zygote into Clean would detach a mount backing an open FD
+// inherited from zygote, every forked child aborts with ENOENT.
+static bool child_zygote_has_conflicting_fd(uint32_t info_flags, const char *process) {
+    constexpr uint32_t kKnownRoots =
+        PROCESS_ROOT_IS_MAGISK | PROCESS_ROOT_IS_KSU | PROCESS_ROOT_IS_APATCH;
+    if ((info_flags & kKnownRoots) == 0) return false;
+
+    // Read per-thread mountinfo (/proc/self/task/<tid>/mountinfo) so we do not
+    // instantiate the tgid-level /proc/self/mountinfo inode (matches
+    // clean_module_mount_traces()).
+    char proc_target[64];
+    snprintf(proc_target, sizeof(proc_target), "self/task/%ld", static_cast<long>(gettid()));
+    auto traces = check_zygote_traces(info_flags, 0, proc_target);
+    if (traces.empty()) return false;
+
+    int fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd_dir < 0) return false;
+
+    bool conflict = false;
+    char buf[4096];
+    char target[PATH_MAX];
+    int nread;
+    while (!conflict && (nread = syscall(__NR_getdents64, fd_dir, buf, sizeof(buf))) > 0) {
+        for (int bpos = 0; bpos < nread;) {
+            auto d = reinterpret_cast<struct linux_dirent64 *>(buf + bpos);
+            bpos += d->d_reclen;
+            if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
+            int fd = fast_atoi(d->d_name);
+            if (fd == fd_dir) continue;
+            ssize_t len = readlinkat(fd_dir, d->d_name, target, sizeof(target) - 1);
+            if (len <= 0 || len >= static_cast<ssize_t>(sizeof(target) - 1)) continue;
+            target[len] = '\0';
+            std::string_view fd_path(target, static_cast<size_t>(len));
+            if (fd_path[0] != '/') continue;
+            if (is_same_or_subpath(fd_path, "/dev")) continue;
+            if (fd_path.ends_with(" (deleted)")) continue;
+            for (const auto &trace : traces) {
+                if (is_same_or_subpath(fd_path, trace.target)) {
+                    LOGW("skip Clean unmount for child zygote [%s]: fd %d (%s) resides under %s",
+                         process ? process : "unknown", fd, target, trace.target.c_str());
+                    conflict = true;
+                    break;
+                }
+            }
+        }
+    }
+    close(fd_dir);
+    return conflict;
+}
+
 void ZygiskContext::app_specialize_pre() {
     uid_t uid = args.app->uid;
     const uid_t app_id = uid % 100000;
@@ -566,6 +623,16 @@ void ZygiskContext::app_specialize_pre() {
 
     flags |= APP_SPECIALIZE;
     if (!skip_zygiskd && !excluded) run_modules_pre();
+
+    // Check after run_modules_pre() so modules setting FORCE_DENYLIST_UNMOUNT cannot
+    // re-enable Clean unmount for a child zygote whose open FDs would ENOENT on fork.
+    const bool is_child_zygote =
+        (process != nullptr && strcmp(process, "webview_zygote") == 0) ||
+        (args.app->is_child_zygote != nullptr && *args.app->is_child_zygote);
+    if (is_child_zygote && (flags & DO_REVERT_UNMOUNT) &&
+        child_zygote_has_conflicting_fd(info_flags, process)) {
+        flags &= ~DO_REVERT_UNMOUNT;
+    }
 }
 
 void ZygiskContext::app_specialize_post() {
@@ -726,21 +793,17 @@ bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_f
         "/system/overlay", "/system_ext/overlay", "/vendor/overlay",
         "/odm/overlay", "/my_product",
     };
-    auto path_under = [](std::string_view path, std::string_view root) {
-        return path == root ||
-               (path.size() > root.size() && path.rfind(root, 0) == 0 && path[root.size()] == '/');
-    };
     bool has_resource_overlay = false;
     for (const auto &trace : traces) {
         std::string_view target(trace.target);
         // /product/bin holds system binaries; keep that legacy exception with a real
         // path boundary so /product/binary is not treated as /product/bin.
-        if (path_under(target, "/product") && !path_under(target, "/product/bin")) {
+        if (is_same_or_subpath(target, "/product") && !is_same_or_subpath(target, "/product/bin")) {
             has_resource_overlay = true;
             break;
         }
         for (std::string_view root : protected_overlay_roots) {
-            if (path_under(target, root)) {
+            if (is_same_or_subpath(target, root)) {
                 has_resource_overlay = true;
                 break;
             }
