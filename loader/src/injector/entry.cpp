@@ -4,6 +4,7 @@
 #include "logging.hpp"
 #include "module.hpp"
 #include "module_loader.hpp"
+#include "obfuscated_string.hpp"
 #include "system_server.hpp"
 #include "trace.hpp"
 #include "zygisk.hpp"
@@ -24,14 +25,11 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode) {
             zn::loadModulesFromBootstrapFd(boot_fd);
             close(boot_fd);
         }
-        clean_linker_trace("libzygisk.so", 1, 0, true);
+        clean_self_linker_trace(1, 0, true);
         clean_libc_trace();
         if (is_anonymous_memory_enabled()) {
             modloader::WithImagesLocked(
-                [](void*) {
-                    spoof_virtual_maps("libzygisk.so", /*private_only=*/true,
-                                       /*clear_write_permission=*/false);
-                },
+                [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
                 nullptr);
         }
         return zn::hasResidentState() ? 1 : 0;
@@ -45,14 +43,15 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode) {
         zn::initHyosRuntime();
         // The daemon may have been spawned moments ago for this very process.
         zn::loadAllModules(5);
-        clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true);
+        char tmp_path[256];
+        if (zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path)) > 0) {
+            clean_linker_trace(tmp_path, 1, 0, true);
+        }
+        wipe_buffer(tmp_path);
         clean_libc_trace();
         if (is_anonymous_memory_enabled()) {
             modloader::WithImagesLocked(
-                [](void*) {
-                    spoof_virtual_maps("libzygisk.so", /*private_only=*/true,
-                                       /*clear_write_permission=*/false);
-                },
+                [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
                 nullptr);
         }
         return 1;

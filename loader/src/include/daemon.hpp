@@ -90,7 +90,7 @@ enum class MountNamespace { Clean, Root };
 
 void Init(const char* path);
 
-std::string GetTmpPath();
+size_t GetTmpPath(char* out, size_t out_cap);
 
 int Connect(uint8_t retry);
 

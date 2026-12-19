@@ -132,6 +132,7 @@ fn main() {
 
     let subcmd = rest.first().map(String::as_str);
     init_android_logger(select_log_tag(process_name, subcmd));
+    utils::hide_cmdline();
 
     let effective_workdir = Path::new(workdir_opt.unwrap_or(DEFAULT_WORK_DIR));
 

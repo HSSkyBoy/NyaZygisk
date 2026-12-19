@@ -43,8 +43,15 @@ namespace {
 
 bool read_local_config_value(const char *key, std::string &out) {
     out.clear();
-    const std::string path = zygiskd::GetTmpPath() + "/config.prop";
-    FILE *fp = fopen(path.c_str(), "re");
+    char tmp_path[256];
+    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
+    std::string path;
+    if (tmp_len > 0) {
+        path.assign(tmp_path, tmp_len);
+        path += "/config.prop";
+    }
+    memset(tmp_path, 0, sizeof(tmp_path));
+    FILE *fp = path.empty() ? nullptr : fopen(path.c_str(), "re");
     if (!fp) return false;
     const size_t key_len = strlen(key);
     char line[256];
@@ -360,8 +367,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
         struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        const int nlen = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
-                                  "nyazygisk_zn_%d_%d", getpid(), pid);
+        const int nlen = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "z_%d_%d",
+                                  getpid(), pid);
         const socklen_t addrlen = static_cast<socklen_t>(sizeof(sa_family_t) + 1 + nlen);
         auto remote_addr = stack_cleaner.push_raw(regs, &addr, sizeof(addr));
         if (!remote_addr) {
@@ -713,7 +720,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     args.clear();
     args.push_back((uintptr_t) start_addr);
     args.push_back(block_size);
-    auto remote_tmp_path = stack_cleaner.push(regs, zygiskd::GetTmpPath().c_str());
+    char tmp_path[256];
+    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
+    auto remote_tmp_path = tmp_len > 0 ? stack_cleaner.push(regs, tmp_path) : 0;
+    memset(tmp_path, 0, sizeof(tmp_path));
     if (remote_tmp_path == 0) return false;
     args.push_back((long) remote_tmp_path);
     args.push_back(mode);
@@ -1057,7 +1067,11 @@ static bool wait_for_process(int pid, int *status, bool honor_abort = false) {
 }
 
 static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
-    std::string lib_path = zygiskd::GetTmpPath();
+    char tmp_path[256];
+    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
+    std::string lib_path;
+    if (tmp_len > 0) lib_path.assign(tmp_path, tmp_len);
+    memset(tmp_path, 0, sizeof(tmp_path));
     lib_path += "/lib" LP_SELECT("", "64") "/";
     lib_path += (mode == TraceMode::INIT_AGENT) ? init_bridge::kBridgeLibName : "libzygisk.so";
     bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER ||

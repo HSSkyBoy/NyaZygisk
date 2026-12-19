@@ -151,7 +151,7 @@ pub fn send_rearm_command(work_dir: &Path, quiet: bool) -> Option<RearmResult> {
             }
         };
 
-        let local_name = format!("nyazygisk_ctl_{}_{}", std::process::id(), attempt);
+        let local_name = format!("c{}_{}", std::process::id(), attempt);
         let local_addr = match SocketAddrUnix::new_abstract_name(local_name.as_bytes()) {
             Ok(a) => a,
             Err(e) => {

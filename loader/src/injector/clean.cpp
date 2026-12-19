@@ -25,19 +25,13 @@
 
 #include "atexit.hpp"
 #include "cfi.hpp"
+#include "daemon.hpp"
 #include "dl.hpp"
 #include "fossil.hpp"
 #include "logging.hpp"
+#include "obfuscated_string.hpp"
 #include "solist.hpp"
 #include "zygisk.hpp"
-
-#define _NYAZYGISK_STR(x) #x
-#define NYAZYGISK_STR(x) _NYAZYGISK_STR(x)
-#ifdef WORK_DIRECTORY
-constexpr const char *kConfigPath = NYAZYGISK_STR(WORK_DIRECTORY) "/config.prop";
-#else
-constexpr const char *kConfigPath = "/data/system_de/nyazygisk/config.prop";
-#endif
 
 void clean_libc_trace() {
     const auto status = Atexit::scrubFingerprint();
@@ -59,12 +53,34 @@ bool clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded
     return dropped;
 }
 
+bool clean_self_linker_trace(size_t loaded_modules, size_t unloaded_modules, bool unload_soinfo,
+                             uintptr_t *out_base, size_t *out_size) {
+    char name_buf[kSelfLibraryName.size()];
+    auto name = kSelfLibraryName.decode(name_buf);
+    bool dropped = clean_linker_trace(name.data(), loaded_modules, unloaded_modules, unload_soinfo,
+                                      out_base, out_size);
+    wipe_buffer(name_buf);
+    return dropped;
+}
+
 // Reads the trimmed value of the last `key=...` line in config.prop into `out`.
 bool read_config_value(const char *key, char *out, size_t out_len) {
     if (key == nullptr || key[0] == '\0' || out == nullptr || out_len == 0) return false;
     out[0] = '\0';
 
-    FILE *fp = fopen(kConfigPath, "re");
+    constexpr std::string_view kConfigName = "/config.prop";
+    char tmp_path[256];
+    char config_path[288];
+    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
+    if (tmp_len == 0 || tmp_len + kConfigName.size() >= sizeof(config_path)) {
+        wipe_buffer(tmp_path);
+        return false;
+    }
+    memcpy(config_path, tmp_path, tmp_len);
+    memcpy(config_path + tmp_len, kConfigName.data(), kConfigName.size() + 1);
+    wipe_buffer(tmp_path);
+    FILE *fp = fopen(config_path, "re");
+    wipe_buffer(config_path);
     if (fp == nullptr) return false;
 
     const size_t key_len = strlen(key);
@@ -606,6 +622,13 @@ int spoof_virtual_maps(const char *path_substr, bool private_only, bool clear_wr
     int done = anonymize_ranges(ranges, nr, clear_write_permission);
     LOGV("maps-spoof: anonymized %d/%d segment(s) matching '%s'", done, nr, path_substr);
     return done;
+}
+
+void spoof_self_library_maps(bool clear_write_permission) {
+    char name_buf[kSelfLibraryName.size()];
+    auto name = kSelfLibraryName.decode(name_buf);
+    spoof_virtual_maps(name.data(), /*private_only=*/true, clear_write_permission);
+    wipe_buffer(name_buf);
 }
 
 

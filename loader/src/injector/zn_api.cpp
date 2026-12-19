@@ -1,3 +1,4 @@
+#include "obfuscated_string.hpp"
 #include "zn_api.hpp"
 #include "daemon.hpp"
 
@@ -139,7 +140,10 @@ int api_connectCompanion(void* handle) {
     }
     // TraceMode::ZN_OTHER never calls zygiskd::Init(path), so GetTmpPath() is empty
     // and direct cp64.sock fallback would attempt to connect to "/cp64.sock".
-    if (zygiskd::GetTmpPath().empty()) {
+    char tmp_path[256];
+    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
+    wipe_buffer(tmp_path);
+    if (tmp_len == 0) {
         return -1;
     }
     return zygiskd::ConnectZnCompanion(h->lib_path);
@@ -285,8 +289,7 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
     if (g_hyos_anon_mem) {
         modloader::WithImagesLocked(
             [](void*) {
-                spoof_virtual_maps("libzygisk.so", /*private_only=*/true,
-                                   /*clear_write_permission=*/false);
+                spoof_self_library_maps(/*clear_write_permission=*/false);
                 spoof_module_maps(/*clear_write_permission=*/true);
             },
             nullptr);

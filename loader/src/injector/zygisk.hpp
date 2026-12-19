@@ -30,6 +30,9 @@ bool clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded
                         bool unload_soinfo, uintptr_t *out_base = nullptr,
                         size_t *out_size = nullptr);
 
+bool clean_self_linker_trace(size_t loaded_modules, size_t unloaded_modules, bool unload_soinfo,
+                             uintptr_t *out_base = nullptr, size_t *out_size = nullptr);
+
 bool read_config_value(const char *key, char *out, size_t out_len);
 void set_config_overrides(bool anon_mem, bool custom_linker, bool lsplt_engine);
 bool is_anonymous_memory_enabled();
@@ -55,6 +58,8 @@ int spoof_fd_maps(int fd, bool private_only = true);
 int spoof_loaded_object_maps(uintptr_t address, bool private_only = true);
 
 void spoof_module_maps(bool clear_write_permission);
+
+void spoof_self_library_maps(bool clear_write_permission);
 
 void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor);
 

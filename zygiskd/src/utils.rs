@@ -269,6 +269,34 @@ pub fn unix_datagram_sendto(path: &str, buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Hides the process command line from `/proc/<pid>/cmdline` by collapsing the kernel's
+/// argv range to its end (the same ZN-style argv hiding). The kernel keeps serving the
+/// original `comm`, so process names stay intact while `--workdir ...` arguments vanish.
+pub fn hide_cmdline() {
+    const PR_SET_MM: libc::c_int = 35;
+    const PR_SET_MM_ARG_START: libc::c_ulong = 8;
+    const PR_SET_MM_ARG_END: libc::c_ulong = 9;
+    let Ok(stat) = fs::read_to_string("/proc/self/stat") else {
+        return;
+    };
+    let Some(rparen) = stat.rfind(')') else {
+        return;
+    };
+    let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+    // Field 3 (state) is index 0; field 49 (arg_end) is index 46.
+    let Some(arg_end) = fields
+        .get(46)
+        .and_then(|s| s.parse::<libc::c_ulong>().ok())
+    else {
+        return;
+    };
+    // SAFETY: plain prctl(2) calls with integer arguments; failures are harmless.
+    unsafe {
+        let _ = libc::prctl(PR_SET_MM, PR_SET_MM_ARG_START, arg_end, 0, 0);
+        let _ = libc::prctl(PR_SET_MM, PR_SET_MM_ARG_END, arg_end, 0, 0);
+    }
+}
+
 /// Checks if a Unix socket is still alive and connected using `poll`.
 pub fn is_socket_alive(stream: &UnixStream) -> bool {
     let pfd = libc::pollfd {

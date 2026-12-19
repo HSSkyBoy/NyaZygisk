@@ -14,6 +14,7 @@
 #include "daemon.hpp"
 #include "logging.hpp"
 #include "module.hpp"
+#include "obfuscated_string.hpp"
 
 namespace {
 
@@ -154,7 +155,13 @@ void* run_system_server_hooks(void*) {
     LOGV("triggering server_specialize_post");
     ctx.server_specialize_post();
 
-    clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true);
+    {
+        char tmp_path[256];
+        if (zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path)) > 0) {
+            clean_linker_trace(tmp_path, 1, 0, true);
+        }
+        wipe_buffer(tmp_path);
+    }
 
     // 5. Clean up the local JNI reference to prevent memory leaks in the ART
     if (gids) {

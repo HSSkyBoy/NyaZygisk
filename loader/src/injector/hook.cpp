@@ -20,6 +20,7 @@
 #include "misc.hpp"
 #include "module.hpp"
 #include "module_loader.hpp"
+#include "obfuscated_string.hpp"
 #include "zn_hook.hpp"
 #include "zn_loader.hpp"
 #include "zygisk.hpp"
@@ -253,10 +254,7 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
             // Hold the image lock so resident modules cannot write our .data
             // (g_images) mid copy-and-mremap. Our .data/.bss must stay writable.
             modloader::WithImagesLocked(
-                [](void *) {
-                    spoof_virtual_maps("libzygisk.so", /*private_only=*/true,
-                                       /*clear_write_permission=*/false);
-                },
+                [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
                 nullptr);
         }
         if (g_hook->should_unmap) {
@@ -613,8 +611,11 @@ bool hook_entry(void *start_addr, size_t block_size) {
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
-    g_hook->linker_trace_cleaned = clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true,
-                                                      &reserved_base, &reserved_size);
+    char tmp_path[256];
+    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
+    g_hook->linker_trace_cleaned = tmp_len > 0 && clean_linker_trace(tmp_path, 1, 0, true,
+                                                                     &reserved_base, &reserved_size);
+    wipe_buffer(tmp_path);
     if (!g_hook->linker_trace_cleaned) {
         LOGE("failed to drop libzygisk.so from linker solist; keeping mapping to prevent "
              "dl_iterate_phdr crashes");

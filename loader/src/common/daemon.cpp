@@ -7,7 +7,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <array>
 #include <climits>
+#include <cstring>
 
 #include "logging.hpp"
 #include "socket_utils.hpp"
@@ -34,11 +36,32 @@ static_assert(sizeof(ShmLayout) == sizeof(uint32_t) * (1 + SHM_HASH_MAP_SIZE * 2
 }  // namespace constants
 
 namespace zygiskd {
-static std::string TMP_PATH;
+namespace {
+constexpr size_t kMaxTmpPath = 255;
+constexpr unsigned char kTmpPathKey = 0x6d;
+std::array<unsigned char, kMaxTmpPath + 1> g_tmp_path_enc{};
+std::atomic<size_t> g_tmp_path_len{0};
+
+inline unsigned char tmp_path_mask(size_t i) {
+    return static_cast<unsigned char>(kTmpPathKey + static_cast<unsigned char>(i * 0x9dU));
+}
+}  // namespace
+
 static constants::ShmLayout *g_shm_base = nullptr;
 static bool g_shm_init_attempted = false;
 
-void Init(const char *path) { TMP_PATH = path; }
+void Init(const char *path) {
+    if (path == nullptr) {
+        g_tmp_path_enc.fill(0);
+        g_tmp_path_len.store(0, std::memory_order_release);
+        return;
+    }
+    size_t len = strnlen(path, kMaxTmpPath);
+    for (size_t i = 0; i <= len; ++i) {
+        g_tmp_path_enc[i] = static_cast<unsigned char>(path[i]) ^ tmp_path_mask(i);
+    }
+    g_tmp_path_len.store(len, std::memory_order_release);
+}
 
 void UnmapSharedMemory() {
     if (g_shm_base) {
@@ -47,7 +70,17 @@ void UnmapSharedMemory() {
     }
 }
 
-std::string GetTmpPath() { return TMP_PATH; }
+size_t GetTmpPath(char *out, size_t out_cap) {
+    size_t len = g_tmp_path_len.load(std::memory_order_acquire);
+    if (out == nullptr || out_cap == 0 || len > kMaxTmpPath || len + 1 > out_cap) {
+        if (out != nullptr && out_cap > 0) out[0] = '\0';
+        return 0;
+    }
+    for (size_t i = 0; i <= len; ++i) {
+        out[i] = static_cast<char>(g_tmp_path_enc[i] ^ tmp_path_mask(i));
+    }
+    return len;
+}
 
 // Bounds how long a request can block on the daemon once connected. Without this,
 // a stalled or overloaded daemon leaves the caller (potentially a zygote/app
@@ -69,13 +102,23 @@ int Connect(uint8_t retry) {
         .sun_family = AF_UNIX,
         .sun_path = {0},
     };
-    auto socket_path = GetTmpPath() + kCPSocketName;
-    if (socket_path.size() >= sizeof(addr.sun_path)) {
-        LOGE("socket path too long: %s", socket_path.c_str());
+    char tmp_path[kMaxTmpPath + 1];
+    size_t tmp_len = GetTmpPath(tmp_path, sizeof(tmp_path));
+    const size_t name_len = strlen(kCPSocketName);
+    char socket_path[sizeof(addr.sun_path)];
+    const bool path_ok = tmp_len > 0 && tmp_len + name_len < sizeof(socket_path);
+    if (path_ok) {
+        memcpy(socket_path, tmp_path, tmp_len);
+        memcpy(socket_path + tmp_len, kCPSocketName, name_len + 1);
+    }
+    memset(tmp_path, 0, sizeof(tmp_path));
+    if (!path_ok) {
+        LOGE("socket path invalid or too long");
         errno = ENAMETOOLONG;
         return -1;
     }
-    memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
+    memcpy(addr.sun_path, socket_path, tmp_len + name_len + 1);
+    memset(socket_path, 0, sizeof(socket_path));
     socklen_t socklen = sizeof(addr);
 
     while (retry--) {
