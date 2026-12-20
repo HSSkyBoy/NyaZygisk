@@ -284,6 +284,9 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
 
             delete g_hook;
             g_hook = nullptr;
+            // Release LSPlt and idle YukiPLT heap storage before musttail munmap skips .fini_array.
+            static_cast<void>(lsplt::ResetState());
+            zn::hook::trimIdleStorage();
             // Clear orphaned kCfiUncheckedShadow slots for libzygisk.so right before
             // unmapping, skipping any 256 KiB granule shared with another exec VMA.
             clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(start_addr), block_size);

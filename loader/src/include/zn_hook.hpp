@@ -30,6 +30,10 @@ void afterForkChild();
 // (so libzygisk.so and its dispatch stubs must stay mapped).
 bool hasActiveHooks();
 
+// Reclaims idle YukiPLT storage if YukiPLT was initialized in this process and
+// has no active hooks remaining (no-op if YukiPLT was never initialized).
+void trimIdleStorage();
+
 // Multi-module chain-capable PLT hook. Calling with hook == previously returned
 // *original unhooks that module's entry without disrupting other modules in the chain.
 bool pltHook(void* base, const char* symbol, void* hook, void** original);

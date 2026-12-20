@@ -1,6 +1,7 @@
 [submodule "loader/src/external/lsplt"]
 	path = loader/src/external/lsplt
-	url = https://github.com/JingMatrix/LSPlt
+	url = https://github.com/HSSkyBoy/LSPlt.git
+	branch = master
 [submodule "loader/src/external/dobby"]
 	path = loader/src/external/dobby
 	url = https://github.com/LSPosed/Dobby.git

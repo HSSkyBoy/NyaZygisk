@@ -20,7 +20,7 @@ use std::ffi::c_char;
 use std::fs;
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 // --- KernelSU Communication Method Enum & Cached State ---
 
@@ -49,6 +49,11 @@ struct DetectionResult {
 /// one-shot detection and caching strategy. It ensures that the detection logic is
 /// thread-safe and executes exactly once.
 static KSU_RESULT: OnceLock<Option<DetectionResult>> = OnceLock::new();
+
+/// Path to the Android 17 (API 37+) Rust native isolated-service zygote binary.
+const ZYGOTE_NEXT_PATH: &str = "/system/bin/zygote_next";
+static HAS_ZYGOTE_NEXT: OnceLock<bool> = OnceLock::new();
+static ZYGOTE_NEXT_UMOUNT_LOGGED: Once = Once::new();
 
 // --- Modern `ioctl` Interface Constants and Structs ---
 
@@ -287,15 +292,29 @@ pub fn uid_is_manager(uid: i32) -> bool {
     }
 }
 
+fn has_zygote_next_at(path: &Path) -> bool {
+    path.exists()
+}
+
+fn has_zygote_next() -> bool {
+    *HAS_ZYGOTE_NEXT.get_or_init(|| has_zygote_next_at(Path::new(ZYGOTE_NEXT_PATH)))
+}
+
 /// Toggles KernelSU's in-kernel per-app module unmount (`kernel_umount`).
 ///
-/// NeoZygisk unmounts module traces itself, so the kernel feature must be turned off:
-/// leaving it on would let the kernel unmount in parallel with — and out of step with —
-/// our own logic (for example the `/product` resource-overlay carve-out we deliberately
-/// keep, see JingMatrix/NeoZygisk#26).
+/// On Android <= 16 (API <= 36), NyaZygisk handles mount cleanup for all `app_process`
+/// children via its Clean mount namespace (`setns(CLONE_NEWNS)`), so KernelSU's in-kernel
+/// `kernel_umount` is turned off to avoid out-of-step or double unmounts (for example the
+/// `/product` resource-overlay carve-out we deliberately preserve, see JingMatrix/NeoZygisk#26).
+///
+/// On Android 17+ (API 37+), `/system/bin/zygote_next` spawns native isolated services
+/// outside `app_process`. Until dedicated `zygote_next` CleanNs isolation is implemented,
+/// we leave KernelSU's `kernel_umount` enabled as fallback: `app_process` children still
+/// switch into the Clean mount namespace (`unshare`/`setns`) before `setresuid` triggers
+/// `kernel_umount`, while `zygote_next` children continue to receive `kernel_umount` coverage.
 ///
 /// Only modern (ioctl) KernelSU exposes this feature; on legacy prctl KernelSU or any
-/// other root solution this is a no-op returning `false`.
+/// other root solution this is a no-op.
 pub fn disable_kernel_umount() {
     let Some(result) = KSU_RESULT.get().and_then(|result| result.as_ref()) else {
         return;
@@ -303,6 +322,16 @@ pub fn disable_kernel_umount() {
     let Method::Ioctl(fd) = result.method else {
         return;
     };
+
+    if has_zygote_next() {
+        ZYGOTE_NEXT_UMOUNT_LOGGED.call_once(|| {
+            info!(
+                "{} detected (Android 17+ native isolated services); preserving KernelSU kernel_umount as fallback until native zygote_next isolation is implemented",
+                ZYGOTE_NEXT_PATH
+            );
+        });
+        return;
+    }
 
     if let Ok((value, supported)) = get_feature_ioctl(fd, KSU_FEATURE_KERNEL_UMOUNT) {
         if (supported & KSU_FEATURE_FLAG_SUPPORTED) == 0 || value == 0 {
@@ -525,4 +554,26 @@ fn uid_is_manager_prctl(uid: i32) -> bool {
         return s.st_uid == uid as u32;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_zygote_next_binary_presence() {
+        let base = std::env::temp_dir().join(format!(
+            "nyazygisk_zygote_next_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let fake_bin = base.join("zygote_next");
+        assert!(!has_zygote_next_at(&fake_bin));
+        fs::write(&fake_bin, b"").unwrap();
+        assert!(has_zygote_next_at(&fake_bin));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

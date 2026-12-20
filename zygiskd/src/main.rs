@@ -19,7 +19,7 @@
 //! |    & creates sealed memfd |                                 |                             |
 //! |                           |                                 |                             |
 //! | 2. Listens on Unix socket |                                 |                             |
-//! |  (abstract nz_cp32/64)    |                                 |                             |
+//! |  (abstract 32-hex sock)   |                                 |                             |
 //! |                           | <-[ 3.    Zygisk connects   ]-- |                             |
 //! |                           |                                 |                             |
 //! |                           | <-[ 4.  Requests module FDs ]-- |                             |

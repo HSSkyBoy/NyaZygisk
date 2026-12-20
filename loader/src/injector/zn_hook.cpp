@@ -838,6 +838,7 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
     }
 #else
     (void) base;
+    (void) chain;
 #endif
     void* patched_prev = nullptr;
     if (!lspltPatchRaw(entry.dev, entry.inode, symbol, new_got_target, &patched_prev)) {
@@ -939,6 +940,14 @@ bool hasActiveHooks() {
         if (!g_plt_chains.empty()) return true;
     }
     return false;
+}
+
+void trimIdleStorage() {
+#ifndef __riscv
+    if (!g_yukiplt_used.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_plt_mutex);
+    trimYukiStorageIfIdleLocked();
+#endif
 }
 
 bool inlineHook(void* target, void* addr, void** original) {
