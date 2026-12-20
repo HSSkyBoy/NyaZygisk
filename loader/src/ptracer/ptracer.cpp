@@ -36,6 +36,7 @@
 #include "logging.hpp"
 #include "main.hpp"
 #include "misc.hpp"
+#include "obfuscated_string.hpp"
 #include "socket_utils.hpp"
 #include "utils.hpp"
 
@@ -740,10 +741,28 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     args.clear();
     args.push_back((uintptr_t) start_addr);
     args.push_back(block_size);
-    char tmp_path[256];
-    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
-    auto remote_tmp_path = tmp_len > 0 ? stack_cleaner.push(regs, tmp_path) : 0;
-    memset(tmp_path, 0, sizeof(tmp_path));
+    std::array<char, 256> tmp_path{};
+    ScopedWipe wipe_tmp(tmp_path);
+    const size_t tmp_len = zygiskd::GetTmpPath(tmp_path.data(), tmp_path.size());
+    uintptr_t remote_tmp_path = 0;
+    if (tmp_len > 0) {
+        if (mode == TraceMode::INIT_AGENT) {
+            // sb_helper_configure() expects the plain work directory path (it reads
+            // <workdir>/.salt and <workdir>/init_targets directly via syscalls).
+            remote_tmp_path = stack_cleaner.push(regs, tmp_path.data());
+        } else {
+            std::string entry_path(tmp_path.data(), tmp_len);
+            ScopedWipe wipe_entry(entry_path);
+            std::array<char, init_bridge::kSaltHexLen + 1> salt{};
+            ScopedWipe wipe_salt(salt);
+            if (read_boot_salt(std::string_view(tmp_path.data(), tmp_len), salt.data(),
+                               salt.size()) == init_bridge::kSaltHexLen) {
+                entry_path.push_back('\x1f');
+                entry_path.append(salt.data(), init_bridge::kSaltHexLen);
+            }
+            remote_tmp_path = stack_cleaner.push(regs, entry_path.c_str());
+        }
+    }
     if (remote_tmp_path == 0) return false;
     args.push_back((long) remote_tmp_path);
     args.push_back(mode);

@@ -14,18 +14,31 @@ add_library(common STATIC ${COMMON_SRC_LIST})
 target_include_directories(common PRIVATE include external/lzma)
 target_link_libraries(common log lzma)
 
+# Quiet build of `common` for libzygisk.so in Release: strips injector format strings
+# and LOG_TAG while keeping full logging in `common` for libzygisk_ptrace.so.
+add_library(common_injector STATIC ${COMMON_SRC_LIST})
+target_include_directories(common_injector PRIVATE include external/lzma)
+target_compile_definitions(common_injector PRIVATE $<$<NOT:$<CONFIG:Debug>>:ZYGISK_INJECTOR_NO_LOG>)
+target_link_libraries(common_injector log lzma)
+
 # From-scratch module loader (keeps Zygisk/ZN modules out of the dynamic
 # linker's solist; see linker/linker.hpp).
 aux_source_directory(linker LINKER_SRC_LIST)
 add_library(modlinker STATIC ${LINKER_SRC_LIST})
 target_include_directories(modlinker PRIVATE include linker)
+target_compile_definitions(modlinker PRIVATE $<$<NOT:$<CONFIG:Debug>>:ZYGISK_INJECTOR_NO_LOG>)
 target_link_libraries(modlinker log)
 
 aux_source_directory(injector INJECTOR_SRC_LIST)
 add_library(zygisk SHARED ${INJECTOR_SRC_LIST})
+# Suppress CMake's automatic -Wl,-soname,libzygisk.so (emitted after LINK_OPTIONS)
+# so our neutral DT_SONAME below is the sole SONAME while the output file stays libzygisk.so.
+set_target_properties(zygisk PROPERTIES NO_SONAME ON)
 target_compile_options(zygisk PRIVATE -Wno-invalid-offsetof -Wno-unused-private-field)
+target_compile_definitions(zygisk PRIVATE $<$<NOT:$<CONFIG:Debug>>:ZYGISK_INJECTOR_NO_LOG>)
 target_include_directories(zygisk PRIVATE include external/lzma linker)
-target_link_libraries(zygisk log common modlinker lsplt_static lzma)
+target_link_libraries(zygisk log common_injector modlinker lsplt_static lzma)
+target_link_options(zygisk PRIVATE "-Wl,--as-needed" "-Wl,-soname,libandroid_compat.so")
 if(NOT ANDROID_ABI STREQUAL "riscv64")
     target_include_directories(zygisk PRIVATE external/dobby/include external/bhook/bytehook/src/main/cpp/include)
     target_link_libraries(zygisk dobby bytehook_static yukiplt_static)

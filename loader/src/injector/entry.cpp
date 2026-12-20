@@ -113,6 +113,7 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
  *             the handler was registered while we have actually blocked it.
  */
 extern "C" int __cxa_atexit(void (*func)(void*), void* arg, void* dso) {
+#if !defined(NDEBUG) && !defined(ZYGISK_INJECTOR_NO_LOG)
     // Dl_info will be filled with information about the library
     // containing the function pointer 'func'.
     Dl_info info;
@@ -130,6 +131,11 @@ extern "C" int __cxa_atexit(void (*func)(void*), void* arg, void* dso) {
         // dladdr() failed. We can still log the raw pointer.
         LOGV("atexit registration BLOCKED for function at %p without library information).", func);
     }
+#else
+    (void) func;
+    (void) arg;
+    (void) dso;
+#endif
 
     return 0;
 }

@@ -44,23 +44,61 @@ static_assert(sizeof(ShmLayout) == sizeof(uint32_t) * (1 + SHM_HASH_MAP_SIZE * 2
 namespace zygiskd {
 namespace {
 constexpr size_t kMaxTmpPath = 255;
+constexpr size_t kSockSaltLen = 32;
 constexpr unsigned char kTmpPathKey = 0x6d;
+constexpr unsigned char kSockSaltKey = 0xa5;
+constexpr char kInitSaltSeparator = '\x1f';
+
 std::array<unsigned char, kMaxTmpPath + 1> g_tmp_path_enc{};
 std::atomic<size_t> g_tmp_path_len{0};
+std::array<unsigned char, kSockSaltLen + 1> g_sock_salt_enc{};
+std::atomic<size_t> g_sock_salt_len{0};
 
-inline unsigned char tmp_path_mask(size_t i) {
+constexpr unsigned char tmp_path_mask(size_t i) noexcept {
     return static_cast<unsigned char>(kTmpPathKey + static_cast<unsigned char>(i * 0x9dU));
 }
 
-// 64-bit FNV-1a over the work directory; zygiskd derives the same value to bind the
-// daemon socket under an abstract name (see utils::daemon_socket_name in Rust).
-uint64_t Fnv1a64(const char *data, size_t len) {
+constexpr unsigned char sock_salt_mask(size_t i) noexcept {
+    return static_cast<unsigned char>(kSockSaltKey + static_cast<unsigned char>(i * 0xb3U));
+}
+
+constexpr bool is_lower_hex(char c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+// 64-bit domain-separated FNV-1a: hashes domain || '\0' || workdir || '\0' || salt.
+// Must match utils::fnv1a64_domain in zygiskd/src/utils.rs bit-for-bit.
+constexpr uint64_t Fnv1a64Domain(std::string_view domain, std::string_view workdir,
+                                 std::string_view salt) noexcept {
     uint64_t hash = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        hash ^= static_cast<unsigned char>(data[i]);
+    auto feed = [&](std::string_view part) {
+        for (const char c : part) {
+            hash ^= static_cast<unsigned char>(c);
+            hash *= 1099511628211ULL;
+        }
+    };
+    auto feed_nul = [&]() {
+        hash ^= 0U;
         hash *= 1099511628211ULL;
-    }
+    };
+    feed(domain);
+    feed_nul();
+    feed(workdir);
+    feed_nul();
+    feed(salt);
     return hash;
+}
+
+size_t GetSockSalt(char *out, size_t out_cap) noexcept {
+    const size_t len = g_sock_salt_len.load(std::memory_order_acquire);
+    if (out == nullptr || out_cap == 0 || len == 0 || len > kSockSaltLen || len + 1 > out_cap) {
+        if (out != nullptr && out_cap > 0) out[0] = '\0';
+        return 0;
+    }
+    for (size_t i = 0; i <= len; ++i) {
+        out[i] = static_cast<char>(g_sock_salt_enc[i] ^ sock_salt_mask(i));
+    }
+    return len;
 }
 }  // namespace
 
@@ -68,16 +106,43 @@ static constants::ShmLayout *g_shm_base = nullptr;
 static bool g_shm_init_attempted = false;
 
 void Init(const char *path) {
+    g_sock_salt_enc.fill(0);
+    g_sock_salt_len.store(0, std::memory_order_release);
     if (path == nullptr) {
         g_tmp_path_enc.fill(0);
         g_tmp_path_len.store(0, std::memory_order_release);
         return;
     }
-    size_t len = strnlen(path, kMaxTmpPath);
-    for (size_t i = 0; i <= len; ++i) {
-        g_tmp_path_enc[i] = static_cast<unsigned char>(path[i]) ^ tmp_path_mask(i);
+
+    // Optional "\x1f<32-hex-salt>" suffix carries the per-boot socket salt from ptracer
+    // without changing entry()'s ABI or making libzygisk.so open files on disk.
+    const size_t total_len = strnlen(path, kMaxTmpPath + 1 + kSockSaltLen);
+    const std::string_view full(path, total_len);
+    const size_t sep = full.find(kInitSaltSeparator);
+    const std::string_view workdir =
+        (sep == std::string_view::npos) ? full.substr(0, std::min(full.size(), kMaxTmpPath))
+                                        : full.substr(0, std::min(sep, kMaxTmpPath));
+
+    for (size_t i = 0; i < workdir.size(); ++i) {
+        g_tmp_path_enc[i] = static_cast<unsigned char>(workdir[i]) ^ tmp_path_mask(i);
     }
-    g_tmp_path_len.store(len, std::memory_order_release);
+    g_tmp_path_enc[workdir.size()] = tmp_path_mask(workdir.size());
+    g_tmp_path_len.store(workdir.size(), std::memory_order_release);
+
+    if (sep != std::string_view::npos) {
+        const std::string_view salt = full.substr(sep + 1);
+        bool valid_salt = salt.size() == kSockSaltLen;
+        for (size_t i = 0; valid_salt && i < salt.size(); ++i) {
+            if (!is_lower_hex(salt[i])) valid_salt = false;
+        }
+        if (valid_salt) {
+            for (size_t i = 0; i < kSockSaltLen; ++i) {
+                g_sock_salt_enc[i] = static_cast<unsigned char>(salt[i]) ^ sock_salt_mask(i);
+            }
+            g_sock_salt_enc[kSockSaltLen] = sock_salt_mask(kSockSaltLen);
+            g_sock_salt_len.store(kSockSaltLen, std::memory_order_release);
+        }
+    }
 }
 
 void UnmapSharedMemory() {
@@ -115,10 +180,12 @@ static void SetSocketTimeout(int fd, int timeout_ms) {
 }
 
 int Connect(uint8_t retry) {
-    // The daemon listens on an abstract AF_UNIX socket named
-    // "nz_cp{32|64}_<fnv1a64(workdir)>". An abstract name has no filesystem path, so
-    // it never shows up in /proc/net/unix and uid-1000 system_server can connect
-    // without traversing the root-only /data/adb work directory.
+    // The daemon listens on a prefix-free 32-hex abstract AF_UNIX socket derived
+    // from the work directory and per-boot random salt (domains d64a/d64b on LP64,
+    // d32a/d32b on LP32). Abstract sockets DO appear in /proc/net/unix with an '@'
+    // prefix; hiding relies on the unguessable per-boot salt stored in root-only
+    // 0600 <workdir>/.salt, while letting uid-1000 system_server connect without
+    // traversing the root-only work directory.
     std::array<char, kMaxTmpPath + 1> tmp_path{};
     ScopedWipe wipe_tmp(tmp_path);
     const size_t tmp_len = GetTmpPath(tmp_path.data(), tmp_path.size());
@@ -127,14 +194,32 @@ int Connect(uint8_t retry) {
         errno = ENOENT;
         return -1;
     }
-    const uint64_t hash = Fnv1a64(tmp_path.data(), tmp_len);
+
+    std::array<char, kSockSaltLen + 1> sock_salt{};
+    ScopedWipe wipe_salt(sock_salt);
+    const size_t salt_len = GetSockSalt(sock_salt.data(), sock_salt.size());
+
+#if defined(__LP64__)
+    constexpr std::array<char, 4> kDomHi{'d', '6', '4', 'a'};
+    constexpr std::array<char, 4> kDomLo{'d', '6', '4', 'b'};
+#else
+    constexpr std::array<char, 4> kDomHi{'d', '3', '2', 'a'};
+    constexpr std::array<char, 4> kDomLo{'d', '3', '2', 'b'};
+#endif
+    const std::string_view workdir_sv(tmp_path.data(), tmp_len);
+    const std::string_view salt_sv(sock_salt.data(), salt_len);
+    const uint64_t hash_hi =
+        Fnv1a64Domain(std::string_view(kDomHi.data(), kDomHi.size()), workdir_sv, salt_sv);
+    const uint64_t hash_lo =
+        Fnv1a64Domain(std::string_view(kDomLo.data(), kDomLo.size()), workdir_sv, salt_sv);
 
     struct sockaddr_un addr{};
+    ScopedWipe wipe_addr(addr.sun_path);
     addr.sun_family = AF_UNIX;
-    // sun_path[0] remains '\0' (abstract namespace); the name starts at sun_path + 1.
-    const int name_len =
-        snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "nz_cp" LP_SELECT("32", "64") "_%016llx",
-                 static_cast<unsigned long long>(hash));
+    // sun_path[0] remains '\0' (abstract namespace); the 32-hex name starts at sun_path + 1.
+    const int name_len = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%016llx%016llx",
+                                  static_cast<unsigned long long>(hash_hi),
+                                  static_cast<unsigned long long>(hash_lo));
     if (name_len <= 0 || static_cast<size_t>(name_len) >= sizeof(addr.sun_path) - 1) {
         LOGE("daemon socket name invalid");
         errno = ENAMETOOLONG;

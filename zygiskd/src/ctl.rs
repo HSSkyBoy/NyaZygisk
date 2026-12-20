@@ -9,10 +9,10 @@
 
 use crate::constants::{MonitorCommand, RearmResult};
 use crate::monitor::proc_utils::get_tracer_pid;
-use rustix::fd::AsRawFd;
+use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::net::{
-    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, bind, connect,
-    recv, sendto, socket_with,
+    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv,
+    sendto, socket_with,
 };
 use std::fs;
 use std::io;
@@ -26,7 +26,33 @@ const REARM_REPLY_TIMEOUT_MS: i32 = 3000;
 const WAIT_MONITOR_RETRIES: u32 = 250;
 const WAIT_MONITOR_STEP: Duration = Duration::from_millis(20);
 
-/// Abstract address of the monitor control socket for `work_dir`.
+const _: () = {
+    assert!(std::mem::offset_of!(libc::sockaddr_un, sun_path) == std::mem::size_of::<libc::sa_family_t>());
+};
+
+/// Uses Linux `AF_UNIX` autobind (`addrlen == sizeof(sa_family_t)`) so the kernel assigns
+/// an ephemeral abstract reply address without exposing predictable PID-based names.
+fn autobind_unix_socket(sock: &OwnedFd) -> io::Result<()> {
+    // SAFETY: Zeroed `sockaddr_un` with `AF_UNIX` and `addrlen == sizeof(sa_family_t)` triggers
+    // kernel `unix_autobind()`.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let addr_len = std::mem::size_of::<libc::sa_family_t>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Abstract address of the monitor control socket for `work_dir` (re-reads `.salt` on each call).
 pub fn monitor_socket_addr(work_dir: &Path) -> Option<SocketAddrUnix> {
     let name = crate::utils::monitor_socket_name(&work_dir.to_string_lossy());
     SocketAddrUnix::new_abstract_name(name.as_bytes()).ok()
@@ -61,18 +87,18 @@ pub fn wait_for_monitor(work_dir: &Path) -> bool {
 
 /// Sends a 4-byte `MonitorCommand` datagram to the monitor control socket with bounded retries.
 pub fn send_control_command(work_dir: &Path, cmd: MonitorCommand, quiet: bool) -> bool {
-    let Some(addr) = monitor_socket_addr(work_dir) else {
-        if !quiet {
-            eprintln!("error: invalid monitor control socket address");
-        }
-        return false;
-    };
     let payload = (cmd as i32).to_ne_bytes();
 
     for attempt in 0..CTL_RETRIES {
         if attempt > 0 {
             thread::sleep(CTL_RETRY_DELAY);
         }
+        let Some(addr) = monitor_socket_addr(work_dir) else {
+            if !quiet {
+                eprintln!("error: invalid monitor control socket address");
+            }
+            return false;
+        };
         let sock = match socket_with(
             AddressFamily::UNIX,
             SocketType::DGRAM,
@@ -121,20 +147,20 @@ pub fn send_control_command(work_dir: &Path, cmd: MonitorCommand, quiet: bool) -
     false
 }
 
-/// Sends `MonitorCommand::Rearm` from an abstract reply socket and waits up to 3s for the 1-byte `RearmResult`.
+/// Sends `MonitorCommand::Rearm` from a kernel-autobound abstract reply socket and waits up to 3s for the 1-byte `RearmResult`.
 pub fn send_rearm_command(work_dir: &Path, quiet: bool) -> Option<RearmResult> {
-    let Some(addr) = monitor_socket_addr(work_dir) else {
-        if !quiet {
-            eprintln!("error: invalid monitor control socket address");
-        }
-        return None;
-    };
     let payload = (MonitorCommand::Rearm as i32).to_ne_bytes();
 
     for attempt in 0..CTL_RETRIES {
         if attempt > 0 {
             thread::sleep(CTL_RETRY_DELAY);
         }
+        let Some(addr) = monitor_socket_addr(work_dir) else {
+            if !quiet {
+                eprintln!("error: invalid monitor control socket address");
+            }
+            return None;
+        };
         let sock = match socket_with(
             AddressFamily::UNIX,
             SocketType::DGRAM,
@@ -150,19 +176,9 @@ pub fn send_rearm_command(work_dir: &Path, quiet: bool) -> Option<RearmResult> {
             }
         };
 
-        let local_name = format!("c{}_{}", std::process::id(), attempt);
-        let local_addr = match SocketAddrUnix::new_abstract_name(local_name.as_bytes()) {
-            Ok(a) => a,
-            Err(e) => {
-                if !quiet {
-                    eprintln!("abstract addr: {}", io::Error::from(e));
-                }
-                return None;
-            }
-        };
-        if let Err(e) = bind(&sock, &local_addr) {
+        if let Err(e) = autobind_unix_socket(&sock) {
             if !quiet {
-                eprintln!("bind: {}", io::Error::from(e));
+                eprintln!("autobind: {}", e);
             }
             continue;
         }

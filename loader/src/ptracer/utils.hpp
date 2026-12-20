@@ -168,3 +168,7 @@ bool is_poll_syscall(long number);
 /// \brief Checks whether \p pid is an untraced, running Zygote sleeping in its poll loop
 /// alongside an active system_server.
 bool is_zygote_idle(pid_t pid);
+
+/// \brief Reads and validates the 32-lowercase-hex per-boot socket salt from <work_dir>/.salt.
+/// Returns 32 on success (NUL-terminated in `out`), or 0 if absent/malformed.
+[[nodiscard]] size_t read_boot_salt(std::string_view work_dir, char *out, size_t out_cap);

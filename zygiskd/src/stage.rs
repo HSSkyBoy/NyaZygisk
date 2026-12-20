@@ -9,7 +9,8 @@
 //! `soft-reboot` orchestration (`zygiskd stage <name>`).
 
 use crate::constants::{
-    BRIDGE_LIB_NAME, DEFAULT_WORK_DIR, MONITOR_LOCK_NAME, MonitorCommand, RearmResult,
+    BRIDGE_LIB_NAME, BRIDGE_V2_MARKER_NAME, DEFAULT_WORK_DIR, MONITOR_LOCK_NAME, MonitorCommand,
+    RearmResult,
 };
 use crate::ctl;
 use crate::monitor::proc_utils::{
@@ -432,14 +433,22 @@ fn bootstrap_monitor(moddir: &Path, work_dir: &Path) -> bool {
     );
 
     if !has_library_mapped(1, BRIDGE_LIB_NAME) {
+        let mut installed_bridge = false;
         for sub in ["lib64", "lib"] {
             let src = moddir.join(sub).join(BRIDGE_LIB_NAME);
             let dst = work_dir.join(sub).join(BRIDGE_LIB_NAME);
             if src.exists() {
-                let _ = install_lib(&src, &dst);
+                if install_lib(&src, &dst) {
+                    installed_bridge = true;
+                }
             } else {
                 let _ = fs::remove_file(&dst);
             }
+        }
+        if installed_bridge
+            && let Err(e) = crate::utils::write_bridge_v2_marker(work_dir)
+        {
+            log::warn!("stage: failed to write {}: {}", BRIDGE_V2_MARKER_NAME, e);
         }
     }
 

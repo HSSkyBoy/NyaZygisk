@@ -12,19 +12,15 @@ allow zygote zygote unix_stream_socket connectto
 # as u:r:system_server:s0 to the same abstract socket.
 allow system_server zygote unix_stream_socket connectto
 
-allow zygote magisk lnk_file read
 allow zygote unlabeled file {read open}
 allow zygote zygote capability sys_chroot
-allow zygote su dir search
-allow zygote su {lnk_file file} read
 
 allow zygote zygote process execmem
-allow zygote tmpfs file *
-allow zygote appdomain_tmpfs file *
+allow zygote tmpfs file { getattr read write map execute }
+allow zygote appdomain_tmpfs file { getattr read write map execute }
 allow zygote magisk memfd_file {getattr read write map execute}
 allow zygote su memfd_file {getattr read write map execute}
-allow zygote proc file *
-allow zygote nsfs file *
+allow zygote nsfs file { getattr open read }
 
 # A module library reaches a specializing process as a memfd passed over the control
 # socket, and the receiver needs read and write on it to accept the descriptor at all plus

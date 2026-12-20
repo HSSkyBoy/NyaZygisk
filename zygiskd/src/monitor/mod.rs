@@ -15,8 +15,9 @@ pub mod recovery;
 pub mod status;
 
 use crate::constants::{
-    BRIDGE_LIB_NAME, INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME, MONITOR_SOCKET_NAME,
-    MonitorCommand, PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY, TRACE_OK, ZKSU_VERSION,
+    BRIDGE_LIB_NAME, BRIDGE_V2_MARKER_NAME, INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME,
+    MONITOR_SOCKET_NAME, MonitorCommand, PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY,
+    TRACE_OK, ZKSU_VERSION,
 };
 use crate::ctl;
 use crate::monitor::abi::ZygoteAbiManager;
@@ -135,6 +136,8 @@ pub fn run_monitor(work_dir: &Path) -> i32 {
 
 struct AppMonitor {
     work_dir: PathBuf,
+    boot_salt: String,
+    use_legacy_bridge: bool,
     epoll_fd: OwnedFd,
     signal_fd: OwnedFd,
     timer_fd: OwnedFd,
@@ -206,8 +209,8 @@ fn create_sweep_timer() -> io::Result<OwnedFd> {
     Ok(tfd)
 }
 
-fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
-    let name = crate::utils::monitor_socket_name(&work_dir.to_string_lossy());
+fn bind_control_socket(work_dir: &Path, boot_salt: &str) -> io::Result<OwnedFd> {
+    let name = crate::utils::monitor_socket_name_with_salt(&work_dir.to_string_lossy(), boot_salt);
     let addr = SocketAddrUnix::new_abstract_name(name.as_bytes()).map_err(io::Error::from)?;
     let sock = socket_with(
         AddressFamily::UNIX,
@@ -223,6 +226,9 @@ fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
 impl AppMonitor {
     fn prepare(work_dir: &Path, module_dir: &Path) -> io::Result<Self> {
         let ownership_lock = acquire_monitor_lock(work_dir)?;
+        // Publish or reuse the per-boot socket salt under `init_monitor.lock` before
+        // deriving any daemon, monitor, or init-bridge abstract socket names.
+        let boot_salt = crate::utils::ensure_boot_salt(&work_dir.to_string_lossy());
 
         #[cfg(target_pointer_width = "64")]
         const IS_64BIT: bool = true;
@@ -230,7 +236,7 @@ impl AppMonitor {
         const IS_64BIT: bool = false;
 
         let mut status_tracker = StatusTracker::load(work_dir, module_dir, IS_64BIT)?;
-        let abi = ZygoteAbiManager::new(module_dir, work_dir, IS_64BIT);
+        let abi = ZygoteAbiManager::new(module_dir, work_dir, &boot_salt, IS_64BIT);
         status_tracker.update(
             MonitorTracingState::Tracing,
             MonitorBackendKind::Bootstrapping,
@@ -259,6 +265,8 @@ impl AppMonitor {
 
         Ok(Self {
             work_dir: work_dir.to_path_buf(),
+            boot_salt,
+            use_legacy_bridge: false,
             epoll_fd,
             signal_fd,
             timer_fd,
@@ -392,7 +400,7 @@ impl AppMonitor {
             self.sync_status();
             return true;
         }
-        let sock = match bind_control_socket(&self.work_dir) {
+        let sock = match bind_control_socket(&self.work_dir, &self.boot_salt) {
             Ok(s) => s,
             Err(e) => {
                 log::error!("bind control socket failed: {}", e);
@@ -501,7 +509,15 @@ impl AppMonitor {
         }
 
         let work_dir_str = self.work_dir.to_string_lossy();
-        match bind_abstract_event_socket(&work_dir_str) {
+        let use_legacy_bridge = bridge_mapped_in_init
+            && !crate::utils::has_current_boot_bridge_v2_marker(&self.work_dir);
+        self.use_legacy_bridge = use_legacy_bridge;
+        if use_legacy_bridge {
+            log::info!(
+                "resident pre-v2.7.1 init bridge detected in PID 1; binding legacy event socket until reboot"
+            );
+        }
+        match bind_abstract_event_socket(&work_dir_str, &self.boot_salt, use_legacy_bridge) {
             Ok(ev_sock) => {
                 if let Err(e) = epoll::add(
                     &self.epoll_fd,
@@ -803,6 +819,11 @@ impl AppMonitor {
             return;
         }
         self.backend = MonitorBackendKind::Agent;
+        if !self.use_legacy_bridge
+            && let Err(e) = crate::utils::write_bridge_v2_marker(&self.work_dir)
+        {
+            log::warn!("failed to write {}: {}", BRIDGE_V2_MARKER_NAME, e);
+        }
         if !self.publish_ready() {
             self.mark_stopped_on_failure("control socket unavailable");
             self.should_exit = true;

@@ -49,7 +49,7 @@ pub struct ZygoteAbiManager {
 }
 
 impl ZygoteAbiManager {
-    pub fn new(module_dir: &Path, work_dir: &Path, is_64bit: bool) -> Self {
+    pub fn new(module_dir: &Path, work_dir: &Path, boot_salt: &str, is_64bit: bool) -> Self {
         let abi_name = if is_64bit { "64" } else { "32" };
         let program_path = if is_64bit {
             "/system/bin/app_process64"
@@ -66,8 +66,11 @@ impl ZygoteAbiManager {
         } else {
             "bin/zygiskd32"
         });
-        let cp_sock_name =
-            crate::utils::daemon_socket_name_for_abi(&work_dir.to_string_lossy(), is_64bit);
+        let cp_sock_name = crate::utils::daemon_socket_name_for_abi_with_salt(
+            &work_dir.to_string_lossy(),
+            boot_salt,
+            is_64bit,
+        );
 
         Self {
             abi_name,

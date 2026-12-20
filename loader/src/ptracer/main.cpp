@@ -4,15 +4,19 @@
 #include <sys/ptrace.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "daemon.hpp"
+#include "init_bridge_protocol.hpp"
 #include "logging.hpp"
+#include "obfuscated_string.hpp"
 #include "utils.hpp"
 
 using namespace std::string_view_literals;
@@ -189,7 +193,15 @@ int main(int argc, char **argv) {
 
     const auto command = std::string_view(argv[sub_idx]);
     if (command == "trace"sv) {
-        zygiskd::Init(work_dir);
+        std::string init_arg(work_dir);
+        ScopedWipe wipe_init(init_arg);
+        std::array<char, init_bridge::kSaltHexLen + 1> salt{};
+        ScopedWipe wipe_salt(salt);
+        if (read_boot_salt(work_dir, salt.data(), salt.size()) == init_bridge::kSaltHexLen) {
+            init_arg.push_back('\x1f');
+            init_arg.append(salt.data(), init_bridge::kSaltHexLen);
+        }
+        zygiskd::Init(init_arg.c_str());
         std::vector<char *> trace_argv;
         trace_argv.reserve(static_cast<size_t>(argc - sub_idx + 1));
         trace_argv.push_back(argv[0]);

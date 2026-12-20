@@ -239,7 +239,6 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
         let worker_rx = Arc::clone(&rx);
         let worker_ctx = Arc::clone(&context);
         if let Err(e) = thread::Builder::new()
-            .name(format!("zygiskd-worker-{}", i))
             .stack_size(WORKER_STACK_SIZE)
             .spawn(move || loop {
                 let stream = {
@@ -494,11 +493,13 @@ fn initialize_globals(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
     }
     let _ = DAEMON_LOCK.set(lock_file);
 
+    let work_dir = TMP_PATH.get().unwrap();
+    let boot_salt = utils::read_boot_salt(work_dir);
     CONTROLLER_SOCKET
-        .set(utils::monitor_socket_name(TMP_PATH.get().unwrap()))
+        .set(utils::monitor_socket_name_with_salt(work_dir, &boot_salt))
         .unwrap();
     DAEMON_SOCKET_NAME
-        .set(utils::daemon_socket_name(TMP_PATH.get().unwrap()))
+        .set(utils::daemon_socket_name_with_salt(work_dir, &boot_salt))
         .unwrap();
     if let Err(e) = initialize_shared_memory() {
         warn!(
@@ -1365,7 +1366,6 @@ fn handle_register_zn_companion_broker(
     let broker_ctx = Arc::clone(context);
     let broker_lib = canonical_lib.clone();
     match thread::Builder::new()
-        .name("zn-broker".to_string())
         .spawn(move || {
             run_zn_companion_broker(broker_fd, cancel_read, broker_lib, broker_ctx);
         }) {
@@ -2061,7 +2061,6 @@ fn spawn_config_watcher(work_dir: String) {
     let is_magisk = matches!(root_impl::get(), root_impl::RootImpl::Magisk);
 
     let spawn_res = thread::Builder::new()
-        .name("zygiskd-watch".into())
         .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
             let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };

@@ -20,8 +20,6 @@ use std::mem::{MaybeUninit, offset_of, size_of};
 
 pub const MAGIC: u32 = 0x5342_4556; // "SBEV"
 pub const VERSION: u16 = 1;
-/// Exact length in `sun_path` (`\0sb_ev_` + 16 hex chars = 23 bytes).
-pub const ABSTRACT_SOCKET_NAME_LEN: usize = 23;
 pub const CONTROL_PROCEED: u8 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,28 +76,16 @@ pub enum VerifiedInitEvent {
     },
 }
 
-/// Computes the frozen 23-byte abstract socket name (`b"\0sb_ev_<16 lowercase hex>"`)
-/// from `workdir` using 64-bit FNV-1a, matching `init_bridge_protocol.hpp`.
-pub fn format_abstract_socket_bytes(workdir: &str) -> [u8; ABSTRACT_SOCKET_NAME_LEN] {
-    const HEX: [u8; 16] = *b"0123456789abcdef";
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in workdir.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// Selects the abstract event socket name (without the leading NUL byte):
+/// - v2.7.1+: prefix-free 32-hex domain-separated FNV-1a (`ev0a`/`ev0b`) with per-boot salt.
+/// - legacy hot-install compat: `sb_ev_<16 lowercase hex>` when a pre-v2.7.1 `libsys_bridge.so`
+///   is already resident in PID 1 from earlier in the current boot.
+pub fn select_event_socket_name(workdir: &str, salt: &str, use_legacy: bool) -> String {
+    if use_legacy {
+        crate::utils::legacy_init_bridge_socket_name(workdir)
+    } else {
+        crate::utils::init_bridge_socket_name_with_salt(workdir, salt)
     }
-
-    let mut out = [0u8; ABSTRACT_SOCKET_NAME_LEN];
-    if let Some(prefix_dst) = out.get_mut(1..7) {
-        prefix_dst.copy_from_slice(b"sb_ev_");
-    }
-    if let Some(hex_dst) = out.get_mut(7..ABSTRACT_SOCKET_NAME_LEN) {
-        for (i, slot) in hex_dst.iter_mut().enumerate() {
-            let shift = (15usize.saturating_sub(i)) * 4;
-            let nibble = ((hash >> shift) & 0x0f) as usize;
-            *slot = HEX.get(nibble).copied().unwrap_or(b'0');
-        }
-    }
-    out
 }
 
 fn write_sockcreate_once(primary: &std::path::Path, fallback: &std::path::Path, val: &[u8]) -> io::Result<()> {
@@ -138,13 +124,13 @@ impl Drop for SockcreateResetGuard {
 /// Binds the non-blocking abstract `AF_UNIX` `SOCK_DGRAM` event receiver with `SO_PASSCRED`.
 /// On SELinux-enabled Android systems, labels the socket `u:r:init:s0` via `sockcreate` so
 /// PID 1 and its pre-exec children can `sendto` it without requiring custom SEPolicy rules.
-pub fn bind_abstract_event_socket(workdir: &str) -> io::Result<OwnedFd> {
-    let raw_name = format_abstract_socket_bytes(workdir);
-    // `new_abstract_name` prepends the leading NUL byte itself (`offsetof + 1 + 22` -> 23 sun_path bytes).
-    let name_no_nul = raw_name
-        .get(1..ABSTRACT_SOCKET_NAME_LEN)
-        .unwrap_or(&[]);
-    let addr = SocketAddrUnix::new_abstract_name(name_no_nul).map_err(io::Error::from)?;
+pub fn bind_abstract_event_socket(
+    workdir: &str,
+    salt: &str,
+    use_legacy: bool,
+) -> io::Result<OwnedFd> {
+    let name = select_event_socket_name(workdir, salt, use_legacy);
+    let addr = SocketAddrUnix::new_abstract_name(name.as_bytes()).map_err(io::Error::from)?;
 
     let tid = rustix::thread::gettid().as_raw_nonzero();
     let mut guard = SockcreateResetGuard {
@@ -341,22 +327,25 @@ mod tests {
 
     #[test]
     fn fnv1a_abstract_socket_name_matches_cpp_protocol() {
-        let name = format_abstract_socket_bytes("/data/system_de/0/.nz");
-        assert_eq!(name[0], 0);
-        assert_eq!(&name[1..7], b"sb_ev_");
-        assert_eq!(name.len(), 23);
-        for &ch in &name[7..] {
-            assert!(ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase());
-        }
+        let salt = "0123456789abcdef0123456789abcdef";
+        let v2_name = select_event_socket_name("/data/system_de/0/.nz", salt, false);
+        assert_eq!(v2_name, "5fc64b7f5a92fdac5eb33bb080992757");
+        assert_eq!(v2_name.len(), 32);
+        assert!(crate::utils::is_valid_salt_hex(&v2_name));
+
+        let legacy_name = select_event_socket_name("/data/system_de/0/.nz", salt, true);
+        assert_eq!(legacy_name, "sb_ev_2c60faf3474c6f76");
+        assert_eq!(legacy_name.len(), 22);
     }
 
     #[test]
     fn binds_and_verifies_scm_credentials_roundtrip() {
         let workdir = format!("/tmp/nya_ib_unit_{}", std::process::id());
-        let rx = bind_abstract_event_socket(&workdir).unwrap();
+        let salt = "0123456789abcdef0123456789abcdef";
+        let rx = bind_abstract_event_socket(&workdir, salt, false).unwrap();
 
-        let raw_name = format_abstract_socket_bytes(&workdir);
-        let dst = SocketAddrUnix::new_abstract_name(&raw_name[1..ABSTRACT_SOCKET_NAME_LEN]).unwrap();
+        let name = select_event_socket_name(&workdir, salt, false);
+        let dst = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
         let tx = socket_with(
             AddressFamily::UNIX,
             SocketType::DGRAM,
@@ -450,10 +439,11 @@ mod tests {
     #[test]
     fn accepts_clone_newpid_before_exec_using_cred_pid() {
         let workdir = format!("/tmp/nya_ib_newpid_{}", std::process::id());
-        let rx = bind_abstract_event_socket(&workdir).unwrap();
+        let salt = "0123456789abcdef0123456789abcdef";
+        let rx = bind_abstract_event_socket(&workdir, salt, false).unwrap();
 
-        let raw_name = format_abstract_socket_bytes(&workdir);
-        let dst = SocketAddrUnix::new_abstract_name(&raw_name[1..ABSTRACT_SOCKET_NAME_LEN]).unwrap();
+        let name = select_event_socket_name(&workdir, salt, false);
+        let dst = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
         let tx = socket_with(
             AddressFamily::UNIX,
             SocketType::DGRAM,
@@ -492,10 +482,11 @@ mod tests {
     #[test]
     fn acks_rejected_before_exec_immediately_to_avoid_child_stall() {
         let workdir = format!("/tmp/nya_ib_rej_{}", std::process::id());
-        let rx = bind_abstract_event_socket(&workdir).unwrap();
+        let salt = "0123456789abcdef0123456789abcdef";
+        let rx = bind_abstract_event_socket(&workdir, salt, false).unwrap();
 
-        let raw_name = format_abstract_socket_bytes(&workdir);
-        let dst = SocketAddrUnix::new_abstract_name(&raw_name[1..ABSTRACT_SOCKET_NAME_LEN]).unwrap();
+        let name = select_event_socket_name(&workdir, salt, false);
+        let dst = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
         let tx = socket_with(
             AddressFamily::UNIX,
             SocketType::DGRAM,

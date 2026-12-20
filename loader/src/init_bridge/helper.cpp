@@ -46,8 +46,80 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
-char socket_name_buf[32] = {};
+char socket_name_buf[init_bridge::kSocketNameCap] = {};
 bool socket_configured = false;
+
+void wipe_stack_bytes(void *buf, size_t len) noexcept {
+    volatile unsigned char *p = static_cast<volatile unsigned char *>(buf);
+    for (size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+}
+
+constexpr bool is_lower_hex(char c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+// Allocation-free syscall-only reader for <workdir>/.salt ("<boot_id>:<32-hex>\n").
+size_t read_boot_salt(const char *workdir, size_t workdir_len,
+                      char (&out)[init_bridge::kSaltHexLen + 1]) noexcept {
+    out[0] = '\0';
+    constexpr size_t kSuffixLen = sizeof(init_bridge::kSaltFileName) - 1;
+    char salt_path[512] = {};
+    if (workdir_len == 0 || workdir_len + kSuffixLen >= sizeof(salt_path)) {
+        return 0;
+    }
+    memcpy(salt_path, workdir, workdir_len);
+    memcpy(salt_path + workdir_len, init_bridge::kSaltFileName, kSuffixLen + 1);
+
+    const int fd = static_cast<int>(
+        syscall(SYS_openat, AT_FDCWD, salt_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0));
+    wipe_stack_bytes(salt_path, sizeof(salt_path));
+    if (fd < 0) return 0;
+
+    char raw[128] = {};
+    size_t total = 0;
+    while (total < sizeof(raw) - 1) {
+        const long n = syscall(SYS_read, fd, raw + total, sizeof(raw) - 1 - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    syscall(SYS_close, fd);
+
+    while (total > 0 &&
+           (raw[total - 1] == '\n' || raw[total - 1] == '\r' || raw[total - 1] == ' ' ||
+            raw[total - 1] == '\t')) {
+        --total;
+    }
+
+    size_t out_len = 0;
+    const void *colon_ptr = memchr(raw, ':', total);
+    if (colon_ptr != nullptr) {
+        const char *salt = static_cast<const char *>(colon_ptr) + 1;
+        const size_t salt_len = static_cast<size_t>((raw + total) - salt);
+        if (salt_len == init_bridge::kSaltHexLen) {
+            bool ok = true;
+            for (size_t i = 0; i < init_bridge::kSaltHexLen; ++i) {
+                if (!is_lower_hex(salt[i])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                memcpy(out, salt, init_bridge::kSaltHexLen);
+                out[init_bridge::kSaltHexLen] = '\0';
+                out_len = init_bridge::kSaltHexLen;
+            }
+        }
+    }
+
+    wipe_stack_bytes(raw, sizeof(raw));
+    return out_len;
+}
 
 char host_init_pid_ns[64] = {};
 bool host_init_pid_ns_known = false;
@@ -255,7 +327,11 @@ extern "C" int sb_helper_configure(const char *workdir) {
     if (!workdir || workdir[0] == '\0') return 0;
     const size_t len = strnlen(workdir, kMaxWorkdirLen);
     if (len >= kMaxWorkdirLen) return 0;
-    init_bridge::format_abstract_socket_name(std::string_view(workdir, len), socket_name_buf);
+    char salt_buf[init_bridge::kSaltHexLen + 1] = {};
+    const size_t salt_len = read_boot_salt(workdir, len, salt_buf);
+    init_bridge::format_abstract_socket_name(
+        std::string_view(workdir, len), std::string_view(salt_buf, salt_len), socket_name_buf);
+    wipe_stack_bytes(salt_buf, sizeof(salt_buf));
     if (!host_init_pid_ns_known && syscall(SYS_getpid) == 1 && syscall(SYS_getppid) == 0) {
         if (read_self_pid_ns(host_init_pid_ns)) {
             __atomic_store_n(&host_init_pid_ns_known, true, __ATOMIC_RELEASE);

@@ -57,6 +57,11 @@ pub const INIT_TARGETS_FILE_NAME: &str = "init_targets";
 /// Cross-zygote flock filename inside the work directory (`<work_dir>/.ul`) used by
 /// `DaemonSocketAction::AcquireUnshareLock` to serialize zygote64/zygote32 init unshare.
 pub const UNSHARE_LOCK_NAME: &str = ".ul";
+/// Per-boot random socket salt file inside the work directory (`<work_dir>/.salt`).
+pub const SOCKET_SALT_NAME: &str = ".salt";
+/// Per-boot marker indicating v2.7.1+ `libsys_bridge.so` (32-hex salted event socket)
+/// was installed during the current boot (`<work_dir>/.bridge_v2`).
+pub const BRIDGE_V2_MARKER_NAME: &str = ".bridge_v2";
 
 /// Exit codes returned by `zygisk-ptrace{64,32} trace ...`.
 pub const TRACE_OK: i32 = 0;

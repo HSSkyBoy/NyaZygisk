@@ -36,7 +36,10 @@
 #include <string>
 #include <vector>
 
+#include "daemon.hpp"
+#include "init_bridge_protocol.hpp"
 #include "logging.hpp"
+#include "obfuscated_string.hpp"
 
 /**
  * @brief Scans and parses the /proc/[pid]/maps file for a given process.
@@ -1572,4 +1575,60 @@ bool is_zygote_idle(pid_t pid) {
         }
     }
     return false;
+}
+
+size_t read_boot_salt(std::string_view work_dir, char *out, size_t out_cap) {
+    if (out != nullptr && out_cap > 0) out[0] = '\0';
+    if (work_dir.empty() || out == nullptr || out_cap <= init_bridge::kSaltHexLen) {
+        return 0;
+    }
+
+    std::string salt_path;
+    salt_path.reserve(work_dir.size() + sizeof(init_bridge::kSaltFileName) - 1);
+    salt_path.append(work_dir);
+    salt_path.append(init_bridge::kSaltFileName);
+    ScopedWipe wipe_path(salt_path);
+
+    UniqueFd fd{open(salt_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (!fd) {
+        return 0;
+    }
+
+    std::array<char, 128> raw{};
+    ScopedWipe wipe_raw(raw);
+    size_t total = 0;
+    while (total < raw.size() - 1) {
+        const ssize_t n = read(fd.get(), raw.data() + total, raw.size() - 1 - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+
+    while (total > 0 &&
+           (raw[total - 1] == '\n' || raw[total - 1] == '\r' || raw[total - 1] == ' ' ||
+            raw[total - 1] == '\t')) {
+        --total;
+    }
+
+    const std::string_view content(raw.data(), total);
+    const size_t colon = content.find(':');
+    if (colon == std::string_view::npos) {
+        return 0;
+    }
+    const std::string_view salt = content.substr(colon + 1);
+    if (salt.size() != init_bridge::kSaltHexLen) {
+        return 0;
+    }
+    for (const char c : salt) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return 0;
+        }
+    }
+
+    memcpy(out, salt.data(), init_bridge::kSaltHexLen);
+    out[init_bridge::kSaltHexLen] = '\0';
+    return init_bridge::kSaltHexLen;
 }
