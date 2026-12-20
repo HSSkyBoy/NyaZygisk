@@ -85,7 +85,7 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         // was already running is past that point, so drive them here.
         if (!trigger_zygote_hooks()) return 0;
         if (g_hook != nullptr) {
-            g_hook->cache_clean_mount_namespace();
+            static_cast<void>(g_hook->cache_clean_mount_namespace());
         }
         return 1;
     default:

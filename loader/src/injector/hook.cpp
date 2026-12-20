@@ -6,6 +6,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <unwind.h>
+#include <array>
 #include <atomic>
 #include <string>
 #include <vector>
@@ -127,6 +128,25 @@ DCL_HOOK_FUNC(static char *, strdup, const char *str) {
     return old_strdup(str);
 }
 
+namespace {
+
+// Preserves caller errno across hook side effects.
+class ScopedErrno {
+public:
+    ScopedErrno() noexcept : saved_(errno) {}
+    ~ScopedErrno() noexcept { errno = saved_; }
+
+    ScopedErrno(const ScopedErrno &) = delete;
+    ScopedErrno &operator=(const ScopedErrno &) = delete;
+    ScopedErrno(ScopedErrno &&) = delete;
+    ScopedErrno &operator=(ScopedErrno &&) = delete;
+
+private:
+    int saved_;
+};
+
+}  // namespace
+
 // Skip actual fork and return cached result (including fork failure) if applicable
 DCL_HOOK_FUNC(int, fork) {
     if (g_ctx && g_ctx->fork_attempted) {
@@ -135,7 +155,7 @@ DCL_HOOK_FUNC(int, fork) {
     }
     const bool yuki_fork = zn::hook::prepareFork();
     const int pid = old_fork();
-    const int saved_errno = errno;
+    ScopedErrno restore_errno;
     if (yuki_fork) {
         if (pid == 0) {
             zn::hook::afterForkChild();
@@ -143,51 +163,56 @@ DCL_HOOK_FUNC(int, fork) {
             zn::hook::afterForkParent();
         }
     }
-    errno = saved_errno;
     return pid;
 }
 
-static bool maybe_switch_to_clean_ns() {
-    if (!g_ctx || (g_ctx->flags & SERVER_FORK_AND_SPECIALIZE) ||
-        (g_ctx->flags & MOUNT_NS_UPDATED)) {
+[[nodiscard]] static bool maybe_switch_to_clean_ns() {
+    if (g_ctx == nullptr || !g_ctx->is_child() ||
+        g_ctx->has_flag(SERVER_FORK_AND_SPECIALIZE | MOUNT_NS_UPDATED)) {
         return false;
     }
     g_ctx->flags |= MOUNT_NS_UPDATED;
-    const bool should_unmount =
-        !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
-        (g_ctx->flags & DO_REVERT_UNMOUNT);
+    const bool force_unmount = g_ctx->has_flag(DO_FORCE_UNMOUNT);
+    const bool revert_unmount =
+        (g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) == 0 &&
+        g_ctx->has_flag(DO_REVERT_UNMOUNT);
+    const bool should_unmount = force_unmount || (!g_ctx->skip_zygiskd && revert_unmount);
     if (!should_unmount) {
         return false;
     }
-    const bool is_child_zygote = (g_ctx->flags & IS_CHILD_ZYGOTE) != 0;
-    return ZygiskContext::switch_to_clean_mount_namespace(is_child_zygote);
+    return ZygiskContext::switch_to_clean_mount_namespace(g_ctx->has_flag(IS_CHILD_ZYGOTE));
 }
 
 // Switch qualifying child processes into the daemon's Clean mount namespace before
 // unshare(CLONE_NEWNS), and serialize zygote's own early mount-init unshare across ABIs.
 DCL_HOOK_FUNC(static int, unshare, int flags) {
-    const int saved_errno = errno;
-    if (flags & CLONE_NEWNS) {
-        if (g_hook != nullptr && g_hook->in_zygote_mount_init) {
-            g_hook->acquire_unshare_lock();
-        } else {
-            maybe_switch_to_clean_ns();
+    {
+        ScopedErrno restore_errno;
+        if (flags & CLONE_NEWNS) {
+            if (g_hook != nullptr && g_hook->in_zygote_mount_init()) {
+                g_hook->acquire_unshare_lock();
+            } else {
+                static_cast<void>(maybe_switch_to_clean_ns());
+            }
         }
     }
-    errno = saved_errno;
     return old_unshare(flags);
 }
 
 // Fallback for isolated / webview_zygote / MOUNT_EXTERNAL_NONE processes that drop
 // privileges via setresgid() without ever calling unshare(CLONE_NEWNS).
 DCL_HOOK_FUNC(static int, setresgid, gid_t rgid, gid_t egid, gid_t sgid) {
-    const int saved_errno = errno;
-    if (maybe_switch_to_clean_ns() && old_unshare != nullptr) {
-        // Re-clone the clean mount table so copy_mnt_ns() allocates fresh
-        // contiguous Mount IDs and keeps this process's namespace private.
-        (void) old_unshare(CLONE_NEWNS);
+    {
+        ScopedErrno restore_errno;
+        if (maybe_switch_to_clean_ns() && old_unshare != nullptr) {
+            // Re-clone the clean mount table so copy_mnt_ns() allocates fresh
+            // contiguous Mount IDs and keeps this process's namespace private.
+            if (old_unshare(CLONE_NEWNS) != 0) {
+                const int err = errno;
+                LOGW("new_setresgid: unshare(CLONE_NEWNS) failed with %d: %s", err, strerror(err));
+            }
+        }
     }
-    errno = saved_errno;
     return old_setresgid(rgid, egid, sgid);
 }
 
@@ -225,7 +250,7 @@ DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *defau
 // it will return to our code which has been unmapped, causing segmentation fault.
 // Instead, we hook `pthread_attr_setstacksize` which will be called when VM daemon threads start.
 DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) {
-    int res = old_pthread_attr_setstacksize((pthread_attr_t *) target, size);
+    int res = old_pthread_attr_setstacksize(static_cast<pthread_attr_t *>(target), size);
 
     if (g_hook != nullptr && g_hook->should_unmap && gettid() == getpid()) {
         // Only perform unloading on the main thread
@@ -346,9 +371,9 @@ ZygiskContext::~ZygiskContext() {
 // -----------------------------------------------------------------
 
 HookContext::HookContext(void *start_addr, size_t block_size)
-    : start_addr{start_addr}, block_size{block_size} {};
+    : start_addr{start_addr}, block_size{block_size} {}
 
-HookContext::~HookContext() { release_unshare_lock(); }
+HookContext::~HookContext() = default;
 
 // -----------------------------------------------------------------
 
@@ -407,9 +432,7 @@ bool HookContext::hook_plt() {
     if (!committed) LOGE("HookContext::hook_plt failed");
 
     // Remove unhooked methods
-    plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
-                                    [](auto &t) { return *std::get<3>(t) == nullptr; }),
-                     plt_backup.end());
+    std::erase_if(plt_backup, [](const auto &t) { return *std::get<3>(t) == nullptr; });
     if (!old_setresgid) {
         LOGW("HookContext::hook_plt: setresgid PLT entry not found; relying on unshare hook only");
     }
@@ -598,6 +621,19 @@ void HookContext::hook_zygote_jni() {
         if (!hooked)
             LOGE("no matching signature for %s; injection will not work on this build", name);
     }
+
+    bool init_mount_hooked = false;
+    for (const auto &method : zygote_methods) {
+        if (method.fnPtr != nullptr &&
+            (strcmp(method.name, "nativeUnmountStorageOnInit") == 0 ||
+             strcmp(method.name, "nativeInitNativeState") == 0)) {
+            init_mount_hooked = true;
+            break;
+        }
+    }
+    if (!init_mount_hooked) {
+        LOGW("no matching signature for zygote mount-init hook; cross-zygote unshare will not be serialized");
+    }
 }
 
 void HookContext::restore_zygote_hook(JNIEnv *env) {
@@ -617,11 +653,14 @@ bool hook_entry(void *start_addr, size_t block_size) {
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
-    char tmp_path[256];
-    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
-    g_hook->linker_trace_cleaned = tmp_len > 0 && clean_linker_trace(tmp_path, 1, 0, true,
-                                                                     &reserved_base, &reserved_size);
-    wipe_buffer(tmp_path);
+    {
+        std::array<char, 256> tmp_path{};
+        ScopedWipe wipe_tmp(tmp_path);
+        const size_t tmp_len = zygiskd::GetTmpPath(tmp_path.data(), tmp_path.size());
+        g_hook->linker_trace_cleaned =
+            tmp_len > 0 &&
+            clean_linker_trace(tmp_path.data(), 1, 0, true, &reserved_base, &reserved_size);
+    }
     if (!g_hook->linker_trace_cleaned) {
         LOGE("failed to drop libzygisk.so from linker solist; keeping mapping to prevent "
              "dl_iterate_phdr crashes");
@@ -638,7 +677,7 @@ bool hook_entry(void *start_addr, size_t block_size) {
     } else if (reserved_base != reinterpret_cast<uintptr_t>(start_addr)) {
         LOGW("linker reservation base %p does not match the injected range at %p; keeping the "
              "ptracer's size %zu",
-             (void *) reserved_base, start_addr, block_size);
+             reinterpret_cast<void *>(reserved_base), start_addr, block_size);
     }
     return true;
 }

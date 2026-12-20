@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstddef>
+#include <span>
+#include <string>
 #include <string_view>
 
 template <std::size_t N>
@@ -34,16 +36,44 @@ private:
     unsigned char seed_;
 };
 
-template <std::size_t N>
-inline void wipe_buffer(char (&buf)[N]) {
-    volatile char* p = buf;
-    for (std::size_t i = 0; i < N; ++i) p[i] = 0;
-}
-
-inline void wipe_buffer(void* buf, std::size_t len) {
+inline void wipe_buffer(void* buf, std::size_t len) noexcept {
+    if (buf == nullptr || len == 0) return;
     volatile unsigned char* p = static_cast<volatile unsigned char*>(buf);
     for (std::size_t i = 0; i < len; ++i) p[i] = 0;
 }
+
+template <std::size_t N>
+inline void wipe_buffer(char (&buf)[N]) noexcept {
+    wipe_buffer(static_cast<void*>(buf), N);
+}
+
+inline void wipe_buffer(std::span<std::byte> buf) noexcept {
+    wipe_buffer(buf.data(), buf.size());
+}
+
+inline void wipe_buffer(std::span<char> buf) noexcept {
+    wipe_buffer(buf.data(), buf.size());
+}
+
+inline void wipe_buffer(std::string& s) noexcept {
+    wipe_buffer(s.data(), s.size());
+}
+
+// Lightweight RAII guard that zeroes a sensitive buffer on every scope exit.
+template <typename T>
+class ScopedWipe {
+public:
+    explicit ScopedWipe(T& target) noexcept : target_(target) {}
+    ~ScopedWipe() noexcept { wipe_buffer(target_); }
+
+    ScopedWipe(const ScopedWipe&) = delete;
+    ScopedWipe& operator=(const ScopedWipe&) = delete;
+    ScopedWipe(ScopedWipe&&) = delete;
+    ScopedWipe& operator=(ScopedWipe&&) = delete;
+
+private:
+    T& target_;
+};
 
 // Shared obfuscated identifiers.
 inline constexpr ObfuscatedString kSelfLibraryName("libzygisk.so", 0x6b);

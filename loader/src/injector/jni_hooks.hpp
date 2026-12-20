@@ -507,45 +507,36 @@ std::array<JNINativeMethod, 30> zygote_methods = {{
         "nativeUnmountStorageOnInit",
         "()V",
         (void *) +[] [[clang::no_stack_protector]] (JNIEnv *env, jclass clazz) static -> void {
-            if (g_hook != nullptr) g_hook->in_zygote_mount_init = true;
+            const auto mount_init_guard = g_hook != nullptr
+                ? g_hook->enter_zygote_mount_init()
+                : HookContext::ScopedZygoteMountInit{};
             reinterpret_cast<void(*)(JNIEnv *env, jclass clazz)>(g_hook->zygote_methods[27].fnPtr)(
                 env, clazz
             );
-            if (g_hook != nullptr) {
-                g_hook->in_zygote_mount_init = false;
-                g_hook->cache_clean_mount_namespace();
-                g_hook->release_unshare_lock();
-            }
         }
     },
     {
         "nativeInitNativeState",
         "(Z)V",
         (void *) +[] [[clang::no_stack_protector]] (JNIEnv *env, jclass clazz, jboolean _22) static -> void {
-            if (g_hook != nullptr) g_hook->in_zygote_mount_init = true;
+            const auto mount_init_guard = g_hook != nullptr
+                ? g_hook->enter_zygote_mount_init()
+                : HookContext::ScopedZygoteMountInit{};
             reinterpret_cast<void(*)(JNIEnv *env, jclass clazz, jboolean _22)>(g_hook->zygote_methods[28].fnPtr)(
                 env, clazz, _22
             );
-            if (g_hook != nullptr) {
-                g_hook->in_zygote_mount_init = false;
-                g_hook->cache_clean_mount_namespace();
-                g_hook->release_unshare_lock();
-            }
         }
     },
     {
         "nativeInitNativeState",
         "(II)V",
         (void *) +[] [[clang::no_stack_protector]] (JNIEnv *env, jclass clazz, jint _23, jint _24) static -> void {
-            if (g_hook != nullptr) g_hook->in_zygote_mount_init = true;
+            const auto mount_init_guard = g_hook != nullptr
+                ? g_hook->enter_zygote_mount_init()
+                : HookContext::ScopedZygoteMountInit{};
             reinterpret_cast<void(*)(JNIEnv *env, jclass clazz, jint _23, jint _24)>(g_hook->zygote_methods[29].fnPtr)(
                 env, clazz, _23, _24
             );
-            if (g_hook != nullptr) {
-                g_hook->in_zygote_mount_init = false;
-                g_hook->cache_clean_mount_namespace();
-                g_hook->release_unshare_lock();
-            }
         }
     },
 }};

@@ -2,8 +2,11 @@
 
 #include <unistd.h>
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(__LP64__)
@@ -16,13 +19,9 @@ class UniqueFd {
     using Fd = int;
 
 public:
-    UniqueFd() = default;
+    constexpr explicit UniqueFd(Fd fd = -1) noexcept : fd_(fd) {}
 
-    UniqueFd(Fd fd) : fd_(fd) {}
-
-    ~UniqueFd() {
-        if (fd_ >= 0) close(fd_);
-    }
+    ~UniqueFd() noexcept { reset(); }
 
     // Disallow copy
     UniqueFd(const UniqueFd&) = delete;
@@ -30,17 +29,29 @@ public:
     UniqueFd& operator=(const UniqueFd&) = delete;
 
     // Allow move
-    UniqueFd(UniqueFd&& other) { std::swap(fd_, other.fd_); }
+    UniqueFd(UniqueFd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
 
-    UniqueFd& operator=(UniqueFd&& other) {
-        std::swap(fd_, other.fd_);
+    UniqueFd& operator=(UniqueFd&& other) noexcept {
+        if (this != &other) {
+            reset(other.release());
+        }
         return *this;
     }
 
-    // Implict cast to Fd
-    operator const Fd&() const { return fd_; }
+    void reset(Fd new_fd = -1) noexcept {
+        const Fd old_fd = std::exchange(fd_, new_fd);
+        if (old_fd >= 0 && old_fd != new_fd) {
+            close(old_fd);
+        }
+    }
 
-    int get() const { return fd_; }
+    [[nodiscard]] Fd release() noexcept { return std::exchange(fd_, -1); }
+
+    [[nodiscard]] Fd get() const noexcept { return fd_; }
+
+    [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
+
+    explicit operator bool() const noexcept { return valid(); }
 
 private:
     Fd fd_ = -1;
@@ -52,7 +63,7 @@ struct Module {
     std::string name;
     UniqueFd memfd;
 
-    inline explicit Module(std::string name, int memfd) : name(name), memfd(memfd) {}
+    inline explicit Module(std::string name, int memfd) : name(std::move(name)), memfd(memfd) {}
 };
 
 struct ZnPlanEntry {
@@ -65,7 +76,7 @@ struct ZnPlanEntry {
         : lib_path(std::move(path)), companion(comp), lib_fd(fd) {}
 };
 
-enum class SocketAction {
+enum class SocketAction : uint8_t {
     PingHeartbeat,
     GetProcessFlags,
     CacheMountNamespace,
@@ -97,11 +108,12 @@ std::vector<Module> ReadModules();
 
 uint32_t GetProcessFlags(uid_t uid);
 
-bool CacheMountNamespace(pid_t pid, std::string* out_clean_mounts = nullptr);
+[[nodiscard]] std::optional<std::string> CacheMountNamespace(pid_t pid,
+                                                             bool capture_snapshot = true);
 
-int GetCleanMountNamespace(bool is_child_zygote);
+[[nodiscard]] UniqueFd GetCleanMountNamespace(bool is_child_zygote);
 
-int AcquireUnshareLock();
+[[nodiscard]] UniqueFd AcquireUnshareLock();
 
 int ConnectCompanion(size_t index);
 

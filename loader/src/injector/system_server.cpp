@@ -8,6 +8,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstring>
 #include <vector>
 
@@ -62,7 +63,12 @@ public:
         }
     }
 
-    JNIEnv* get_env() const { return env_; }
+    JniAttachment(const JniAttachment&) = delete;
+    JniAttachment& operator=(const JniAttachment&) = delete;
+    JniAttachment(JniAttachment&&) = delete;
+    JniAttachment& operator=(JniAttachment&&) = delete;
+
+    [[nodiscard]] JNIEnv* get_env() const noexcept { return env_; }
 
 private:
     JavaVM* vm_ = nullptr;
@@ -143,9 +149,9 @@ void* run_system_server_hooks(void*) {
     ZygiskContext ctx(env, &args);
     ctx.child_process = true;
 
-    // The daemon hands Clean and Root namespace snapshots to specializing apps, and takes
-    // them from system_server before any module's preServerSpecialize mutates mounts.
-    zygiskd::CacheMountNamespace(getpid());
+    // The daemon hands the Clean namespace snapshot to specializing apps, and takes it
+    // from system_server before any module's preServerSpecialize mutates mounts.
+    static_cast<void>(zygiskd::CacheMountNamespace(getpid(), /*capture_snapshot=*/false));
 
     // 4. Trigger the Zygisk API lifecycle
     LOGV("triggering server_specialize_pre");
@@ -156,11 +162,11 @@ void* run_system_server_hooks(void*) {
     ctx.server_specialize_post();
 
     {
-        char tmp_path[256];
-        if (zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path)) > 0) {
-            clean_linker_trace(tmp_path, 1, 0, true);
+        std::array<char, 256> tmp_path{};
+        ScopedWipe wipe_tmp(tmp_path);
+        if (zygiskd::GetTmpPath(tmp_path.data(), tmp_path.size()) > 0) {
+            clean_linker_trace(tmp_path.data(), 1, 0, true);
         }
-        wipe_buffer(tmp_path);
     }
 
     // 5. Clean up the local JNI reference to prevent memory leaks in the ART

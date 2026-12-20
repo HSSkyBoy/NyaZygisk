@@ -5,6 +5,7 @@
 #include <bitset>
 #include <list>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "api.hpp"
@@ -252,6 +253,7 @@ enum : uint32_t {
     SKIP_CLOSE_LOG_PIPE = (1u << 5),
     MOUNT_NS_UPDATED = (1u << 6),
     IS_CHILD_ZYGOTE = (1u << 7),
+    DO_FORCE_UNMOUNT = (1u << 8),
 };
 
 #define DCL_PRE_POST(name)                                                                         \
@@ -272,6 +274,7 @@ struct ZygiskContext {
     pid_t pid;
     bool child_process;
     bool fork_attempted;
+    bool skip_zygiskd = false;
     int fork_errno;
     uint32_t flags;
     uint32_t info_flags;
@@ -311,7 +314,8 @@ struct ZygiskContext {
     void sanitize_fds();
     bool exempt_fd(int fd);
     bool can_exempt_fd() const;
-    bool is_child() const { return child_process; }
+    [[nodiscard]] bool is_child() const noexcept { return child_process; }
+    [[nodiscard]] bool has_flag(uint32_t flag) const noexcept { return (flags & flag) != 0; }
 
     // Compatibility shim
     void plt_hook_register(const char *regex, const char *symbol, void *fn, void **backup);
@@ -320,7 +324,7 @@ struct ZygiskContext {
 
     bool plt_hook_commit();
 
-    static bool switch_to_clean_mount_namespace(bool is_child_zygote);
+    [[nodiscard]] static bool switch_to_clean_mount_namespace(bool is_child_zygote);
 };
 
 std::vector<lsplt::MapInfo> scan_map_infos();
@@ -330,6 +334,24 @@ std::vector<lsplt::MapInfo> scan_map_infos();
 using JNIMethods = std::span<JNINativeMethod>;
 
 struct HookContext {
+    class ScopedZygoteMountInit {
+    public:
+        ScopedZygoteMountInit() noexcept = default;
+        explicit ScopedZygoteMountInit(HookContext *hook) noexcept;
+        ~ScopedZygoteMountInit();
+
+        ScopedZygoteMountInit(const ScopedZygoteMountInit &) = delete;
+        ScopedZygoteMountInit &operator=(const ScopedZygoteMountInit &) = delete;
+        ScopedZygoteMountInit(ScopedZygoteMountInit &&other) noexcept
+            : hook_(std::exchange(other.hook_, nullptr)) {}
+        ScopedZygoteMountInit &operator=(ScopedZygoteMountInit &&) = delete;
+
+    private:
+        HookContext *hook_ = nullptr;
+    };
+
+    [[nodiscard]] ScopedZygoteMountInit enter_zygote_mount_init() noexcept;
+
 #include "jni_hooks.hpp"
 
     // std::array<JNINativeMethod> zygote_methods
@@ -343,15 +365,18 @@ struct HookContext {
     bool unloader_hooked = false;
     bool unloader_attempted = false;
     bool mount_ns_cached = false;
-    bool in_zygote_mount_init = false;
-    int unshare_lock_fd = -1;
+    uint32_t zygote_mount_init_depth = 0;
+    UniqueFd unshare_lock_fd;
     std::vector<lsplt::MapInfo> cached_map_infos = {};
     std::vector<std::tuple<dev_t, ino_t, const char *, void **>> plt_backup;
 
     HookContext(void *start_addr, size_t block_size);
     ~HookContext();
 
-    bool cache_clean_mount_namespace();
+    [[nodiscard]] bool in_zygote_mount_init() const noexcept {
+        return zygote_mount_init_depth > 0;
+    }
+    [[nodiscard]] bool cache_clean_mount_namespace();
     void acquire_unshare_lock();
     void release_unshare_lock();
 

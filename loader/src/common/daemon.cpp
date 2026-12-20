@@ -6,14 +6,18 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#include <atomic>
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <utility>
 
 #include "logging.hpp"
+#include "obfuscated_string.hpp"
 #include "socket_utils.hpp"
 
 // Forward declaration of the shared memory layout since we cannot include the
@@ -115,16 +119,15 @@ int Connect(uint8_t retry) {
     // "nz_cp{32|64}_<fnv1a64(workdir)>". An abstract name has no filesystem path, so
     // it never shows up in /proc/net/unix and uid-1000 system_server can connect
     // without traversing the root-only /data/adb work directory.
-    char tmp_path[kMaxTmpPath + 1];
-    const size_t tmp_len = GetTmpPath(tmp_path, sizeof(tmp_path));
+    std::array<char, kMaxTmpPath + 1> tmp_path{};
+    ScopedWipe wipe_tmp(tmp_path);
+    const size_t tmp_len = GetTmpPath(tmp_path.data(), tmp_path.size());
     if (tmp_len == 0) {
-        memset(tmp_path, 0, sizeof(tmp_path));
         LOGE("work directory is not initialized");
         errno = ENOENT;
         return -1;
     }
-    const uint64_t hash = Fnv1a64(tmp_path, tmp_len);
-    memset(tmp_path, 0, sizeof(tmp_path));
+    const uint64_t hash = Fnv1a64(tmp_path.data(), tmp_len);
 
     struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -141,17 +144,17 @@ int Connect(uint8_t retry) {
         offsetof(struct sockaddr_un, sun_path) + 1 + static_cast<size_t>(name_len));
 
     while (retry--) {
-        int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) {
+        UniqueFd fd{socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+        if (!fd) {
             return -1;
         }
-        int r = connect(fd, reinterpret_cast<struct sockaddr *>(&addr), socklen);
+        int r = connect(fd.get(), reinterpret_cast<struct sockaddr *>(&addr), socklen);
         if (r == 0) {
-            SetSocketTimeout(fd, kDaemonIoTimeoutMs);
-            return fd;
+            SetSocketTimeout(fd.get(), kDaemonIoTimeoutMs);
+            return fd.release();
         }
-        int saved_errno = errno;
-        close(fd);
+        const int saved_errno = errno;
+        fd.reset();
         errno = saved_errno;
         if (retry) {
             LOGW("retrying to connect to zygiskd, sleep 1s");
@@ -163,22 +166,22 @@ int Connect(uint8_t retry) {
 }
 
 bool PingHeartbeat() {
-    UniqueFd fd = Connect(5);
-    if (fd == -1) {
+    UniqueFd fd{Connect(5)};
+    if (!fd) {
         PLOGE("connecting to zygiskd");
         return false;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::PingHeartbeat);
+    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::PingHeartbeat));
     return true;
 }
 
 uint32_t GetProcessFlags(uid_t uid) {
     if (!g_shm_init_attempted) {
         g_shm_init_attempted = true;
-        UniqueFd shm_fd = UniqueFd(GetSharedMemoryFd());
-        if (shm_fd >= 0) {
+        UniqueFd shm_fd{GetSharedMemoryFd()};
+        if (shm_fd) {
             void *mapped = mmap(nullptr, sizeof(constants::ShmLayout), PROT_READ, MAP_SHARED,
-                                shm_fd, 0);
+                                shm_fd.get(), 0);
             if (mapped != MAP_FAILED) {
                 g_shm_base = static_cast<constants::ShmLayout *>(mapped);
                 LOGV("zygiskd: mapped shared memory cache for ProcessFlags");
@@ -224,124 +227,131 @@ uint32_t GetProcessFlags(uid_t uid) {
         }
     }
 
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("GetProcessFlags");
         return 0;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::GetProcessFlags);
-    socket_utils::write_u32(fd, uid);
-    return socket_utils::read_u32(fd);
+    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetProcessFlags));
+    socket_utils::write_u32(fd.get(), uid);
+    return socket_utils::read_u32(fd.get());
 }
 
-bool CacheMountNamespace(pid_t pid, std::string* out_clean_mounts) {
+std::optional<std::string> CacheMountNamespace(pid_t pid, bool capture_snapshot) {
+    constexpr int kCacheMountNsTimeoutMs = 10000;
     constexpr uint32_t kMaxCleanMountsBytes = 256u * 1024u;
-    if (out_clean_mounts != nullptr) out_clean_mounts->clear();
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("CacheMountNamespace");
-        return false;
+        return std::nullopt;
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace) ||
-        !socket_utils::write_u32(fd, (uint32_t) pid)) {
+    SetSocketTimeout(fd.get(), kCacheMountNsTimeoutMs);
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::CacheMountNamespace)) ||
+        !socket_utils::write_u32(fd.get(), static_cast<uint32_t>(pid))) {
         PLOGE("CacheMountNamespace: write request");
-        return false;
+        return std::nullopt;
     }
-    if (socket_utils::read_u8(fd) != 1) {
+    if (socket_utils::read_u8(fd.get()) != 1) {
         LOGW("CacheMountNamespace: daemon failed to cache mount namespaces for pid %d", pid);
-        return false;
+        return std::nullopt;
     }
-    const uint32_t len = socket_utils::read_u32(fd);
+    uint32_t len = 0;
+    if (socket_utils::xread(fd.get(), &len, sizeof(len)) != static_cast<ssize_t>(sizeof(len))) {
+        LOGW("CacheMountNamespace: failed to read clean mounts length");
+        return std::nullopt;
+    }
     if (len > kMaxCleanMountsBytes) {
         LOGW("CacheMountNamespace: clean mounts snapshot too large (%u bytes)", len);
-        return false;
+        return std::nullopt;
     }
     if (len == 0) {
-        return true;
+        return std::string{};
     }
-    if (out_clean_mounts != nullptr) {
-        out_clean_mounts->resize(len);
-        if (socket_utils::xread(fd, out_clean_mounts->data(), len) !=
+    if (capture_snapshot) {
+        std::string clean_mounts(len, '\0');
+        if (socket_utils::xread(fd.get(), clean_mounts.data(), len) !=
             static_cast<ssize_t>(len)) {
             LOGW("CacheMountNamespace: short read for clean mounts (%u bytes)", len);
-            out_clean_mounts->clear();
-            return false;
+            wipe_buffer(clean_mounts);
+            return std::nullopt;
         }
-    } else {
-        char discard[4096];
-        uint32_t remaining = len;
-        while (remaining > 0) {
-            const size_t chunk = remaining < sizeof(discard) ? remaining : sizeof(discard);
-            if (socket_utils::xread(fd, discard, chunk) != static_cast<ssize_t>(chunk)) {
-                LOGW("CacheMountNamespace: short read while draining clean mounts");
-                return false;
-            }
-            remaining -= static_cast<uint32_t>(chunk);
-        }
+        return clean_mounts;
     }
-    return true;
+    std::array<char, 4096> discard{};
+    ScopedWipe wipe_discard(discard);
+    uint32_t remaining = len;
+    while (remaining > 0) {
+        const size_t chunk = std::min<size_t>(remaining, discard.size());
+        if (socket_utils::xread(fd.get(), discard.data(), chunk) != static_cast<ssize_t>(chunk)) {
+            LOGW("CacheMountNamespace: short read while draining clean mounts");
+            return std::nullopt;
+        }
+        remaining -= static_cast<uint32_t>(chunk);
+    }
+    return std::string{};
 }
 
-// Returns the Clean mount namespace file descriptor >= 0 on success, or -1 on failure.
-int GetCleanMountNamespace(bool is_child_zygote) {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+// Returns the Clean mount namespace file descriptor on success, or an empty UniqueFd on failure.
+UniqueFd GetCleanMountNamespace(bool is_child_zygote) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("GetCleanMountNamespace");
-        return -1;
+        return UniqueFd{};
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::UpdateMountNamespace) ||
-        !socket_utils::write_u8(fd, is_child_zygote ? 1 : 0)) {
+    if (!socket_utils::write_u8(fd.get(),
+                                static_cast<uint8_t>(SocketAction::UpdateMountNamespace)) ||
+        !socket_utils::write_u8(fd.get(), is_child_zygote ? 1 : 0)) {
         PLOGE("GetCleanMountNamespace: write request");
-        return -1;
+        return UniqueFd{};
     }
 
     // Read Status Byte
-    uint8_t status = socket_utils::read_u8(fd);
+    const uint8_t status = socket_utils::read_u8(fd.get());
     if (status == 0) {
-        return -1;
+        return UniqueFd{};
     }
-    int namespace_fd = socket_utils::recv_fd(fd);
-    if (namespace_fd < 0) {
+    UniqueFd namespace_fd{socket_utils::recv_fd(fd.get())};
+    if (!namespace_fd) {
         PLOGE("GetCleanMountNamespace: failed to receive fd");
-        return -1;
+        return UniqueFd{};
     }
 
     return namespace_fd;
 }
 
-int AcquireUnshareLock() {
-    constexpr int kAcquireLockTimeoutMs = 10000;
-    int fd = Connect(1);
-    if (fd == -1) {
+UniqueFd AcquireUnshareLock() {
+    // Above the daemon's 10s wait timeout and 12s hold ceiling so waiters receive the reply.
+    constexpr int kAcquireLockTimeoutMs = 16000;
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("AcquireUnshareLock");
-        return -1;
+        return UniqueFd{};
     }
-    SetSocketTimeout(fd, kAcquireLockTimeoutMs);
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::AcquireUnshareLock)) {
+    SetSocketTimeout(fd.get(), kAcquireLockTimeoutMs);
+    if (!socket_utils::write_u8(fd.get(),
+                                static_cast<uint8_t>(SocketAction::AcquireUnshareLock))) {
         PLOGE("AcquireUnshareLock: write request");
-        close(fd);
-        return -1;
+        return UniqueFd{};
     }
-    if (socket_utils::read_u8(fd) != 1) {
-        close(fd);
-        return -1;
+    if (socket_utils::read_u8(fd.get()) != 1) {
+        return UniqueFd{};
     }
     return fd;
 }
 
 std::vector<Module> ReadModules() {
     std::vector<Module> modules;
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("ReadModules");
         return modules;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::ReadModules);
-    size_t len = socket_utils::read_usize(fd);
+    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::ReadModules));
+    size_t len = socket_utils::read_usize(fd.get());
     if (len > 4096) return modules;
     for (size_t i = 0; i < len; i++) {
-        std::string name = socket_utils::read_string(fd);
-        int module_fd = socket_utils::recv_fd(fd);
+        std::string name = socket_utils::read_string(fd.get());
+        int module_fd = socket_utils::recv_fd(fd.get());
         if (module_fd < 0) {
             LOGE("ReadModules: failed to receive fd for module '%s'", name.c_str());
             break;
@@ -352,56 +362,53 @@ std::vector<Module> ReadModules() {
 }
 
 int ConnectCompanion(size_t index) {
-    int fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("ConnectCompanion");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::RequestCompanionSocket);
-    socket_utils::write_usize(fd, index);
-    if (socket_utils::read_u8(fd) == 1) {
+    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::RequestCompanionSocket));
+    socket_utils::write_usize(fd.get(), index);
+    if (socket_utils::read_u8(fd.get()) == 1) {
         // Past this point the fd is handed to the module's own companion protocol,
         // which may legitimately block far longer than our daemon handshake timeout.
-        SetSocketTimeout(fd, 0);
-        return fd;
-    } else {
-        close(fd);
-        return -1;
+        SetSocketTimeout(fd.get(), 0);
+        return fd.release();
     }
+    return -1;
 }
 
 int ConnectZnCompanion(const std::string& lib_path) {
-    int fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("ConnectZnCompanion");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::RequestZnCompanionSocket);
-    socket_utils::write_string(fd, lib_path);
-    if (socket_utils::read_u8(fd) == 1) {
+    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::RequestZnCompanionSocket));
+    socket_utils::write_string(fd.get(), lib_path);
+    if (socket_utils::read_u8(fd.get()) == 1) {
         // Same as ConnectCompanion: hand the fd back to the ZN module's own
         // companion protocol unconstrained by our handshake timeout.
-        SetSocketTimeout(fd, 0);
-        return fd;
-    } else {
-        close(fd);
-        return -1;
+        SetSocketTimeout(fd.get(), 0);
+        return fd.release();
     }
+    return -1;
 }
 
 bool RegisterZnCompanionBroker(const std::string& lib_path, int broker_fd) {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("RegisterZnCompanionBroker");
         return false;
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::RegisterZnCompanionBroker) ||
-        !socket_utils::write_string(fd, lib_path) ||
-        !socket_utils::send_fd(fd, broker_fd)) {
+    if (!socket_utils::write_u8(fd.get(),
+                                static_cast<uint8_t>(SocketAction::RegisterZnCompanionBroker)) ||
+        !socket_utils::write_string(fd.get(), lib_path) ||
+        !socket_utils::send_fd(fd.get(), broker_fd)) {
         PLOGE("RegisterZnCompanionBroker: write request");
         return false;
     }
-    return socket_utils::read_u8(fd) == 1;
+    return socket_utils::read_u8(fd.get()) == 1;
 }
 
 int ConnectZnCompanionViaBroker(int broker_fd) {
@@ -439,23 +446,23 @@ static std::vector<ZnPlanEntry> request_zn_plan(SocketAction action,
                                                 const std::string& process_name,
                                                 const std::string& process_path, uint8_t retry) {
     std::vector<ZnPlanEntry> entries;
-    UniqueFd fd = Connect(retry);
-    if (fd == -1) {
+    UniqueFd fd{Connect(retry)};
+    if (!fd) {
         PLOGE("GetZnPlan: Connect");
         return entries;
     }
-    if (!socket_utils::write_u8(fd, static_cast<uint8_t>(action)) ||
-        !socket_utils::write_string(fd, process_name) ||
-        !socket_utils::write_string(fd, process_path)) {
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(action)) ||
+        !socket_utils::write_string(fd.get(), process_name) ||
+        !socket_utils::write_string(fd.get(), process_path)) {
         PLOGE("GetZnPlan: write request");
         return entries;
     }
 
-    size_t count = socket_utils::read_usize(fd);
+    size_t count = socket_utils::read_usize(fd.get());
     for (size_t i = 0; i < count; ++i) {
-        std::string lib_path = socket_utils::read_string(fd);
-        uint8_t companion = socket_utils::read_u8(fd);
-        int lib_fd = socket_utils::recv_fd(fd);
+        std::string lib_path = socket_utils::read_string(fd.get());
+        uint8_t companion = socket_utils::read_u8(fd.get());
+        int lib_fd = socket_utils::recv_fd(fd.get());
         if (lib_fd < 0) {
             LOGE("GetZnPlan: failed to receive FD for module %s", lib_path.c_str());
             continue;
@@ -476,35 +483,35 @@ std::vector<ZnPlanEntry> GetZnFilePlan(const std::string& process_name,
 }
 
 void ReportZnModule(const std::string& lib_path, bool injected) {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("ReportZnModule");
         return;
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::ReportZnModule) ||
-        !socket_utils::write_string(fd, lib_path) ||
-        !socket_utils::write_u8(fd, injected ? 1 : 0)) {
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::ReportZnModule)) ||
+        !socket_utils::write_string(fd.get(), lib_path) ||
+        !socket_utils::write_u8(fd.get(), injected ? 1 : 0)) {
         PLOGE("ReportZnModule: write request");
         return;
     }
     // Wait for the ack so the report is recorded before the process moves on (and possibly forks).
-    socket_utils::read_u8(fd);
+    socket_utils::read_u8(fd.get());
 }
 
 int GetModuleDir(size_t index) {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("GetModuleDir");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::GetModuleDir);
-    socket_utils::write_usize(fd, index);
-    return socket_utils::recv_fd(fd);
+    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetModuleDir));
+    socket_utils::write_usize(fd.get(), index);
+    return socket_utils::recv_fd(fd.get());
 }
 
 void ZygoteRestart() {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         if (errno == ENOENT) {
             LOGD("could not notify ZygoteRestart (maybe it hasn't been created)");
         } else {
@@ -512,36 +519,37 @@ void ZygoteRestart() {
         }
         return;
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::ZygoteRestart)) {
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::ZygoteRestart))) {
         PLOGE("request ZygoteRestart");
     }
 }
 
 void SystemServerStarted() {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("report system server started");
     } else {
-        if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::SystemServerStarted)) {
+        if (!socket_utils::write_u8(fd.get(),
+                                    static_cast<uint8_t>(SocketAction::SystemServerStarted))) {
             PLOGE("report system server started");
         }
     }
 }
 
 int GetSharedMemoryFd() {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    UniqueFd fd{Connect(1)};
+    if (!fd) {
         PLOGE("GetSharedMemoryFd");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::GetSharedMemoryFd);
+    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetSharedMemoryFd));
 
-    const uint8_t status = socket_utils::read_u8(fd);
+    const uint8_t status = socket_utils::read_u8(fd.get());
     if (status == 0) {
         return -1;
     }
 
-    const int shm_fd = socket_utils::recv_fd(fd);
+    const int shm_fd = socket_utils::recv_fd(fd.get());
     if (shm_fd < 0) {
         PLOGE("GetSharedMemoryFd: recv_fd");
         return -1;
@@ -553,15 +561,15 @@ bool RefreshModules() {
     // Same retry budget as PingHeartbeat: a rearm can reach here immediately after the
     // monitor forked the daemon, before it has bound its socket, and the whole point of
     // this call is that nothing is injected until the snapshot is known to be current.
-    UniqueFd fd = Connect(5);
-    if (fd == -1) {
+    UniqueFd fd{Connect(5)};
+    if (!fd) {
         PLOGE("request RefreshModules");
         return false;
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::RefreshModules)) {
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::RefreshModules))) {
         PLOGE("request RefreshModules");
         return false;
     }
-    return socket_utils::read_u8(fd) == 1;
+    return socket_utils::read_u8(fd.get()) == 1;
 }
 }  // namespace zygiskd
