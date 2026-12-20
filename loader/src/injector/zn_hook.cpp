@@ -133,6 +133,23 @@ public:
         return slabs_.size();
     }
 
+    static void forEachSlab(void (*fn)(uintptr_t code_base, size_t size, void* arg), void* arg) {
+        if (fn == nullptr) return;
+        std::vector<std::pair<uintptr_t, size_t>> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            snapshot.reserve(slabs_.size());
+            for (const auto& slab : slabs_) {
+                if (slab.data_base > slab.code_base) {
+                    snapshot.emplace_back(slab.code_base, slab.data_base - slab.code_base);
+                }
+            }
+        }
+        for (const auto& [code_base, size] : snapshot) {
+            fn(code_base, size, arg);
+        }
+    }
+
 private:
     struct Slab {
         uintptr_t code_base = 0;
@@ -839,6 +856,10 @@ void setPltEngine(PltEngine e) {
 
 size_t getStubSlabCount() {
     return StubPool::slabCount();
+}
+
+void forEachStubSlab(void (*fn)(uintptr_t code_base, size_t size, void* arg), void* arg) {
+    StubPool::forEachSlab(fn, arg);
 }
 
 void initPltEngineFromConfig() {

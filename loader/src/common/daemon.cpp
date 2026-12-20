@@ -175,20 +175,26 @@ bool PingHeartbeat() {
     return true;
 }
 
+bool InitSharedMemory() {
+    if (g_shm_base != nullptr) return true;
+    if (g_shm_init_attempted) return false;
+    g_shm_init_attempted = true;
+    UniqueFd shm_fd{GetSharedMemoryFd()};
+    if (!shm_fd) return false;
+    void *mapped = mmap(nullptr, sizeof(constants::ShmLayout), PROT_READ, MAP_SHARED,
+                        shm_fd.get(), 0);
+    if (mapped == MAP_FAILED) {
+        PLOGE("mmap shared memory cache");
+        return false;
+    }
+    g_shm_base = static_cast<constants::ShmLayout *>(mapped);
+    LOGV("zygiskd: mapped shared memory cache for ProcessFlags");
+    return true;
+}
+
 uint32_t GetProcessFlags(uid_t uid) {
     if (!g_shm_init_attempted) {
-        g_shm_init_attempted = true;
-        UniqueFd shm_fd{GetSharedMemoryFd()};
-        if (shm_fd) {
-            void *mapped = mmap(nullptr, sizeof(constants::ShmLayout), PROT_READ, MAP_SHARED,
-                                shm_fd.get(), 0);
-            if (mapped != MAP_FAILED) {
-                g_shm_base = static_cast<constants::ShmLayout *>(mapped);
-                LOGV("zygiskd: mapped shared memory cache for ProcessFlags");
-            } else {
-                PLOGE("mmap shared memory cache");
-            }
-        }
+        static_cast<void>(InitSharedMemory());
     }
 
     if (g_shm_base) {

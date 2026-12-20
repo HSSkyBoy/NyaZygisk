@@ -140,6 +140,8 @@ void SystemServerStarted();
 
 int GetSharedMemoryFd();
 
+bool InitSharedMemory();
+
 void UnmapSharedMemory();
 
 /// Asks the daemon to rebuild its module snapshot from disk, and waits for the result.

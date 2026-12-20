@@ -157,6 +157,7 @@ private:
 
     const ElfW(Dyn) *dynamic_ = nullptr;
     bool bind_now_ = false;
+    bool cfi_registered_ = false;
 };
 
 // Public entry points used by the module loaders (module.cpp / zn_loader.cpp).

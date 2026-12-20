@@ -122,7 +122,7 @@ fn main() {
             let Some(dir) = args.get(2).map(String::as_str) else {
                 init_android_logger(process_name);
                 error!(
-                    "Usage: zygiskd [--workdir <path>] [monitor | nsdaemon <fd> | stage <name> | ctl <action> | status | companion <fd> | zn-companion <lib> <fd> | version | root]"
+                    "Usage: zygiskd [--workdir <path>] [monitor | nsdaemon <fd> [init|respawn] | stage <name> | ctl <action> | status | companion <fd> | zn-companion <lib> <fd> | version | root]"
                 );
                 std::process::exit(1);
             };
@@ -152,7 +152,10 @@ fn main() {
         Some("nsdaemon") => {
             if let Some(fd_str) = rest.get(1) {
                 match fd_str.parse::<std::os::fd::RawFd>() {
-                    Ok(fd) if fd >= 0 => mount::run_nsdaemon(fd),
+                    Ok(fd) if fd >= 0 => {
+                        let mode = mount::NsDaemonMode::from_arg(rest.get(2).map(String::as_str));
+                        mount::run_nsdaemon(fd, mode)
+                    }
                     _ => {
                         error!("nsdaemon: invalid control fd '{}'", fd_str);
                         std::process::exit(1);

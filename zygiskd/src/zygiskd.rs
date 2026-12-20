@@ -39,6 +39,8 @@ use std::{
 };
 
 const AID_SYSTEM: u32 = 1000;
+const AID_USER_OFFSET: u32 = 100_000;
+const AID_ISOLATED_START: u32 = 90_000;
 const WORKER_POOL_SIZE: usize = 32;
 const WORKER_STACK_SIZE: usize = 512 * 1024;
 const WORKER_QUEUE_CAPACITY: usize = 128;
@@ -883,6 +885,10 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 
 // --- Action Handlers ---
 
+fn is_shm_cacheable_uid(uid: i32) -> bool {
+    uid >= 0 && ((uid as u32) % AID_USER_OFFSET) < AID_ISOLATED_START
+}
+
 fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
     let uid = stream.read_u32()? as i32;
 
@@ -924,7 +930,7 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
 
     trace!("Flags for UID {}: {:?}", uid, flags);
     stream.write_u32(flags.bits())?;
-    if uid >= 0 && root_impl::is_cacheable() {
+    if is_shm_cacheable_uid(uid) && root_impl::is_cacheable() {
         cache_process_flags(uid as u32, flags.bits());
     }
     Ok(())
@@ -2443,6 +2449,24 @@ mod memfd_fallback_tests {
         assert_eq!(Error::last_os_error().raw_os_error(), Some(libc::EACCES));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shm_cache_rejects_negative_and_isolated_uids() {
+        assert!(!is_shm_cacheable_uid(-1));
+        assert!(!is_shm_cacheable_uid(i32::MIN));
+        assert!(is_shm_cacheable_uid(0));
+        assert!(is_shm_cacheable_uid(AID_SYSTEM as i32));
+        assert!(is_shm_cacheable_uid(10_000));
+        assert!(is_shm_cacheable_uid(19_999));
+        assert!(is_shm_cacheable_uid(89_999));
+        assert!(!is_shm_cacheable_uid(90_000));
+        assert!(!is_shm_cacheable_uid(99_000));
+        assert!(!is_shm_cacheable_uid(99_999));
+        assert!(is_shm_cacheable_uid(110_123));
+        assert!(!is_shm_cacheable_uid(190_000));
+        assert!(!is_shm_cacheable_uid(199_123));
+        assert!(!is_shm_cacheable_uid(1_099_999));
     }
 
     #[test]

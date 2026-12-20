@@ -1,16 +1,99 @@
 #include "fossil.hpp"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string_view>
 
 #include "logging.hpp"
+#include "obfuscated_string.hpp"
 
 namespace Fossil {
+
+namespace {
+
+constexpr size_t kFallbackStackWindowBytes = 256u * 1024u;
+constexpr size_t kMinFsTypeLen = 2;
+constexpr size_t kMaxFsTypeLen = 10;
+
+// Obfuscated root/mountinfo inspection keywords so plaintext strings never appear
+// in .rodata or .text immediate operands under -Oz -flto.
+constexpr ObfuscatedString kKwKsu("KSU", 0x31);
+constexpr ObfuscatedString kKwDebugRamdisk("/debug_ramdisk", 0x47);
+constexpr ObfuscatedString kKwApatch("APATCH", 0x5d);
+constexpr ObfuscatedString kKwDataAdb("/data/adb", 0x73);
+constexpr ObfuscatedString kKwAdbModules("/adb/modules", 0x89);
+constexpr ObfuscatedString kKwLoopDev("/dev/block/loop", 0xa3);
+
+struct FcloseDeleter {
+    void operator()(FILE* fp) const noexcept { fclose(fp); }
+};
+
+struct ScopedGetlineBuffer {
+    char* ptr = nullptr;
+    size_t cap = 0;
+
+    ScopedGetlineBuffer() noexcept = default;
+    ~ScopedGetlineBuffer() noexcept { free(ptr); }
+
+    ScopedGetlineBuffer(const ScopedGetlineBuffer&) = delete;
+    ScopedGetlineBuffer& operator=(const ScopedGetlineBuffer&) = delete;
+    ScopedGetlineBuffer(ScopedGetlineBuffer&&) = delete;
+    ScopedGetlineBuffer& operator=(ScopedGetlineBuffer&&) = delete;
+};
+
+[[nodiscard]] size_t system_page_size() noexcept {
+    const long sz = sysconf(_SC_PAGESIZE);
+    return sz > 0 ? static_cast<size_t>(sz) : 4096u;
+}
+
+[[nodiscard]] bool read_cstring_view(const char*& cur, const char* limit, std::string_view& out,
+                                     size_t max_len = SIZE_MAX) noexcept {
+    if (cur >= limit) return false;
+    const size_t avail = static_cast<size_t>(limit - cur);
+    const size_t bound = (max_len < avail) ? (max_len + 1) : avail;
+    const void* nul = memchr(cur, '\0', bound);
+    if (nul == nullptr) return false;
+    const size_t len = static_cast<size_t>(static_cast<const char*>(nul) - cur);
+    if (len > max_len) return false;
+    out = std::string_view(cur, len);
+    cur += len + 1;
+    return cur <= limit;
+}
+
+// Zero-allocation pre-filter mirroring MountArgv::parseFromMemory + passesHeuristics
+// so scanning resident stack pages never heap-allocates std::string per offset.
+[[nodiscard]] bool matches_mount_argv_candidate(const char* p, const char* limit) noexcept {
+    if (p == nullptr || p >= limit || *p == '\0') return false;
+
+    const char* cur = p;
+    std::string_view source;
+    std::string_view target;
+    std::string_view fs_type;
+    std::string_view options;
+
+    if (!read_cstring_view(cur, limit, source) || source.empty()) return false;
+    if (!read_cstring_view(cur, limit, target) || target.empty() || target[0] != '/') {
+        return false;
+    }
+    if (!read_cstring_view(cur, limit, fs_type, kMaxFsTypeLen) || fs_type.size() < kMinFsTypeLen) {
+        return false;
+    }
+    if (!read_cstring_view(cur, limit, options)) return false;
+    if (static_cast<size_t>(limit - cur) < sizeof(uint32_t)) return false;
+    if (options.find("seclabel") == std::string_view::npos) return false;
+    return true;
+}
+
+}  // namespace
 
 MountArgv::MountArgv(const char* start, const char* search_limit) {
     parseFromMemory(start, search_limit);
@@ -35,14 +118,68 @@ MountArgv::MountArgv(const MountInfoEntry& clean_entry, const char* target_addre
 }
 
 MountArgv MountArgv::find(char* search_from, char* search_to) {
-    for (char* p = search_from; p < search_to; ++p) {
-        MountArgv mount_argv(p, search_to);
-        if (mount_argv.isValid() && mount_argv.passesHeuristics()) {
-            LOGV("found a high-confidence fossil at address %p", static_cast<void*>(p));
-            return mount_argv;
-        }
+    if (search_from == nullptr || search_to == nullptr || search_from >= search_to) {
+        return MountArgv(nullptr, nullptr);
     }
-    return MountArgv(nullptr, nullptr);
+
+    auto scan_resident_run = [](char* run_start, char* run_end) -> MountArgv {
+        for (char* p = run_start; p < run_end; ++p) {
+            if (!matches_mount_argv_candidate(p, run_end)) continue;
+            MountArgv mount_argv(p, run_end);
+            if (mount_argv.isValid() && mount_argv.passesHeuristics()) {
+                LOGV("found a high-confidence fossil at address %p", static_cast<void*>(p));
+                return mount_argv;
+            }
+        }
+        return MountArgv(nullptr, nullptr);
+    };
+
+    const size_t pg = system_page_size();
+    const uintptr_t raw_start = reinterpret_cast<uintptr_t>(search_from);
+    const uintptr_t raw_end = reinterpret_cast<uintptr_t>(search_to);
+    const uintptr_t aligned_start = raw_start & ~(static_cast<uintptr_t>(pg) - 1);
+    const size_t aligned_len = static_cast<size_t>(raw_end - aligned_start);
+    const size_t num_pages = (aligned_len + pg - 1) / pg;
+
+    // Query page residency via mincore() so scanning an ~8 MiB main stack never
+    // faults untouched zero pages into Zygote RSS (inherited by every forked app).
+    std::vector<unsigned char> residency(num_pages, 0);
+    if (mincore(reinterpret_cast<void*>(aligned_start), aligned_len, residency.data()) == 0) {
+        size_t i = 0;
+        while (i < num_pages) {
+            if ((residency[i] & 1u) == 0) {
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < num_pages && (residency[j] & 1u) != 0) {
+                ++j;
+            }
+            const uintptr_t run_start = std::max(raw_start, aligned_start + i * pg);
+            const uintptr_t run_end = std::min(raw_end, aligned_start + j * pg);
+            if (run_start < run_end) {
+                MountArgv found = scan_resident_run(reinterpret_cast<char*>(run_start),
+                                                    reinterpret_cast<char*>(run_end));
+                if (found.isValid()) return found;
+            }
+            i = j;
+        }
+        return MountArgv(nullptr, nullptr);
+    }
+
+    // Fallback if mincore() fails: scan [max(start, page_down(sp) - 256 KiB), end).
+    volatile char stack_probe = 0;
+    const uintptr_t sp = reinterpret_cast<uintptr_t>(&stack_probe);
+    const uintptr_t sp_page = sp & ~(static_cast<uintptr_t>(pg) - 1);
+    const uintptr_t sp_window =
+        (sp_page > kFallbackStackWindowBytes) ? (sp_page - kFallbackStackWindowBytes) : 0;
+    const uintptr_t fallback_start =
+        (sp >= raw_start && sp <= raw_end)
+            ? std::max(raw_start, sp_window)
+            : ((raw_end > kFallbackStackWindowBytes)
+                   ? std::max(raw_start, raw_end - kFallbackStackWindowBytes)
+                   : raw_start);
+    return scan_resident_run(reinterpret_cast<char*>(fallback_start), search_to);
 }
 
 void MountArgv::writeToMemory() const {
@@ -148,10 +285,11 @@ void MountArgv::parseFromMemory(const char* start, const char* search_limit) {
 
 bool MountArgv::parse_and_copy_string_field(std::string& out_str, const char*& ptr,
                                             const char* limit) {
-    size_t len = strnlen(ptr, limit - ptr);
-    if (len == (size_t) (limit - ptr)) return false;
+    const size_t avail = static_cast<size_t>(limit - ptr);
+    const size_t len = strnlen(ptr, avail);
+    if (len == avail) return false;
 
-    out_str = std::string(ptr, len);
+    out_str.assign(ptr, len);
 
     ptr += len + 1;
     return (ptr <= limit);
@@ -232,35 +370,52 @@ static MountInfoEntry parseMountInfoLine(const std::string& line) {
 
 std::vector<MountInfoEntry> parseMountInfo() {
     std::vector<MountInfoEntry> entries;
-    FILE* mountinfo_file = fopen("/proc/self/mountinfo", "re");
-    if (mountinfo_file == nullptr) {
+    std::unique_ptr<FILE, FcloseDeleter> mountinfo_file{fopen("/proc/self/mountinfo", "re")};
+    if (!mountinfo_file) {
         LOGE("failed to open /proc/self/mountinfo");
         return entries;
     }
 
-    const std::vector<std::string> keywords = {"KSU",       "/debug_ramdisk", "APATCH",
-                                               "/data/adb", "/adb/modules",   "/dev/block/loop"};
+    char kw_ksu_buf[kKwKsu.size()];
+    ScopedWipe wipe_ksu(kw_ksu_buf);
+    char kw_debug_buf[kKwDebugRamdisk.size()];
+    ScopedWipe wipe_debug(kw_debug_buf);
+    char kw_apatch_buf[kKwApatch.size()];
+    ScopedWipe wipe_apatch(kw_apatch_buf);
+    char kw_adb_buf[kKwDataAdb.size()];
+    ScopedWipe wipe_adb(kw_adb_buf);
+    char kw_modules_buf[kKwAdbModules.size()];
+    ScopedWipe wipe_modules(kw_modules_buf);
+    char kw_loop_buf[kKwLoopDev.size()];
+    ScopedWipe wipe_loop(kw_loop_buf);
+
+    const std::array<std::string_view, 6> keywords{
+        kKwKsu.decode(kw_ksu_buf),
+        kKwDebugRamdisk.decode(kw_debug_buf),
+        kKwApatch.decode(kw_apatch_buf),
+        kKwDataAdb.decode(kw_adb_buf),
+        kKwAdbModules.decode(kw_modules_buf),
+        kKwLoopDev.decode(kw_loop_buf),
+    };
 
     std::string line;
-    char* raw_line = nullptr;
-    size_t raw_cap = 0;
+    ScopedGetlineBuffer raw_line;
     ssize_t raw_len;
-    while ((raw_len = getline(&raw_line, &raw_cap, mountinfo_file)) != -1) {
-        if (raw_len > 0 && raw_line[raw_len - 1] == '\n') raw_len--;
-        line.assign(raw_line, raw_len);
+    while ((raw_len = getline(&raw_line.ptr, &raw_line.cap, mountinfo_file.get())) != -1) {
+        if (raw_len > 0 && raw_line.ptr[raw_len - 1] == '\n') raw_len--;
+        line.assign(raw_line.ptr, static_cast<size_t>(raw_len));
         MountInfoEntry entry = parseMountInfoLine(line);
 
-        for (const auto& keyword : keywords) {
-            if (line.find(keyword) != std::string::npos) {
+        const std::string_view line_view(line);
+        for (const std::string_view keyword : keywords) {
+            if (line_view.find(keyword) != std::string_view::npos) {
                 entry.is_suspicious = true;
                 break;
             }
         }
 
-        entries.push_back(entry);
+        entries.push_back(std::move(entry));
     }
-    free(raw_line);
-    fclose(mountinfo_file);
     return entries;
 }
 }  // namespace Fossil

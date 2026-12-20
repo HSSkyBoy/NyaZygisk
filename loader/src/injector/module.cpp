@@ -528,14 +528,14 @@ void ZygiskContext::app_specialize_pre() {
         }
     }
 
-    if (is_isolated_aid && uid == static_cast<uid_t>(args.app->uid)) {
-        UniqueFd fd{zygiskd::Connect(1)};
-        if (!fd) {
-            skip_zygiskd = true;
-        }
-    }
+    const bool is_unresolved_isolated =
+        is_isolated_aid && uid == static_cast<uid_t>(args.app->uid);
 
-    if (!skip_zygiskd && (info_flags == 0 || uid != static_cast<uid_t>(args.app->uid))) {
+    // Unresolved isolated processes (e.g. 99000..99999 without a stat-able app_data_dir)
+    // cannot be mapped back to an owning app UID, so avoid polling/polluting zygiskd's
+    // ProcessFlags cache: skip module loading (treat as excluded) and route directly into
+    // the Clean mount namespace.
+    if (!is_unresolved_isolated && (info_flags == 0 || uid != static_cast<uid_t>(args.app->uid))) {
         info_flags = zygiskd::GetProcessFlags(uid);
     }
 
@@ -563,23 +563,36 @@ void ZygiskContext::app_specialize_pre() {
         flags |= IS_CHILD_ZYGOTE;
     }
 
-    // Plain isolated processes (99000..99999) have no app_data_dir to resolve back to
-    // their owning app's UID, so Magisk, APatch, and exclude_apps cannot match them by
-    // UID. Route unresolved isolated processes down the revert-unmount path so they stay
-    // aligned with webview_zygote and always switch into the Clean mount namespace.
-    if (is_isolated_aid && uid == static_cast<uid_t>(args.app->uid)) {
+    // Keep all isolated processes and app-zygotes aligned with webview_zygote in the Clean
+    // mount namespace, unless a resolved owning UID explicitly opts out of unmount
+    // (exclude_unmount=0: PROCESS_EXCLUDED without UNMOUNT_MASK) or is manager/root
+    // (preserving independent DO_FORCE_UNMOUNT honoring in maybe_switch_to_clean_ns()).
+    if (is_unresolved_isolated) {
         flags |= DO_REVERT_UNMOUNT;
+    } else if (is_isolated_aid) {
+        const bool exclude_opt_out =
+            (info_flags & PROCESS_EXCLUDED) == PROCESS_EXCLUDED &&
+            (info_flags & UNMOUNT_MASK) == 0;
+        const bool is_privileged_owner =
+            (info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) != 0;
+        if (!exclude_opt_out && !is_privileged_owner) {
+            flags |= DO_REVERT_UNMOUNT;
+        }
     }
 
     // User apps picked in the WebUI never load any module. The daemon only ever sets this
     // flag for regular app uids, so system_server and system apps are not affected.
-    const bool excluded = (info_flags & PROCESS_EXCLUDED) == PROCESS_EXCLUDED;
+    // Unresolved isolated processes also skip module loading so excluded apps' isolated
+    // services cannot bypass the exclusion list.
+    const bool excluded =
+        is_unresolved_isolated || (info_flags & PROCESS_EXCLUDED) == PROCESS_EXCLUDED;
     if (excluded) {
-        LOGV("[%s] is on the exclusion list, skip loading modules", process);
+        LOGV("[%s] is excluded from loading modules (unresolved_isolated=%d)", process,
+             is_unresolved_isolated ? 1 : 0);
     }
 
     flags |= APP_SPECIALIZE;
-    if (!skip_zygiskd && !excluded) run_modules_pre();
+    if (!excluded) run_modules_pre();
 }
 
 void ZygiskContext::app_specialize_post() {
@@ -644,7 +657,9 @@ void ZygiskContext::nativeForkSystemServer_pre() {
     flags |= SERVER_FORK_AND_SPECIALIZE;
 
     if (g_hook != nullptr) {
-        for (auto &map : g_hook->cached_map_infos) {
+        // Re-read current main stack VMA bounds instead of cached_map_infos so
+        // mincore() in Fossil::MountArgv::find() always queries live stack pages.
+        for (const auto &map : scan_map_infos()) {
             if (map.dev == 0 && map.inode == 0 && map.offset == 0 && map.is_private &&
                 map.path == "[anon:stack_and_tls:main]") {
                 if ((map.perms & PROT_READ) == 0) {

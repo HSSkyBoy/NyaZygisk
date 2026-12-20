@@ -78,6 +78,7 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         return 1;
     case TraceMode::STANDALONE:
         if (!hook_entry(addr, size)) return 0;
+        static_cast<void>(zygiskd::InitSharedMemory());
         send_seccomp_event_if_needed();
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();
@@ -90,6 +91,7 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         return 1;
     default:
         if (!hook_entry(addr, size)) return 0;
+        static_cast<void>(zygiskd::InitSharedMemory());
         send_seccomp_event_if_needed();
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();

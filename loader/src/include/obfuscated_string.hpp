@@ -20,9 +20,15 @@ public:
 
     // Decodes into `out` (must be at least N bytes). The returned view excludes the
     // trailing NUL, which `out` still carries at index N - 1.
-    std::string_view decode(char (&out)[N]) const {
+    std::string_view decode(char (&out)[N]) const noexcept {
+        // Volatile reads prevent the optimizer from constant-folding XOR decoding back
+        // into plaintext literals in .rodata or immediate operands in .text under -Oz -flto.
+        const volatile unsigned char seed = seed_;
+        const volatile char* src = data_.data();
         for (std::size_t i = 0; i < N; ++i) {
-            out[i] = static_cast<char>(static_cast<unsigned char>(data_[i]) ^ mask_at(i));
+            const unsigned char mask =
+                static_cast<unsigned char>(seed + static_cast<unsigned char>(i * 0x9dU));
+            out[i] = static_cast<char>(static_cast<unsigned char>(src[i]) ^ mask);
         }
         return std::string_view(out, N - 1);
     }

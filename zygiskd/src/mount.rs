@@ -704,14 +704,90 @@ fn read_clean_mounts_snapshot() -> Vec<u8> {
     buf
 }
 
+/// Startup mode for the persistent `nsdaemon` child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NsDaemonMode {
+    /// Initial `Clean` namespace creation: after detaching initial root/module mounts,
+    /// performs a one-time `unshare(CLONE_NEWNS)` + `mount("/", MS_SLAVE | MS_REC)` so
+    /// the pinned `Clean` namespace has fresh contiguous `mnt_id`s before `zygiskd`
+    /// opens `/proc/<pid>/ns/mnt`.
+    Init,
+    /// Respawn into an already-pinned `Clean` namespace FD: must never call
+    /// `unshare(CLONE_NEWNS)` so `nsdaemon` continues watching the exact pinned namespace.
+    Respawn,
+}
+
+impl NsDaemonMode {
+    const fn as_arg(self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Respawn => "respawn",
+        }
+    }
+
+    /// Parses an optional CLI mode argument (`init` or `respawn`).
+    ///
+    /// Defaults to [`Self::Respawn`] when omitted or unrecognized so legacy callers or
+    /// hot-install version skew can never accidentally split away from a pinned namespace.
+    pub fn from_arg(arg: Option<&str>) -> Self {
+        match arg {
+            Some("init") => Self::Init,
+            Some("respawn") | None => Self::Respawn,
+            Some(other) => {
+                warn!(
+                    "nsdaemon: unknown mode '{}'; defaulting to respawn (no reclone)",
+                    other
+                );
+                Self::Respawn
+            }
+        }
+    }
+
+    const fn should_reclone_once(self) -> bool {
+        matches!(self, Self::Init)
+    }
+}
+
+fn reclone_clean_namespace_once() {
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        warn!(
+            "nsdaemon: post-clean unshare(CLONE_NEWNS) failed ({}); continuing in initial Clean namespace",
+            Error::last_os_error()
+        );
+        return;
+    }
+    let slave_ret = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_SLAVE | libc::MS_REC,
+            std::ptr::null(),
+        )
+    };
+    if slave_ret != 0 {
+        warn!(
+            "nsdaemon: post-reclone mount(/, MS_SLAVE|MS_REC) failed: {}",
+            Error::last_os_error()
+        );
+    }
+}
+
 /// Entrypoint for the persistent `nsdaemon` child process running inside the private
 /// `Clean` mount namespace. Never returns.
-pub fn run_nsdaemon(ctrl_fd: RawFd) -> ! {
+pub fn run_nsdaemon(ctrl_fd: RawFd, mode: NsDaemonMode) -> ! {
     set_cloexec(ctrl_fd);
     let ctrl = unsafe { OwnedFd::from_raw_fd(ctrl_fd) };
 
-    // Open mountinfo before initial clean/snapshot so mounts arriving during startup
-    // advance the kernel poll event counter and trigger the first poll immediately.
+    if mode.should_reclone_once() {
+        // Detach root/module mounts first, then perform a one-time re-unshare so the
+        // pinned Clean namespace starts with fresh contiguous `mnt_id`s.
+        clean_current_namespace();
+        reclone_clean_namespace_once();
+    }
+
+    // Open mountinfo in the final Clean namespace before the clean/snapshot pass so any
+    // mount arriving during startup advances the kernel poll event counter and wakes poll().
     let mut mountinfo_fd = open_self_mountinfo();
     clean_current_namespace();
     let clean_mounts = read_clean_mounts_snapshot();
@@ -940,6 +1016,15 @@ enum NsSeed<'a> {
     ExistingFd(&'a Arc<OwnedFd>),
 }
 
+impl NsSeed<'_> {
+    const fn daemon_mode(&self) -> NsDaemonMode {
+        match self {
+            Self::Pid(_) => NsDaemonMode::Init,
+            Self::ExistingFd(_) => NsDaemonMode::Respawn,
+        }
+    }
+}
+
 struct SpawnedDaemon {
     child_pid: libc::pid_t,
     // Keep `ctrl_sock` before `reap_guard` so dropping an uninstalled `SpawnedDaemon`
@@ -1023,10 +1108,12 @@ fn spawn_nsdaemon(self_exe: &Path, seed: NsSeed<'_>) -> Result<SpawnedDaemon> {
     let argv0 = CString::new("nsdaemon")?;
     let arg_subcmd = CString::new("nsdaemon")?;
     let arg_fd = CString::new(child_sock.as_raw_fd().to_string())?;
-    let argv_ptrs: [*const libc::c_char; 4] = [
+    let arg_mode = CString::new(seed.daemon_mode().as_arg())?;
+    let argv_ptrs: [*const libc::c_char; 5] = [
         argv0.as_ptr(),
         arg_subcmd.as_ptr(),
         arg_fd.as_ptr(),
+        arg_mode.as_ptr(),
         std::ptr::null(),
     ];
     let empty_envp: [*const libc::c_char; 1] = [std::ptr::null()];
@@ -1879,6 +1966,43 @@ mod tests {
         ok_guard.mark_succeeded_or_obsolete();
         drop(ok_guard);
         assert!(!mgr.inner.respawn_gate.is_in_flight());
+    }
+
+    #[test]
+    fn nsdaemon_mode_parsing_and_seed_mapping_protect_pinned_respawn() {
+        assert_eq!(NsDaemonMode::from_arg(Some("init")), NsDaemonMode::Init);
+        assert_eq!(
+            NsDaemonMode::from_arg(Some("respawn")),
+            NsDaemonMode::Respawn
+        );
+        // Omitted or unknown mode must default safely to Respawn (never re-unshare).
+        assert_eq!(NsDaemonMode::from_arg(None), NsDaemonMode::Respawn);
+        assert_eq!(NsDaemonMode::from_arg(Some("")), NsDaemonMode::Respawn);
+        assert_eq!(
+            NsDaemonMode::from_arg(Some("unexpected")),
+            NsDaemonMode::Respawn
+        );
+
+        assert!(NsDaemonMode::Init.should_reclone_once());
+        assert!(!NsDaemonMode::Respawn.should_reclone_once());
+
+        assert_eq!(
+            NsDaemonMode::from_arg(Some(NsDaemonMode::Init.as_arg())),
+            NsDaemonMode::Init
+        );
+        assert_eq!(
+            NsDaemonMode::from_arg(Some(NsDaemonMode::Respawn.as_arg())),
+            NsDaemonMode::Respawn
+        );
+
+        assert_eq!(NsSeed::Pid(1).daemon_mode(), NsDaemonMode::Init);
+        let devnull = Arc::new(OwnedFd::from(
+            fs::File::open("/dev/null").expect("open /dev/null"),
+        ));
+        assert_eq!(
+            NsSeed::ExistingFd(&devnull).daemon_mode(),
+            NsDaemonMode::Respawn
+        );
     }
 
     #[test]

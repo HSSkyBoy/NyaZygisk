@@ -8,10 +8,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <lsplt.hpp>
@@ -28,9 +32,11 @@
 #include "daemon.hpp"
 #include "dl.hpp"
 #include "fossil.hpp"
+#include "linker.hpp"
 #include "logging.hpp"
 #include "obfuscated_string.hpp"
 #include "solist.hpp"
+#include "zn_hook.hpp"
 #include "zygisk.hpp"
 
 void clean_libc_trace() {
@@ -173,111 +179,365 @@ static inline uintptr_t elf_runtime_address(ElfW(Addr) load_bias, ElfW(Addr) val
 }
 
 /* Android bionic CFI shadow format */
-constexpr uintptr_t kCfiShadowGranularity = 18;  // 256KB
+constexpr uintptr_t kCfiShadowGranularity = linker::kCfiShadowGranularity;  // 256 KiB
 constexpr uintptr_t kCfiShadowEntrySize = sizeof(uint16_t);
+
+namespace {
+
+struct FcloseDeleter {
+    void operator()(FILE *fp) const noexcept { fclose(fp); }
+};
+using ScopedFile = std::unique_ptr<FILE, FcloseDeleter>;
+
+struct CfiShadowSpan {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    int prot = 0;
+};
 
 struct CfiShadowRange {
     uintptr_t start = 0;
     uintptr_t end = 0;
-    int prot = 0;
-    std::vector<std::pair<uintptr_t, uintptr_t>> readable_spans;
+    std::vector<CfiShadowSpan> spans;
 };
 
-static inline uintptr_t cfi_shadow_offset(uintptr_t addr) {
-    return (addr >> kCfiShadowGranularity) << 1;
-}
+struct AddrSpan {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+};
 
-static bool find_cfi_shadow(CfiShadowRange *out) {
-    FILE *fp = fopen("/proc/self/maps", "re");
-    if (fp == nullptr) return false;
-    char line[512];
-    CfiShadowRange run, best;
-    while (fgets(line, sizeof(line), fp) != nullptr) {
-        if (strstr(line, "[anon:cfi shadow]") == nullptr) continue;
-        unsigned long start = 0, end = 0;
-        char perms[5] = {};
-        if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) < 2) continue;
-        if (run.end != 0 && run.end == start) {
-            run.end = end;
+// Heap-allocated granule refcount table tracking 256 KiB granules flipped 0 -> 1
+// by register_cfi_unchecked(). Keeping the mutex and vector on the heap (rather than
+// in libzygisk.so's .bss) ensures self-anonymization via copy+mremap never tears a
+// futex or loses state, and lazy creation avoids any heap allocation when unused
+// (e.g. denylist/excluded apps that unmap libzygisk.so).
+struct CfiGranuleRefTable {
+    std::mutex lock;
+    // Sorted by 256 KiB granule index (addr >> kCfiShadowGranularity).
+    std::vector<std::pair<uintptr_t, uint32_t>> entries;
+
+    [[nodiscard]] bool has_ref(uintptr_t granule) const noexcept {
+        const auto it = std::lower_bound(
+            entries.begin(), entries.end(), granule,
+            [](const auto &e, uintptr_t g) { return e.first < g; });
+        return it != entries.end() && it->first == granule && it->second > 0;
+    }
+
+    void increment_or_insert(uintptr_t granule) {
+        const auto it = std::lower_bound(
+            entries.begin(), entries.end(), granule,
+            [](const auto &e, uintptr_t g) { return e.first < g; });
+        if (it != entries.end() && it->first == granule) {
+            ++it->second;
         } else {
-            run.start = start;
-            run.end = end;
-            run.readable_spans.clear();
+            entries.emplace(it, granule, 1u);
         }
-        if (perms[0] == 'r') {
-            if (!run.readable_spans.empty() && run.readable_spans.back().second == start) {
-                run.readable_spans.back().second = end;
+    }
+
+    void increment_if_present(uintptr_t granule) noexcept {
+        const auto it = std::lower_bound(
+            entries.begin(), entries.end(), granule,
+            [](const auto &e, uintptr_t g) { return e.first < g; });
+        if (it != entries.end() && it->first == granule) {
+            ++it->second;
+        }
+    }
+
+    void decrement_range_and_collect_zero(uintptr_t first_granule, uintptr_t last_granule,
+                                          std::vector<uintptr_t> &out_zeroed) {
+        auto it = std::lower_bound(
+            entries.begin(), entries.end(), first_granule,
+            [](const auto &e, uintptr_t g) { return e.first < g; });
+        while (it != entries.end() && it->first <= last_granule) {
+            if (it->second <= 1u) {
+                out_zeroed.push_back(it->first);
+                it = entries.erase(it);
             } else {
-                run.readable_spans.emplace_back(start, end);
+                --it->second;
+                ++it;
             }
         }
-        if (run.end - run.start > best.end - best.start) best = run;
     }
-    fclose(fp);
-    if (best.end == 0) return false;
-    *out = std::move(best);
-    out->prot = PROT_READ;
+};
+
+std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
+
+[[nodiscard]] CfiGranuleRefTable *try_get_cfi_ref_table() noexcept {
+    return g_cfi_ref_table.load(std::memory_order_acquire);
+}
+
+[[nodiscard]] CfiGranuleRefTable &get_or_create_cfi_ref_table() {
+    if (auto *tbl = g_cfi_ref_table.load(std::memory_order_acquire)) {
+        return *tbl;
+    }
+    auto *fresh = new CfiGranuleRefTable();
+    CfiGranuleRefTable *expected = nullptr;
+    if (!g_cfi_ref_table.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+        delete fresh;
+        return *expected;
+    }
+    return *fresh;
+}
+
+[[nodiscard]] int span_prot_at(const CfiShadowRange &shadow, uintptr_t page_addr) noexcept {
+    for (const auto &span : shadow.spans) {
+        if (page_addr >= span.start && page_addr < span.end) {
+            return span.prot;
+        }
+    }
+    return PROT_NONE;
+}
+
+[[nodiscard]] bool is_all_zero_bytes(const uint8_t *data, size_t len) noexcept {
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] != 0) return false;
+    }
     return true;
 }
 
-static bool sync_cfi_shadow(uintptr_t old_start, uintptr_t new_start, size_t size) {
-    if (old_start == new_start || size == 0) return true;
+[[nodiscard]] bool is_page_all_zero(uintptr_t page_addr, size_t pg) noexcept {
+    const auto *words = reinterpret_cast<const uint64_t *>(page_addr);
+    const size_t nwords = pg / sizeof(uint64_t);
+    for (size_t i = 0; i < nwords; ++i) {
+        if (words[i] != 0) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool granule_overlaps_spans(uintptr_t granule,
+                                          std::span<const AddrSpan> spans) noexcept {
+    const uintptr_t g_start = granule << kCfiShadowGranularity;
+    const uintptr_t g_end_incl = g_start | (linker::kCfiGranuleSize - 1);
+    for (const auto &s : spans) {
+        if (s.end <= s.start) continue;
+        const uintptr_t s_end_incl = s.end - 1;
+        if (s.start <= g_end_incl && s_end_incl >= g_start) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Single-pass /proc/self/maps scan: locates "[anon:cfi shadow]" recording each
+// sub-VMA's exact original permissions, and optionally collects all PROT_EXEC VMAs
+// outside [exclude_base, exclude_base + exclude_size).
+[[nodiscard]] bool scan_cfi_maps(CfiShadowRange *out_shadow,
+                                 std::vector<AddrSpan> *out_other_exec_spans = nullptr,
+                                 uintptr_t exclude_base = 0, size_t exclude_size = 0) {
+    ScopedFile fp{fopen("/proc/self/maps", "re")};
+    if (!fp) return false;
+
+    const uintptr_t exclude_end =
+        (exclude_size != 0 && exclude_size <= UINTPTR_MAX - exclude_base)
+            ? (exclude_base + exclude_size)
+            : exclude_base;
+
+    std::array<char, 512> line{};
+    CfiShadowRange run, best;
+    while (fgets(line.data(), static_cast<int>(line.size()), fp.get()) != nullptr) {
+        unsigned long start = 0, end = 0;
+        std::array<char, 5> perms{};
+        if (sscanf(line.data(), "%lx-%lx %4s", &start, &end, perms.data()) < 3) continue;
+        if (end <= start) continue;
+
+        const int prot = (perms[0] == 'r' ? PROT_READ : 0) |
+                         (perms[1] == 'w' ? PROT_WRITE : 0) |
+                         (perms[2] == 'x' ? PROT_EXEC : 0);
+
+        if (strstr(line.data(), "[anon:cfi shadow]") != nullptr) {
+            if (run.end != 0 && run.end == start) {
+                run.end = end;
+            } else {
+                run.start = start;
+                run.end = end;
+                run.spans.clear();
+            }
+            if (!run.spans.empty() && run.spans.back().end == start &&
+                run.spans.back().prot == prot) {
+                run.spans.back().end = end;
+            } else {
+                run.spans.push_back(CfiShadowSpan{start, end, prot});
+            }
+            if (run.end - run.start > best.end - best.start) best = run;
+        } else if (out_other_exec_spans != nullptr && (prot & PROT_EXEC) != 0) {
+            if (exclude_end > exclude_base) {
+                if (start < exclude_base) {
+                    out_other_exec_spans->push_back(
+                        AddrSpan{start, std::min<uintptr_t>(end, exclude_base)});
+                }
+                if (end > exclude_end) {
+                    out_other_exec_spans->push_back(
+                        AddrSpan{std::max<uintptr_t>(start, exclude_end), end});
+                }
+            } else {
+                out_other_exec_spans->push_back(AddrSpan{start, end});
+            }
+        }
+    }
+    if (best.end == 0) return false;
+    *out_shadow = std::move(best);
+    return true;
+}
+
+// Collect active custom-linker Image spans (excluding [exclude_base, exclude_base + exclude_size))
+// and active StubPool RX slab spans. Called BEFORE locking CfiGranuleRefTable::lock so our lock
+// hierarchy always matches StubPool::mutex_ -> CfiGranuleRefTable::lock.
+void collect_active_runtime_spans(uintptr_t exclude_base, size_t exclude_size,
+                                  std::vector<AddrSpan> &out) {
+    struct ImageCollectCtx {
+        uintptr_t exclude_base;
+        size_t exclude_size;
+        std::vector<AddrSpan> *out;
+    } img_ctx{exclude_base, exclude_size, &out};
+
+    linker::ForEachImage(
+        [](linker::Image *img, void *arg) {
+            auto *ctx = static_cast<ImageCollectCtx *>(arg);
+            if (img == nullptr || img->map_start() == 0 || img->size() == 0) return;
+            if (img->map_start() == ctx->exclude_base && img->size() == ctx->exclude_size) return;
+            if (img->size() <= UINTPTR_MAX - img->map_start()) {
+                ctx->out->push_back(AddrSpan{img->map_start(), img->map_start() + img->size()});
+            }
+        },
+        &img_ctx);
+
+    zn::hook::forEachStubSlab(
+        [](uintptr_t code_base, size_t size, void *arg) {
+            auto *spans = static_cast<std::vector<AddrSpan> *>(arg);
+            if (code_base != 0 && size != 0 && size <= UINTPTR_MAX - code_base) {
+                spans->push_back(AddrSpan{code_base, code_base + size});
+            }
+        },
+        &out);
+}
+
+void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
+                                    std::vector<uintptr_t> candidates,
+                                    const std::vector<AddrSpan> &runtime_spans,
+                                    const CfiGranuleRefTable *table) {
+    if (candidates.empty()) return;
 
     CfiShadowRange shadow;
-    if (!find_cfi_shadow(&shadow)) return true;
+    std::vector<AddrSpan> occupied_spans = runtime_spans;
+    if (!scan_cfi_maps(&shadow, &occupied_spans, exclude_base, exclude_size)) return;
 
-    uintptr_t old_end = old_start + size - 1;
-    uintptr_t new_end = new_start + size - 1;
-    uintptr_t src = shadow.start + cfi_shadow_offset(old_start);
-    uintptr_t src_end = shadow.start + cfi_shadow_offset(old_end) + kCfiShadowEntrySize;
-    uintptr_t dst = shadow.start + cfi_shadow_offset(new_start);
-    uintptr_t dst_end = shadow.start + cfi_shadow_offset(new_end) + kCfiShadowEntrySize;
-    if (src < shadow.start || src_end > shadow.end || dst < shadow.start ||
-        dst_end > shadow.end || src_end < src || dst_end < dst) {
-        LOGE("cfi-shadow: range outside shadow map");
-        return false;
+    const uintptr_t shadow_bytes = shadow.end - shadow.start;
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+    std::vector<uintptr_t> safe_granules;
+    safe_granules.reserve(candidates.size());
+    for (const uintptr_t g : candidates) {
+        if (g > (UINTPTR_MAX >> 1)) continue;
+        const uintptr_t off = g << 1;
+        if (off > shadow_bytes || shadow_bytes - off < kCfiShadowEntrySize) continue;
+        if (table != nullptr && table->has_ref(g)) continue;
+        if (granule_overlaps_spans(g, occupied_spans)) continue;
+        safe_granules.push_back(g);
+    }
+    if (safe_granules.empty()) return;
+
+    const size_t pg = page_size();
+    int total_cleared = 0;
+    size_t idx = 0;
+    while (idx < safe_granules.size()) {
+        const uintptr_t first_slot = shadow.start + (safe_granules[idx] << 1);
+        const uintptr_t page_addr = page_down(first_slot, pg);
+        const uintptr_t page_end = page_addr + pg;
+
+        size_t next = idx + 1;
+        while (next < safe_granules.size()) {
+            const uintptr_t slot_addr = shadow.start + (safe_granules[next] << 1);
+            if (slot_addr >= page_end) break;
+            ++next;
+        }
+
+        const int orig_prot = span_prot_at(shadow, page_addr);
+        if ((orig_prot & PROT_READ) == 0) {
+            // Untouched PROT_NONE page: already logically zero; never promote to PROT_READ.
+            idx = next;
+            continue;
+        }
+
+        const std::span<const uintptr_t> page_granules{safe_granules.data() + idx, next - idx};
+        bool any_unchecked = false;
+        for (const uintptr_t g : page_granules) {
+            const auto *slot = reinterpret_cast<const uint16_t *>(shadow.start + (g << 1));
+            if (*slot == linker::kCfiUncheckedShadow) {
+                any_unchecked = true;
+                break;
+            }
+        }
+        if (!any_unchecked) {
+            idx = next;
+            continue;
+        }
+
+        const bool need_mprotect = (orig_prot & PROT_WRITE) == 0;
+        if (need_mprotect &&
+            mprotect(reinterpret_cast<void *>(page_addr), pg, orig_prot | PROT_WRITE) != 0) {
+            LOGE("cfi-shadow: clear make writable failed");
+            idx = next;
+            continue;
+        }
+
+        const int cleared =
+            linker::CfiClearUncheckedRange(shadow.start, shadow.end, page_granules);
+        total_cleared += cleared;
+        const bool page_empty = cleared > 0 && is_page_all_zero(page_addr, pg);
+
+        // Never mprotect back to PROT_NONE without Bionic's g_dl_mutex; keep orig_prot
+        // (which has PROT_READ) so concurrent __cfi_slowpath reads see 0 without faulting.
+        bool prot_restored = true;
+        if (need_mprotect &&
+            mprotect(reinterpret_cast<void *>(page_addr), pg, orig_prot) != 0) {
+            LOGE("cfi-shadow: clear restore protection failed");
+            prot_restored = false;
+        }
+        if (page_empty && need_mprotect && prot_restored) {
+            static_cast<void>(madvise(reinterpret_cast<void *>(page_addr), pg, MADV_DONTNEED));
+        }
+
+        idx = next;
     }
 
-    size_t pg = page_size();
-    uintptr_t prot_start = page_down(dst, pg);
-    uintptr_t prot_end = page_up(dst_end, pg);
-    bool reprotect = (shadow.prot & PROT_WRITE) == 0;
-    if (reprotect &&
-        mprotect(reinterpret_cast<void *>(prot_start), prot_end - prot_start,
-                 shadow.prot | PROT_WRITE) != 0) {
-        LOGE("cfi-shadow: make writable failed");
-        return false;
+    if (total_cleared > 0) {
+        LOGV("cfi-shadow: cleared %d granule(s) for [%p, %p]", total_cleared,
+             reinterpret_cast<void *>(exclude_base),
+             reinterpret_cast<void *>(exclude_base + exclude_size));
     }
-    memmove(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src),
-            dst_end - dst);
-    if (reprotect &&
-        mprotect(reinterpret_cast<void *>(prot_start), prot_end - prot_start, shadow.prot) != 0) {
-        LOGE("cfi-shadow: restore protection failed");
-        return false;
-    }
-    return true;
 }
+
+}  // namespace
+
+static inline uintptr_t cfi_shadow_offset(uintptr_t addr) {
+    return linker::CfiShadowByteOffset(addr);
+}
+
+static bool find_cfi_shadow(CfiShadowRange *out) { return scan_cfi_maps(out); }
 
 SavedCfiShadow backup_cfi_shadow(uintptr_t base, size_t size) {
     SavedCfiShadow saved;
-    if (base == 0 || size == 0) return saved;
+    if (base == 0 || size == 0 || size - 1 > UINTPTR_MAX - base) return saved;
 
     CfiShadowRange shadow;
     if (!find_cfi_shadow(&shadow)) return saved;
 
-    uintptr_t end = base + size - 1;
-    uintptr_t src = shadow.start + cfi_shadow_offset(base);
-    uintptr_t src_end = shadow.start + cfi_shadow_offset(end) + kCfiShadowEntrySize;
+    const uintptr_t end = base + size - 1;
+    const uintptr_t src = shadow.start + cfi_shadow_offset(base);
+    const uintptr_t src_end = shadow.start + cfi_shadow_offset(end) + kCfiShadowEntrySize;
     if (src < shadow.start || src_end > shadow.end || src_end <= src) {
         return saved;
     }
 
-    size_t byte_len = src_end - src;
+    const size_t byte_len = src_end - src;
     saved.dst_addr = src;
     saved.shadow_data.assign(byte_len, 0);
-    for (const auto &[r_start, r_end] : shadow.readable_spans) {
-        uintptr_t copy_start = std::max(src, r_start);
-        uintptr_t copy_end = std::min(src_end, r_end);
+    for (const auto &span : shadow.spans) {
+        if ((span.prot & PROT_READ) == 0) continue;
+        const uintptr_t copy_start = std::max(src, span.start);
+        const uintptr_t copy_end = std::min(src_end, span.end);
         if (copy_start < copy_end) {
             memcpy(saved.shadow_data.data() + (copy_start - src),
                    reinterpret_cast<const void *>(copy_start), copy_end - copy_start);
@@ -294,67 +554,176 @@ bool restore_cfi_shadow(const SavedCfiShadow &saved) {
     CfiShadowRange shadow;
     if (!find_cfi_shadow(&shadow)) return false;
 
-    uintptr_t dst = saved.dst_addr;
-    size_t byte_len = saved.shadow_data.size();
-    uintptr_t dst_end = dst + byte_len;
+    const uintptr_t dst = saved.dst_addr;
+    const size_t byte_len = saved.shadow_data.size();
+    if (byte_len > UINTPTR_MAX - dst) return false;
+    const uintptr_t dst_end = dst + byte_len;
     if (dst < shadow.start || dst_end > shadow.end) {
         LOGE("cfi-shadow: restore target outside shadow map");
         return false;
     }
 
-    size_t pg = page_size();
-    uintptr_t prot_start = page_down(dst, pg);
-    uintptr_t prot_end = page_up(dst_end, pg);
-    bool reprotect = (shadow.prot & PROT_WRITE) == 0;
-    if (reprotect &&
-        mprotect(reinterpret_cast<void *>(prot_start), prot_end - prot_start,
-                 shadow.prot | PROT_WRITE) != 0) {
-        LOGE("cfi-shadow: restore make writable failed");
-        return false;
+    const size_t pg = page_size();
+    const uintptr_t prot_start = page_down(dst, pg);
+    const uintptr_t prot_end = page_up(dst_end, pg);
+    for (uintptr_t page = prot_start; page < prot_end; page += pg) {
+        const uintptr_t p_lo = std::max(dst, page);
+        const uintptr_t p_hi = std::min(dst_end, page + pg);
+        const size_t chunk_len = p_hi - p_lo;
+        const uint8_t *src_bytes = saved.shadow_data.data() + (p_lo - dst);
+        const int orig_prot = span_prot_at(shadow, page);
+
+        if ((orig_prot & PROT_READ) == 0) {
+            // Never promote untouched PROT_NONE shadow pages when restoring all-zero bytes.
+            if (is_all_zero_bytes(src_bytes, chunk_len)) continue;
+            if (mprotect(reinterpret_cast<void *>(page), pg, PROT_READ | PROT_WRITE) != 0) {
+                LOGE("cfi-shadow: restore make writable failed");
+                return false;
+            }
+            memcpy(reinterpret_cast<void *>(p_lo), src_bytes, chunk_len);
+            if (mprotect(reinterpret_cast<void *>(page), pg, PROT_READ) != 0) {
+                LOGE("cfi-shadow: restore protection failed");
+                return false;
+            }
+            continue;
+        }
+
+        if (memcmp(reinterpret_cast<const void *>(p_lo), src_bytes, chunk_len) == 0) continue;
+
+        const bool need_mprotect = (orig_prot & PROT_WRITE) == 0;
+        if (need_mprotect &&
+            mprotect(reinterpret_cast<void *>(page), pg, orig_prot | PROT_WRITE) != 0) {
+            LOGE("cfi-shadow: restore make writable failed");
+            return false;
+        }
+        memcpy(reinterpret_cast<void *>(p_lo), src_bytes, chunk_len);
+        if (need_mprotect &&
+            mprotect(reinterpret_cast<void *>(page), pg, orig_prot) != 0) {
+            LOGE("cfi-shadow: restore protection failed");
+            return false;
+        }
     }
 
-    memcpy(reinterpret_cast<void *>(dst), saved.shadow_data.data(), byte_len);
-
-    if (reprotect &&
-        mprotect(reinterpret_cast<void *>(prot_start), prot_end - prot_start, shadow.prot) != 0) {
-        LOGE("cfi-shadow: restore protection failed");
-        return false;
-    }
     LOGV("cfi-shadow: restored %zu bytes at %p", byte_len, reinterpret_cast<void *>(dst));
     return true;
 }
 
 void register_cfi_unchecked(uintptr_t base, size_t size) {
-    if (base == 0 || size == 0) return;
+    if (base == 0 || size == 0 || size - 1 > UINTPTR_MAX - base) return;
+
+    auto &table = get_or_create_cfi_ref_table();
+    std::lock_guard<std::mutex> lk(table.lock);
 
     CfiShadowRange shadow;
     if (!find_cfi_shadow(&shadow)) return;  // device/process without cross-DSO CFI
 
-    uintptr_t end = base + size - 1;
-    uintptr_t dst = shadow.start + cfi_shadow_offset(base);
-    uintptr_t dst_end = shadow.start + cfi_shadow_offset(end) + kCfiShadowEntrySize;
+    const uintptr_t end = base + size - 1;
+    const uintptr_t dst = shadow.start + cfi_shadow_offset(base);
+    const uintptr_t dst_end = shadow.start + cfi_shadow_offset(end) + kCfiShadowEntrySize;
     if (dst < shadow.start || dst_end > shadow.end || dst_end <= dst) {
         LOGE("cfi-shadow: module range outside shadow map");
         return;
     }
 
-    size_t pg = page_size();
-    uintptr_t prot_start = page_down(dst, pg);
-    uintptr_t prot_end = page_up(dst_end, pg);
-    bool reprotect = (shadow.prot & PROT_WRITE) == 0;
-    if (reprotect && mprotect(reinterpret_cast<void *>(prot_start), prot_end - prot_start,
-                              shadow.prot | PROT_WRITE) != 0) {
-        LOGE("cfi-shadow: make writable failed");
-        return;
+    const size_t pg = page_size();
+    const uintptr_t prot_start = page_down(dst, pg);
+    const uintptr_t prot_end = page_up(dst_end, pg);
+    int total_changed = 0;
+    std::vector<uintptr_t> flipped;
+
+    for (uintptr_t page = prot_start; page < prot_end; page += pg) {
+        const uintptr_t p_lo = std::max(dst, page);
+        const uintptr_t p_hi = std::min(dst_end, page + pg);
+        const uintptr_t g_lo = (p_lo - shadow.start) >> 1;
+        const uintptr_t g_hi = ((p_hi - shadow.start) >> 1) - 1;
+        const int orig_prot = span_prot_at(shadow, page);
+
+        bool needs_write = (orig_prot & PROT_READ) == 0;
+        if (!needs_write) {
+            for (uintptr_t p = p_lo; p < p_hi; p += kCfiShadowEntrySize) {
+                if (*reinterpret_cast<const uint16_t *>(p) == linker::kCfiInvalidShadow) {
+                    needs_write = true;
+                    break;
+                }
+            }
+        }
+
+        flipped.clear();
+        if (needs_write) {
+            const int write_prot = ((orig_prot & PROT_READ) != 0 ? orig_prot : PROT_READ) | PROT_WRITE;
+            const int final_prot = (orig_prot & PROT_READ) != 0 ? orig_prot : PROT_READ;
+            const bool need_mprotect = (orig_prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE);
+            if (need_mprotect &&
+                mprotect(reinterpret_cast<void *>(page), pg, write_prot) != 0) {
+                LOGE("cfi-shadow: make writable failed");
+                continue;
+            }
+
+            const uintptr_t chunk_base = std::max(base, g_lo << kCfiShadowGranularity);
+            const uintptr_t chunk_end_incl =
+                std::min(end, (g_hi << kCfiShadowGranularity) | (linker::kCfiGranuleSize - 1));
+            const size_t chunk_size = (chunk_end_incl - chunk_base) + 1;
+            total_changed +=
+                linker::CfiMarkUncheckedRange(shadow.start, shadow.end, chunk_base, chunk_size, &flipped);
+
+            if (need_mprotect) {
+                static_cast<void>(mprotect(reinterpret_cast<void *>(page), pg, final_prot));
+            }
+        }
+
+        for (uintptr_t g = g_lo; g <= g_hi; ++g) {
+            if (std::binary_search(flipped.begin(), flipped.end(), g)) {
+                table.increment_or_insert(g);
+            } else {
+                table.increment_if_present(g);
+            }
+            if (g == UINTPTR_MAX) break;
+        }
     }
 
-    int changed = linker::CfiMarkUncheckedRange(shadow.start, shadow.end, base, size);
-
-    if (reprotect)
-        mprotect(reinterpret_cast<void *>(prot_start), prot_end - prot_start, shadow.prot);
-
-    LOGV("cfi-shadow: marked %d granule(s) unchecked for [%p, %p]", changed,
+    LOGV("cfi-shadow: marked %d granule(s) unchecked for [%p, %p]", total_changed,
          reinterpret_cast<void *>(base), reinterpret_cast<void *>(base + size));
+}
+
+void unregister_cfi_unchecked(uintptr_t base, size_t size) {
+    if (base == 0 || size == 0 || size - 1 > UINTPTR_MAX - base) return;
+    auto *table = try_get_cfi_ref_table();
+    if (table == nullptr) return;
+
+    std::vector<AddrSpan> runtime_spans;
+    collect_active_runtime_spans(base, size, runtime_spans);
+
+    const uintptr_t first_granule = base >> kCfiShadowGranularity;
+    const uintptr_t last_granule = (base + size - 1) >> kCfiShadowGranularity;
+    std::lock_guard<std::mutex> lk(table->lock);
+    std::vector<uintptr_t> candidates;
+    table->decrement_range_and_collect_zero(first_granule, last_granule, candidates);
+    clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, table);
+}
+
+void clear_cfi_shadow_for_unmap(uintptr_t base, size_t size) {
+    if (base == 0 || size == 0 || size - 1 > UINTPTR_MAX - base) return;
+
+    std::vector<AddrSpan> runtime_spans;
+    collect_active_runtime_spans(base, size, runtime_spans);
+
+    const uintptr_t first_granule = base >> kCfiShadowGranularity;
+    const uintptr_t last_granule = (base + size - 1) >> kCfiShadowGranularity;
+    std::vector<uintptr_t> candidates;
+    if (last_granule >= first_granule) {
+        candidates.reserve(static_cast<size_t>(last_granule - first_granule) + 1);
+        for (uintptr_t g = first_granule; g <= last_granule; ++g) {
+            candidates.push_back(g);
+            if (g == UINTPTR_MAX) break;
+        }
+    }
+
+    if (auto *table = try_get_cfi_ref_table()) {
+        std::lock_guard<std::mutex> lk(table->lock);
+        clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, table);
+    } else {
+        clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, nullptr);
+    }
 }
 
 struct MapRange {
@@ -455,7 +824,6 @@ static int anonymize_ranges(const MapRange *ranges, int nr, bool clear_write_per
         prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, size, nullptr);
 
         if (ranges[i].prot & PROT_EXEC) {
-            sync_cfi_shadow(ranges[i].start, ranges[i].start, size);
             __builtin___clear_cache(reinterpret_cast<char *>(addr),
                                     reinterpret_cast<char *>(ranges[i].start + size));
         }

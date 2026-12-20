@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <vector>
 
 // Android cross-DSO CFI keeps a global "[anon:cfi shadow]" that bionic's linker
 // fills for every library it loads: each 256 KiB granule of address space maps
@@ -20,10 +22,11 @@ namespace linker {
 
 // bionic CFIShadow constants (libc/private/CFIShadow.h).
 constexpr uintptr_t kCfiShadowGranularity = 18;  // 256 KiB per shadow element
+constexpr uintptr_t kCfiGranuleSize = uintptr_t{1} << kCfiShadowGranularity;
 constexpr uint16_t kCfiInvalidShadow = 0;
 constexpr uint16_t kCfiUncheckedShadow = 1;
 
-inline uintptr_t CfiShadowByteOffset(uintptr_t addr) {
+constexpr uintptr_t CfiShadowByteOffset(uintptr_t addr) noexcept {
     return (addr >> kCfiShadowGranularity) << 1;  // MemToShadowOffset
 }
 
@@ -31,10 +34,20 @@ inline uintptr_t CfiShadowByteOffset(uintptr_t addr) {
 // where it is still kInvalidShadow — a slot already claimed by a real library
 // (>= 2, encoding a __cfi_check) or already unchecked is left alone, so a 256 KiB
 // granule shared with another library keeps that library's CFI intact. The
-// shadow at [shadow_start, shadow_end) must already be writable. Returns the
+// shadow at [shadow_start, shadow_end) must already be writable. If
+// `out_flipped_granules` is non-null, appends each granule index
+// (`addr >> kCfiShadowGranularity`) that transitioned 0 -> 1. Returns the
 // number of slots changed. No-op (returns 0) if the range falls outside the
 // shadow.
 int CfiMarkUncheckedRange(uintptr_t shadow_start, uintptr_t shadow_end, uintptr_t base,
-                          size_t size);
+                          size_t size, std::vector<uintptr_t> *out_flipped_granules = nullptr);
+
+// Clear every shadow slot listed in `safe_granules` (each entry is a 256 KiB
+// granule index `addr >> kCfiShadowGranularity`) from kCfiUncheckedShadow (1)
+// back to kCfiInvalidShadow (0). Slots >= 2 (real CFI __cfi_check encodings) or
+// already 0 are left untouched. Caller guarantees every slot covered by
+// `safe_granules` is already writable. Returns the number of slots cleared.
+[[nodiscard]] int CfiClearUncheckedRange(uintptr_t shadow_start, uintptr_t shadow_end,
+                                         std::span<const uintptr_t> safe_granules) noexcept;
 
 }  // namespace linker

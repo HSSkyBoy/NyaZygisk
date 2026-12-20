@@ -274,7 +274,6 @@ struct ZygiskContext {
     pid_t pid;
     bool child_process;
     bool fork_attempted;
-    bool skip_zygiskd = false;
     int fork_errno;
     uint32_t flags;
     uint32_t info_flags;
@@ -383,6 +382,7 @@ struct HookContext {
     bool hook_plt();
     bool hook_unloader();
     void restore_plt_hook();
+    void restore_android_runtime_plt_hooks();
     void hook_zygote_jni();
     void restore_zygote_hook(JNIEnv *env);
     void hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods methods);

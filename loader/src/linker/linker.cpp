@@ -17,6 +17,11 @@
 #include "reloc_arch.hpp"
 #include "relocate.hpp"
 
+// Defined in injector/clean.cpp; registers/unregisters CFI unchecked shadow slots
+// symmetrically for custom-loaded images.
+void register_cfi_unchecked(uintptr_t base, size_t size);
+void unregister_cfi_unchecked(uintptr_t base, size_t size);
+
 namespace linker {
 
 namespace {
@@ -959,6 +964,12 @@ Image *Image::Load(int fd, const char *name, bool anonymous, LoadError *err) {
     }
     img->ApplyRelro();
 
+    // Register in the CFI shadow before running constructors so any cross-DSO CFI
+    // indirect call back into this image from .init_array succeeds, and strictly pair
+    // with unregister_cfi_unchecked() in ~Image() via cfi_registered_.
+    register_cfi_unchecked(img->map_start_, img->map_size_);
+    img->cfi_registered_ = true;
+
     // Register before running constructors so dladdr / dl_iterate_phdr (e.g.
     // C++ exception unwinding) inside .init_array can already see this image.
     Image *raw_handle = img.get();
@@ -977,6 +988,9 @@ Image::~Image() {
         if (h != nullptr) dlclose(h);
     }
     if (map_start_ != 0 && map_size_ != 0) {
+        if (cfi_registered_) {
+            unregister_cfi_unchecked(map_start_, map_size_);
+        }
         munmap(reinterpret_cast<void *>(map_start_), map_size_);
     }
 }

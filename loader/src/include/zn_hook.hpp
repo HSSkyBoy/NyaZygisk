@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace zn::hook {
 
@@ -13,6 +14,10 @@ PltEngine getPltEngine();
 // Number of paired RX/RW tail-jump stub slabs allocated in this process.
 // Single-module PLT hooks use direct GOT patching and allocate zero slabs.
 size_t getStubSlabCount();
+
+// Invokes `fn(code_base, code_size, arg)` for every live RX stub slab without
+// holding the internal StubPool lock across the callback.
+void forEachStubSlab(void (*fn)(uintptr_t code_base, size_t size, void* arg), void* arg);
 
 // Coordinates YukiPLT's process-owner guard across fork() when YukiPLT was
 // initialized in the parent (e.g. a ZN module hooked a symbol in Zygote).

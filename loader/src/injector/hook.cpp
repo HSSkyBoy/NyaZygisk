@@ -176,8 +176,7 @@ DCL_HOOK_FUNC(int, fork) {
     const bool revert_unmount =
         (g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) == 0 &&
         g_ctx->has_flag(DO_REVERT_UNMOUNT);
-    const bool should_unmount = force_unmount || (!g_ctx->skip_zygiskd && revert_unmount);
-    if (!should_unmount) {
+    if (!force_unmount && !revert_unmount) {
         return false;
     }
     return ZygiskContext::switch_to_clean_mount_namespace(g_ctx->has_flag(IS_CHILD_ZYGOTE));
@@ -201,17 +200,13 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
 
 // Fallback for isolated / webview_zygote / MOUNT_EXTERNAL_NONE processes that drop
 // privileges via setresgid() without ever calling unshare(CLONE_NEWNS).
+// Pure setns() (without an extra unshare) preserves stock AOSP's shared-namespace
+// topology so long-lived webview_zygote/app_zygote remain live-cleaned by nsdaemon,
+// while nsdaemon's one-time initial re-unshare already provides contiguous mount IDs.
 DCL_HOOK_FUNC(static int, setresgid, gid_t rgid, gid_t egid, gid_t sgid) {
     {
         ScopedErrno restore_errno;
-        if (maybe_switch_to_clean_ns() && old_unshare != nullptr) {
-            // Re-clone the clean mount table so copy_mnt_ns() allocates fresh
-            // contiguous Mount IDs and keeps this process's namespace private.
-            if (old_unshare(CLONE_NEWNS) != 0) {
-                const int err = errno;
-                LOGW("new_setresgid: unshare(CLONE_NEWNS) failed with %d: %s", err, strerror(err));
-            }
-        }
+        static_cast<void>(maybe_switch_to_clean_ns());
     }
     return old_setresgid(rgid, egid, sgid);
 }
@@ -289,6 +284,9 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
 
             delete g_hook;
             g_hook = nullptr;
+            // Clear orphaned kCfiUncheckedShadow slots for libzygisk.so right before
+            // unmapping, skipping any 256 KiB granule shared with another exec VMA.
+            clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(start_addr), block_size);
             // Because both `pthread_attr_setstacksize` and `munmap` have the same function
             // signature, we can use `musttail` to let the compiler reuse our stack frame and thus
             // `munmap` will directly return to the caller of `pthread_attr_setstacksize`.
@@ -366,6 +364,44 @@ ZygiskContext::~ZygiskContext() {
 
     g_hook->should_unmap = true;
     g_hook->restore_zygote_hook(env);
+
+    // Child zygotes (app_zygote / webview_zygote) stay single-threaded and invoke
+    // untrusted ZygotePreload.doPreload() without starting ART daemon threads, so
+    // pthread_attr_setstacksize never fires in them. Perform early teardown now.
+    if (has_flag(IS_CHILD_ZYGOTE)) {
+        const bool must_stay_resident = !g_hook->linker_trace_cleaned || !g_hook->unloader_hooked ||
+                                        modloader::HasLoadedImages() || zn::hasResidentState();
+        if (must_stay_resident) {
+            g_hook->should_unmap = false;
+            g_hook->restore_plt_hook();
+            if (g_hook->should_spoof_maps && g_hook->anonymous_memory_enabled) {
+                spoof_module_maps(true);
+            }
+            if (g_hook->anonymous_memory_enabled) {
+                modloader::WithImagesLocked(
+                    [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
+                    nullptr);
+            }
+            delete g_hook;
+            g_hook = nullptr;
+        } else {
+            // Unhook all libandroid_runtime.so PLT hooks immediately while keeping
+            // libart.so:pthread_attr_setstacksize armed (should_unmap == true) so
+            // isolated children forked later still cleanly musttail munmap when their
+            // ART threads start.
+            g_hook->restore_android_runtime_plt_hooks();
+            if (g_hook->should_spoof_maps && g_hook->anonymous_memory_enabled) {
+                spoof_module_maps(true);
+                g_hook->should_spoof_maps = false;
+            }
+            if (g_hook->anonymous_memory_enabled) {
+                // Anonymizes in-place (preserving [start_addr, start_addr + block_size)).
+                modloader::WithImagesLocked(
+                    [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
+                    nullptr);
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------
@@ -465,6 +501,7 @@ bool HookContext::hook_unloader() {
 }
 
 void HookContext::restore_plt_hook() {
+    if (plt_backup.empty()) return;
     // Unhook plt_hook
     for (const auto &[dev, inode, sym, old_func] : plt_backup) {
         if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
@@ -475,7 +512,32 @@ void HookContext::restore_plt_hook() {
     if (!lsplt::CommitHook(cached_map_infos, true)) {
         LOGE("failed to restore plt_hook");
         should_unmap = false;
+    } else {
+        plt_backup.clear();
     }
+}
+
+void HookContext::restore_android_runtime_plt_hooks() {
+    auto *unloader_slot = reinterpret_cast<void **>(&old_pthread_attr_setstacksize);
+    bool registered_any = false;
+    for (const auto &[dev, inode, sym, old_func] : plt_backup) {
+        if (old_func == unloader_slot) continue;
+        if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
+            LOGE("failed to register plt_hook [%s]", sym);
+            should_unmap = false;
+        } else {
+            registered_any = true;
+        }
+    }
+    if (!registered_any) return;
+    if (!lsplt::CommitHook(cached_map_infos, true)) {
+        LOGE("failed to restore android_runtime plt_hook");
+        should_unmap = false;
+        return;
+    }
+    std::erase_if(plt_backup, [unloader_slot](const auto &entry) {
+        return std::get<3>(entry) != unloader_slot;
+    });
 }
 
 // -----------------------------------------------------------------
