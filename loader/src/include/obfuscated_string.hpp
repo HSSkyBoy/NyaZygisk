@@ -40,5 +40,10 @@ inline void wipe_buffer(char (&buf)[N]) {
     for (std::size_t i = 0; i < N; ++i) p[i] = 0;
 }
 
+inline void wipe_buffer(void* buf, std::size_t len) {
+    volatile unsigned char* p = static_cast<volatile unsigned char*>(buf);
+    for (std::size_t i = 0; i < len; ++i) p[i] = 0;
+}
+
 // Shared obfuscated identifiers.
 inline constexpr ObfuscatedString kSelfLibraryName("libzygisk.so", 0x6b);

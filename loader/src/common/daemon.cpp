@@ -234,7 +234,9 @@ uint32_t GetProcessFlags(uid_t uid) {
     return socket_utils::read_u32(fd);
 }
 
-bool CacheMountNamespace(pid_t pid) {
+bool CacheMountNamespace(pid_t pid, std::string* out_clean_mounts) {
+    constexpr uint32_t kMaxCleanMountsBytes = 256u * 1024u;
+    if (out_clean_mounts != nullptr) out_clean_mounts->clear();
     UniqueFd fd = Connect(1);
     if (fd == -1) {
         PLOGE("CacheMountNamespace");
@@ -249,34 +251,82 @@ bool CacheMountNamespace(pid_t pid) {
         LOGW("CacheMountNamespace: daemon failed to cache mount namespaces for pid %d", pid);
         return false;
     }
+    const uint32_t len = socket_utils::read_u32(fd);
+    if (len > kMaxCleanMountsBytes) {
+        LOGW("CacheMountNamespace: clean mounts snapshot too large (%u bytes)", len);
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    if (out_clean_mounts != nullptr) {
+        out_clean_mounts->resize(len);
+        if (socket_utils::xread(fd, out_clean_mounts->data(), len) !=
+            static_cast<ssize_t>(len)) {
+            LOGW("CacheMountNamespace: short read for clean mounts (%u bytes)", len);
+            out_clean_mounts->clear();
+            return false;
+        }
+    } else {
+        char discard[4096];
+        uint32_t remaining = len;
+        while (remaining > 0) {
+            const size_t chunk = remaining < sizeof(discard) ? remaining : sizeof(discard);
+            if (socket_utils::xread(fd, discard, chunk) != static_cast<ssize_t>(chunk)) {
+                LOGW("CacheMountNamespace: short read while draining clean mounts");
+                return false;
+            }
+            remaining -= static_cast<uint32_t>(chunk);
+        }
+    }
     return true;
 }
 
-// Returns the file descriptor >= 0 on success, or -1 on failure.
-int UpdateMountNamespace(MountNamespace type) {
+// Returns the Clean mount namespace file descriptor >= 0 on success, or -1 on failure.
+int GetCleanMountNamespace(bool is_child_zygote) {
     UniqueFd fd = Connect(1);
     if (fd == -1) {
-        PLOGE("UpdateMountNamespace");
+        PLOGE("GetCleanMountNamespace");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::UpdateMountNamespace);
-    socket_utils::write_u8(fd, (uint8_t) type);
+    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::UpdateMountNamespace) ||
+        !socket_utils::write_u8(fd, is_child_zygote ? 1 : 0)) {
+        PLOGE("GetCleanMountNamespace: write request");
+        return -1;
+    }
 
     // Read Status Byte
     uint8_t status = socket_utils::read_u8(fd);
-    // Handle Failure Case (Not Cached)
     if (status == 0) {
-        // Daemon explicitly told us it doesn't have it.
         return -1;
     }
-    // Handle Success Case
     int namespace_fd = socket_utils::recv_fd(fd);
     if (namespace_fd < 0) {
-        PLOGE("UpdateMountNamespace: failed to receive fd");
+        PLOGE("GetCleanMountNamespace: failed to receive fd");
         return -1;
     }
 
     return namespace_fd;
+}
+
+int AcquireUnshareLock() {
+    constexpr int kAcquireLockTimeoutMs = 10000;
+    int fd = Connect(1);
+    if (fd == -1) {
+        PLOGE("AcquireUnshareLock");
+        return -1;
+    }
+    SetSocketTimeout(fd, kAcquireLockTimeoutMs);
+    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::AcquireUnshareLock)) {
+        PLOGE("AcquireUnshareLock: write request");
+        close(fd);
+        return -1;
+    }
+    if (socket_utils::read_u8(fd) != 1) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 std::vector<Module> ReadModules() {

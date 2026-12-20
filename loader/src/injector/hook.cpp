@@ -3,7 +3,6 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <unwind.h>
@@ -148,46 +147,48 @@ DCL_HOOK_FUNC(int, fork) {
     return pid;
 }
 
-// Unmount stuffs in the process's private mount namespace
-DCL_HOOK_FUNC(static int, unshare, int flags) {
-    int saved_errno = errno;
-    bool fallback_clean_after_unshare = false;
-    if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE) &&
-        !(g_ctx->flags & MOUNT_NS_UPDATED)) {
-        g_ctx->flags |= MOUNT_NS_UPDATED;
-        bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
-                              (g_ctx->flags & DO_REVERT_UNMOUNT);
-        if (!should_unmount && g_hook->zygote_unmounted_times > 0) {
-            ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Root);
-        }
-        if (should_unmount) {
-            // Always switch to the daemon's cached Clean namespace BEFORE old_unshare():
-            // 1. zygiskd keeps Clean refreshed on-demand whenever PID 1 gains late root/module
-            //    mounts (e.g. LSPosed dex2oat wrappers or overlays that aborted zygote unmount),
-            //    so relying on zygote's bounded scan rounds is no longer needed.
-            // 2. Performing setns() before old_unshare(CLONE_NEWNS) lets copy_mnt_ns() assign
-            //    fresh, contiguous Mount IDs with zero post-unshare umount2() gaps and without
-            //    ever touching /proc/self/mountinfo in the app child.
-            if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean)) {
-                // Emergency fallback when the daemon's Clean namespace is unavailable:
-                // detach leftover mounts in the child's private namespace after unshare().
-                fallback_clean_after_unshare = true;
-            }
-        }
+static bool maybe_switch_to_clean_ns() {
+    if (!g_ctx || (g_ctx->flags & SERVER_FORK_AND_SPECIALIZE) ||
+        (g_ctx->flags & MOUNT_NS_UPDATED)) {
+        return false;
     }
+    g_ctx->flags |= MOUNT_NS_UPDATED;
+    const bool should_unmount =
+        !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
+        (g_ctx->flags & DO_REVERT_UNMOUNT);
+    if (!should_unmount) {
+        return false;
+    }
+    const bool is_child_zygote = (g_ctx->flags & IS_CHILD_ZYGOTE) != 0;
+    return ZygiskContext::switch_to_clean_mount_namespace(is_child_zygote);
+}
 
-    errno = saved_errno;
-    const int ret = old_unshare(flags);
-    if (ret == 0 && fallback_clean_after_unshare) {
-        const int post_errno = errno;
-        if (ZygiskContext::clean_module_mount_traces()) {
-            // Re-clone the cleaned mount table so copy_mnt_ns() allocates fresh
-            // contiguous Mount IDs without post-unshare umount2() gaps.
-            (void) old_unshare(CLONE_NEWNS);
+// Switch qualifying child processes into the daemon's Clean mount namespace before
+// unshare(CLONE_NEWNS), and serialize zygote's own early mount-init unshare across ABIs.
+DCL_HOOK_FUNC(static int, unshare, int flags) {
+    const int saved_errno = errno;
+    if (flags & CLONE_NEWNS) {
+        if (g_hook != nullptr && g_hook->in_zygote_mount_init) {
+            g_hook->acquire_unshare_lock();
+        } else {
+            maybe_switch_to_clean_ns();
         }
-        errno = post_errno;
     }
-    return ret;
+    errno = saved_errno;
+    return old_unshare(flags);
+}
+
+// Fallback for isolated / webview_zygote / MOUNT_EXTERNAL_NONE processes that drop
+// privileges via setresgid() without ever calling unshare(CLONE_NEWNS).
+DCL_HOOK_FUNC(static int, setresgid, gid_t rgid, gid_t egid, gid_t sgid) {
+    const int saved_errno = errno;
+    if (maybe_switch_to_clean_ns() && old_unshare != nullptr) {
+        // Re-clone the clean mount table so copy_mnt_ns() allocates fresh
+        // contiguous Mount IDs and keeps this process's namespace private.
+        (void) old_unshare(CLONE_NEWNS);
+    }
+    errno = saved_errno;
+    return old_setresgid(rgid, egid, sgid);
 }
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
@@ -347,6 +348,8 @@ ZygiskContext::~ZygiskContext() {
 HookContext::HookContext(void *start_addr, size_t block_size)
     : start_addr{start_addr}, block_size{block_size} {};
 
+HookContext::~HookContext() { release_unshare_lock(); }
+
 // -----------------------------------------------------------------
 
 inline void *unwind_get_region_start(_Unwind_Context *ctx) {
@@ -396,6 +399,7 @@ bool HookContext::hook_plt() {
     if (!android_runtime_inode) return false;
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, fork);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, unshare);
+    PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, setresgid);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, strdup);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, property_get);
 
@@ -406,8 +410,10 @@ bool HookContext::hook_plt() {
     plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
                                     [](auto &t) { return *std::get<3>(t) == nullptr; }),
                      plt_backup.end());
-    return committed && plt_backup.size() == 4 && old_fork && old_unshare && old_strdup &&
-           old_property_get;
+    if (!old_setresgid) {
+        LOGW("HookContext::hook_plt: setresgid PLT entry not found; relying on unshare hook only");
+    }
+    return committed && old_fork && old_unshare && old_strdup && old_property_get;
 }
 
 bool HookContext::hook_unloader() {

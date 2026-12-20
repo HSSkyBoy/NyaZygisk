@@ -82,9 +82,8 @@ enum class SocketAction {
     RefreshModules,
     RegisterZnCompanionBroker,
     GetZnFilePlan,
+    AcquireUnshareLock,
 };
-
-enum class MountNamespace { Clean, Root };
 
 void Init(const char* path);
 
@@ -98,9 +97,11 @@ std::vector<Module> ReadModules();
 
 uint32_t GetProcessFlags(uid_t uid);
 
-bool CacheMountNamespace(pid_t pid);
+bool CacheMountNamespace(pid_t pid, std::string* out_clean_mounts = nullptr);
 
-int UpdateMountNamespace(MountNamespace type);
+int GetCleanMountNamespace(bool is_child_zygote);
+
+int AcquireUnshareLock();
 
 int ConnectCompanion(size_t index);
 
