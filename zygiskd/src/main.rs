@@ -151,11 +151,12 @@ fn main() {
         }
         Some("nsdaemon") => {
             if let Some(fd_str) = rest.get(1) {
-                if let Ok(fd) = fd_str.parse::<std::os::fd::RawFd>() {
-                    mount::run_nsdaemon(fd);
-                } else {
-                    error!("nsdaemon: invalid control fd '{}'", fd_str);
-                    std::process::exit(1);
+                match fd_str.parse::<std::os::fd::RawFd>() {
+                    Ok(fd) if fd >= 0 => mount::run_nsdaemon(fd),
+                    _ => {
+                        error!("nsdaemon: invalid control fd '{}'", fd_str);
+                        std::process::exit(1);
+                    }
                 }
             } else {
                 error!("nsdaemon: missing control fd argument");

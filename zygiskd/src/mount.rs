@@ -10,8 +10,7 @@
 //! `nsdaemon` runs inside the private `Clean` namespace (with `MS_SLAVE | MS_REC`
 //! re-asserted on `/` so detachments can never propagate back out to `init` or
 //! `zygote`) and sleeps in `poll()` on `/proc/self/mountinfo`. Whenever a late
-//! root/module mount propagates in, `nsdaemon` wakes up, detaches it immediately, and
-//! drains the notification.
+//! root/module mount propagates in, `nsdaemon` wakes up and detaches it immediately.
 
 use anyhow::{Result, bail};
 use log::{debug, trace, warn};
@@ -20,14 +19,17 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Error, Read};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 const ROOT_SOURCES: &[&str] = &["magisk", "KSU", "APatch", "kpatch"];
-const HELPER_POLL_TIMEOUT_MS: i32 = 5000;
+const HELPER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const MOUNTINFO_REOPEN_BACKOFF_MS: i32 = 1000;
 pub const MAX_CLEAN_MOUNTS_BYTES: usize = 256 * 1024;
 
 /// Switches the current thread into the mount namespace of a given process.
@@ -54,18 +56,65 @@ pub fn switch_mount_namespace(pid: i32) -> Result<()> {
 }
 
 /// RAII guard ensuring a helper child is always killed and reaped on every exit path.
-struct ChildReapGuard(libc::pid_t);
+struct ChildReapGuard {
+    pid: libc::pid_t,
+    reaped: bool,
+}
+
+impl ChildReapGuard {
+    fn new(pid: libc::pid_t) -> Self {
+        Self { pid, reaped: false }
+    }
+
+    fn reap_exit_status(&mut self) -> Option<String> {
+        if self.reaped {
+            return None;
+        }
+        let mut status: libc::c_int = 0;
+        for attempt in 0..5 {
+            let waited = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if waited == self.pid {
+                self.reaped = true;
+                return Some(format_wait_status(status));
+            }
+            if waited < 0 {
+                if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return None;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        None
+    }
+}
+
+fn format_wait_status(status: libc::c_int) -> String {
+    if libc::WIFEXITED(status) {
+        format!("exit code {}", libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        format!("signal {}", libc::WTERMSIG(status))
+    } else {
+        format!("raw status {:#x}", status)
+    }
+}
 
 impl Drop for ChildReapGuard {
     fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
         unsafe {
-            libc::kill(self.0, libc::SIGKILL);
-            while libc::waitpid(self.0, std::ptr::null_mut(), 0) == -1 {
+            libc::kill(self.pid, libc::SIGKILL);
+            while libc::waitpid(self.pid, std::ptr::null_mut(), 0) == -1 {
                 if Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                     break;
                 }
             }
         }
+        self.reaped = true;
     }
 }
 
@@ -219,7 +268,7 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     })
 }
 
-fn parse_mountinfo_reader<R: BufRead>(reader: R) -> Result<Vec<MountEntry>> {
+fn parse_mountinfo_reader<R: BufRead>(reader: R) -> std::io::Result<Vec<MountEntry>> {
     let mut entries = Vec::with_capacity(160);
     for line in reader.lines() {
         let line = line?;
@@ -230,14 +279,27 @@ fn parse_mountinfo_reader<R: BufRead>(reader: R) -> Result<Vec<MountEntry>> {
     Ok(entries)
 }
 
-fn read_mount_entries(pid: i32) -> Result<Vec<MountEntry>> {
-    let file = fs::File::open(format!("/proc/{}/mountinfo", pid))?;
+/// Reads mountinfo via `/proc/{pid}/task/{pid}/mountinfo` first so daemon-side checks
+/// avoid instantiating the tgid-level `/proc/{pid}/mountinfo` inode.
+fn read_process_mount_entries(pid: i32) -> std::io::Result<Vec<MountEntry>> {
+    let task_path = format!("/proc/{}/task/{}/mountinfo", pid, pid);
+    match fs::File::open(&task_path) {
+        Ok(file) => parse_mountinfo_reader(BufReader::new(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let file = fs::File::open(format!("/proc/{}/mountinfo", pid))?;
+            parse_mountinfo_reader(BufReader::new(file))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn read_self_mount_entries() -> std::io::Result<Vec<MountEntry>> {
+    let file = fs::File::open("/proc/self/mountinfo")?;
     parse_mountinfo_reader(BufReader::new(file))
 }
 
-fn read_self_mount_entries() -> Result<Vec<MountEntry>> {
-    let file = fs::File::open("/proc/self/mountinfo")?;
-    parse_mountinfo_reader(BufReader::new(file))
+fn is_process_gone_error(err: &Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 
 fn find_adb_loop_sources(entries: &[MountEntry]) -> Vec<String> {
@@ -266,6 +328,10 @@ fn is_root_mount(info: &MountEntry, adb_loop_sources: &[String]) -> bool {
         || is_adb_overlay(info)
 }
 
+fn mount_component_depth(path: &str) -> usize {
+    path.split('/').filter(|seg| !seg.is_empty()).count()
+}
+
 fn collect_unmount_targets_from_entries(
     entries: &[MountEntry],
     init_loop_sources: &[String],
@@ -282,8 +348,14 @@ fn collect_unmount_targets_from_entries(
         .filter(|info| is_root_mount(info, &effective_loop_sources))
         .collect();
 
-    // Unmount in reverse order of mnt_id to handle nested and stacked mounts correctly.
-    unmount_targets.sort_by_key(|a| std::cmp::Reverse(a.mnt_id));
+    // Unmount deepest paths first, breaking ties by reverse mnt_id so nested mounts
+    // still unmount children before parents even after kernel mnt_id reuse.
+    unmount_targets.sort_by_key(|a| {
+        (
+            std::cmp::Reverse(mount_component_depth(&a.mount_point)),
+            std::cmp::Reverse(a.mnt_id),
+        )
+    });
 
     let mut cpaths = Vec::with_capacity(unmount_targets.len());
     for target in unmount_targets {
@@ -298,35 +370,45 @@ fn collect_unmount_targets_from_entries(
     cpaths
 }
 
-fn is_same_or_subpath(path: &str, root: &str) -> bool {
+fn is_same_or_subpath_bytes(path: &[u8], root: &[u8]) -> bool {
+    if root.is_empty() {
+        return false;
+    }
     if path == root {
         return true;
     }
-    if root == "/" {
-        return path.starts_with('/');
+    if root == b"/" {
+        return path.starts_with(b"/");
     }
-    path.len() > root.len()
-        && path.starts_with(root)
-        && path.as_bytes()[root.len()] == b'/'
+    path.len() > root.len() && path.starts_with(root) && path[root.len()] == b'/'
 }
 
-fn fd_targets_conflict_with_mounts(
-    fd_paths: &[String],
-    mount_targets: &[String],
-) -> Option<(String, String)> {
+#[cfg(test)]
+fn is_same_or_subpath(path: &str, root: &str) -> bool {
+    is_same_or_subpath_bytes(path.as_bytes(), root.as_bytes())
+}
+
+fn fd_targets_conflict_with_mounts<'a>(
+    fd_paths: &'a [Vec<u8>],
+    mount_targets: &'a [Vec<u8>],
+) -> Option<(&'a [u8], &'a [u8])> {
+    let has_dev_mount = mount_targets
+        .iter()
+        .any(|target| is_same_or_subpath_bytes(target.as_slice(), b"/dev"));
     for fd_path in fd_paths {
-        if !fd_path.starts_with('/') {
+        let fd_bytes = fd_path.as_slice();
+        if !fd_bytes.starts_with(b"/") {
             continue;
         }
-        if is_same_or_subpath(fd_path, "/dev") {
+        if !has_dev_mount && is_same_or_subpath_bytes(fd_bytes, b"/dev") {
             continue;
         }
-        if fd_path.ends_with(" (deleted)") {
+        if fd_bytes.ends_with(b" (deleted)") {
             continue;
         }
         for target in mount_targets {
-            if is_same_or_subpath(fd_path, target) {
-                return Some((fd_path.clone(), target.clone()));
+            if is_same_or_subpath_bytes(fd_bytes, target.as_slice()) {
+                return Some((fd_bytes, target.as_slice()));
             }
         }
     }
@@ -343,36 +425,76 @@ pub fn process_has_conflicting_fd(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    let init_loop_sources = read_mount_entries(1)
-        .map(|entries| find_adb_loop_sources(&entries))
-        .unwrap_or_default();
-    let Ok(entries) = read_mount_entries(pid) else {
-        return false;
+    let init_loop_sources = match read_process_mount_entries(1) {
+        Ok(entries) => find_adb_loop_sources(&entries),
+        Err(e) => {
+            warn!(
+                "skip Clean unmount for child zygote pid {}: failed to read init mountinfo: {}",
+                pid, e
+            );
+            return true;
+        }
     };
-    let mount_targets: Vec<String> =
+    let entries = match read_process_mount_entries(pid) {
+        Ok(entries) => entries,
+        Err(e) if is_process_gone_error(&e) => return false,
+        Err(e) => {
+            warn!(
+                "skip Clean unmount for child zygote pid {}: failed to read mountinfo: {}",
+                pid, e
+            );
+            return true;
+        }
+    };
+    let mount_targets: Vec<Vec<u8>> =
         collect_unmount_targets_from_entries(&entries, &init_loop_sources)
             .into_iter()
-            .filter_map(|cstr| cstr.into_string().ok())
+            .map(CString::into_bytes)
             .collect();
     if mount_targets.is_empty() {
         return false;
     }
 
-    let Ok(fd_dir) = fs::read_dir(format!("/proc/{}/fd", pid)) else {
-        return false;
+    let fd_dir = match fs::read_dir(format!("/proc/{}/fd", pid)) {
+        Ok(dir) => dir,
+        Err(e) if is_process_gone_error(&e) => return false,
+        Err(e) => {
+            warn!(
+                "skip Clean unmount for child zygote pid {}: failed to read /proc/{}/fd: {}",
+                pid, pid, e
+            );
+            return true;
+        }
     };
     let mut fd_paths = Vec::new();
-    for entry in fd_dir.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
+    for entry_res in fd_dir {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(e) if is_process_gone_error(&e) => continue,
+            Err(e) => {
+                warn!(
+                    "skip Clean unmount for child zygote pid {}: failed to iterate /proc/{}/fd: {}",
+                    pid, pid, e
+                );
+                return true;
+            }
         };
-        if !name_str.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        let name = entry.file_name();
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || !name_bytes.iter().all(u8::is_ascii_digit) {
             continue;
         }
-        if let Ok(target) = fs::read_link(entry.path()) {
-            if let Some(target_str) = target.to_str() {
-                fd_paths.push(target_str.to_owned());
+        match fs::read_link(entry.path()) {
+            Ok(target) => fd_paths.push(target.as_os_str().as_bytes().to_vec()),
+            Err(e) if is_process_gone_error(&e) => continue,
+            Err(e) => {
+                warn!(
+                    "skip Clean unmount for child zygote pid {}: failed to readlink {:?}: {}",
+                    pid,
+                    entry.path(),
+                    e
+                );
+                return true;
             }
         }
     }
@@ -381,20 +503,31 @@ pub fn process_has_conflicting_fd(pid: i32) -> bool {
     {
         warn!(
             "skip Clean unmount for child zygote pid {}: open fd ({}) resides under {}",
-            pid, fd_path, mount_target
+            pid,
+            String::from_utf8_lossy(fd_path),
+            String::from_utf8_lossy(mount_target)
         );
         return true;
     }
     false
 }
 
-fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32, context: &str) -> Result<()> {
+fn remaining_timeout_ms(deadline: Instant, context: &str) -> Result<i32> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("timed out ({}) before deadline elapsed", context);
+    }
+    Ok(remaining.as_millis().clamp(1, i32::MAX as u128) as i32)
+}
+
+fn poll_fd_until(fd: RawFd, events: i16, deadline: Instant, context: &str) -> Result<()> {
     let mut pfd = libc::pollfd {
         fd,
         events,
         revents: 0,
     };
     loop {
+        let timeout_ms = remaining_timeout_ms(deadline, context)?;
         let pret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if pret < 0 {
             if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -403,16 +536,21 @@ fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32, context: &str) -> Result<()>
             bail!("poll ({}) failed: {}", context, Error::last_os_error());
         }
         if pret == 0 {
-            bail!("poll ({}) timed out after {}ms", context, timeout_ms);
+            bail!("poll ({}) timed out before deadline elapsed", context);
         }
         return Ok(());
     }
 }
 
-fn write_all_with_timeout(fd: RawFd, data: &[u8], timeout_ms: i32, context: &str) -> Result<()> {
+fn write_all_with_deadline(
+    fd: RawFd,
+    data: &[u8],
+    deadline: Instant,
+    context: &str,
+) -> Result<()> {
     let mut written = 0usize;
     while written < data.len() {
-        poll_fd(fd, libc::POLLOUT, timeout_ms, context)?;
+        poll_fd_until(fd, libc::POLLOUT, deadline, context)?;
         let n = unsafe {
             libc::write(
                 fd,
@@ -434,15 +572,15 @@ fn write_all_with_timeout(fd: RawFd, data: &[u8], timeout_ms: i32, context: &str
     Ok(())
 }
 
-fn read_exact_with_timeout(
+fn read_exact_with_deadline(
     fd: RawFd,
     buf: &mut [u8],
-    timeout_ms: i32,
+    deadline: Instant,
     context: &str,
 ) -> Result<()> {
     let mut read_total = 0usize;
     while read_total < buf.len() {
-        poll_fd(fd, libc::POLLIN, timeout_ms, context)?;
+        poll_fd_until(fd, libc::POLLIN, deadline, context)?;
         let n = unsafe {
             libc::read(
                 fd,
@@ -483,38 +621,14 @@ fn open_self_mountinfo() -> Option<OwnedFd> {
     }
 }
 
-fn drain_mountinfo(fd_opt: &mut Option<OwnedFd>) {
-    let Some(fd) = fd_opt.as_ref() else {
-        *fd_opt = open_self_mountinfo();
-        return;
-    };
-    let raw_fd = fd.as_raw_fd();
-    let seek_res = unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) };
-    if seek_res < 0 {
-        *fd_opt = open_self_mountinfo();
-        return;
-    }
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n > 0 {
-            continue;
-        }
-        if n == 0 {
-            break;
-        }
-        if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        *fd_opt = open_self_mountinfo();
-        break;
-    }
-}
-
 fn clean_current_namespace() {
-    let init_loop_sources = read_mount_entries(1)
-        .map(|entries| find_adb_loop_sources(&entries))
-        .unwrap_or_default();
+    let init_loop_sources = match read_process_mount_entries(1) {
+        Ok(entries) => find_adb_loop_sources(&entries),
+        Err(err) => {
+            warn!("nsdaemon: failed to read init mountinfo: {}", err);
+            Vec::new()
+        }
+    };
     let entries = match read_self_mount_entries() {
         Ok(e) => e,
         Err(err) => {
@@ -569,8 +683,9 @@ fn read_clean_mounts_snapshot() -> Vec<u8> {
         return Vec::new();
     }
     if buf.len() == MAX_CLEAN_MOUNTS_BYTES {
-        if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
-            buf.truncate(pos + 1);
+        match buf.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => buf.truncate(pos + 1),
+            None => buf.clear(),
         }
     }
     buf
@@ -581,28 +696,28 @@ fn read_clean_mounts_snapshot() -> Vec<u8> {
 pub fn run_nsdaemon(ctrl_fd: RawFd) -> ! {
     set_cloexec(ctrl_fd);
     let ctrl = unsafe { OwnedFd::from_raw_fd(ctrl_fd) };
-    // Best-effort death signal so an abrupt `SIGKILL` of `zygiskd` never orphans us.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
-    }
 
+    // Open mountinfo before initial clean/snapshot so mounts arriving during startup
+    // advance the kernel poll event counter and trigger the first poll immediately.
+    let mut mountinfo_fd = open_self_mountinfo();
     clean_current_namespace();
     let clean_mounts = read_clean_mounts_snapshot();
 
     let len_u32 = u32::try_from(clean_mounts.len()).unwrap_or(0);
+    let deadline = Instant::now() + HELPER_HANDSHAKE_TIMEOUT;
     let send_res = (|| -> Result<()> {
-        write_all_with_timeout(ctrl.as_raw_fd(), &[1u8], HELPER_POLL_TIMEOUT_MS, "nsdaemon status")?;
-        write_all_with_timeout(
+        write_all_with_deadline(ctrl.as_raw_fd(), &[1u8], deadline, "nsdaemon status")?;
+        write_all_with_deadline(
             ctrl.as_raw_fd(),
             &len_u32.to_le_bytes(),
-            HELPER_POLL_TIMEOUT_MS,
+            deadline,
             "nsdaemon mounts len",
         )?;
         if len_u32 > 0 {
-            write_all_with_timeout(
+            write_all_with_deadline(
                 ctrl.as_raw_fd(),
                 &clean_mounts[..len_u32 as usize],
-                HELPER_POLL_TIMEOUT_MS,
+                deadline,
                 "nsdaemon mounts data",
             )?;
         }
@@ -613,11 +728,11 @@ pub fn run_nsdaemon(ctrl_fd: RawFd) -> ! {
         std::process::exit(1);
     }
 
-    let mut mountinfo_fd = open_self_mountinfo();
-    drain_mountinfo(&mut mountinfo_fd);
-
     loop {
-        let mi_raw = mountinfo_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let (mi_raw, poll_timeout_ms) = match mountinfo_fd.as_ref() {
+            Some(fd) => (fd.as_raw_fd(), -1),
+            None => (-1, MOUNTINFO_REOPEN_BACKOFF_MS),
+        };
         let mut pfds = [
             libc::pollfd {
                 fd: mi_raw,
@@ -626,11 +741,13 @@ pub fn run_nsdaemon(ctrl_fd: RawFd) -> ! {
             },
             libc::pollfd {
                 fd: ctrl.as_raw_fd(),
-                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR,
                 revents: 0,
             },
         ];
-        let pret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        let pret = unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_timeout_ms)
+        };
         if pret < 0 {
             if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -638,18 +755,28 @@ pub fn run_nsdaemon(ctrl_fd: RawFd) -> ! {
             warn!("nsdaemon: poll failed: {}", Error::last_os_error());
             std::process::exit(1);
         }
-        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        if pret == 0 {
+            mountinfo_fd = open_self_mountinfo();
+            if mountinfo_fd.is_some() {
+                clean_current_namespace();
+            }
+            continue;
+        }
+        if (pfds[1].revents
+            & (libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL))
+            != 0
+        {
             debug!("nsdaemon: parent closed control socket, exiting");
             std::process::exit(0);
         }
-        if (pfds[0].revents & (libc::POLLERR | libc::POLLPRI)) != 0 {
-            drain_mountinfo(&mut mountinfo_fd);
-            clean_current_namespace();
-            // Drain notifications generated by our own umount2() calls to avoid spinning.
-            drain_mountinfo(&mut mountinfo_fd);
-        } else if (pfds[0].revents & libc::POLLNVAL) != 0 {
+        if (pfds[0].revents & libc::POLLNVAL) != 0 {
             mountinfo_fd = open_self_mountinfo();
-            drain_mountinfo(&mut mountinfo_fd);
+            if mountinfo_fd.is_some() {
+                clean_current_namespace();
+            }
+        } else if (pfds[0].revents & (libc::POLLERR | libc::POLLPRI)) != 0 {
+            // Linux `mounts_poll()` tracks `m->poll_event` across `open()`/`poll()`, not `read()`.
+            clean_current_namespace();
         }
     }
 }
@@ -661,20 +788,28 @@ struct CleanDaemon {
     ctrl_sock: OwnedFd,
     _reap_guard: ChildReapGuard,
     clean_mounts: Vec<u8>,
+    dead_warned: AtomicBool,
 }
 
 impl CleanDaemon {
     fn is_alive(&self) -> bool {
         let mut pfd = libc::pollfd {
             fd: self.ctrl_sock.as_raw_fd(),
-            events: libc::POLLHUP | libc::POLLERR,
+            events: libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR,
             revents: 0,
         };
-        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if ret < 0 {
-            return true;
+        loop {
+            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ret < 0 {
+                if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            return (pfd.revents
+                & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL))
+                == 0;
         }
-        (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0
     }
 }
 
@@ -701,7 +836,7 @@ impl MountNamespaceManager {
     pub fn get_clean_namespace_fd(&self) -> Option<Arc<OwnedFd>> {
         let guard = self.clean_daemon.read().ok()?;
         let daemon = guard.as_ref()?;
-        if !daemon.is_alive() {
+        if !daemon.is_alive() && !daemon.dead_warned.swap(true, Ordering::AcqRel) {
             warn!("nsdaemon control socket closed; continuing with pinned Clean namespace FD");
         }
         Some(Arc::clone(&daemon.ns_fd))
@@ -742,15 +877,23 @@ impl MountNamespaceManager {
         let generation = self.generation.load(Ordering::Acquire);
 
         let mut sv = [-1 as RawFd; 2];
-        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        } != 0
+        {
             bail!("socketpair for nsdaemon failed: {}", Error::last_os_error());
         }
         let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
         let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
-        set_cloexec(parent_sock.as_raw_fd());
 
         // Prepare every heap allocation BEFORE fork() so the child in a multi-threaded
         // daemon calls only async-signal-safe libc syscalls before execv().
+        let parent_pid = unsafe { libc::getpid() };
         let pid_ns_path = CString::new(format!("/proc/{}/ns/mnt", pid))?;
         let exe_cstr = CString::new(self.self_exe.to_string_lossy().as_bytes())?;
         let argv0 = CString::new("nsdaemon")?;
@@ -767,6 +910,12 @@ impl MountNamespaceManager {
             0 => {
                 // --- Child Process (async-signal-safe syscalls only) ---
                 unsafe {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        libc::_exit(5);
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(5);
+                    }
                     libc::close(parent_sock.as_raw_fd());
                     let ns_fd =
                         libc::open(pid_ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
@@ -793,50 +942,71 @@ impl MountNamespaceManager {
                         libc::_exit(4);
                     }
 
+                    let child_fd = child_sock.as_raw_fd();
+                    let flags = libc::fcntl(child_fd, libc::F_GETFD);
+                    if flags < 0
+                        || libc::fcntl(child_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0
+                    {
+                        libc::_exit(6);
+                    }
+
                     libc::execv(exe_cstr.as_ptr(), argv_ptrs.as_ptr());
                     libc::_exit(127);
                 }
             }
             child_pid if child_pid > 0 => {
                 // --- Parent Process ---
-                let reap_guard = ChildReapGuard(child_pid);
+                let mut reap_guard = ChildReapGuard::new(child_pid);
                 drop(child_sock);
 
-                let mut status = [0u8; 1];
-                read_exact_with_timeout(
-                    parent_sock.as_raw_fd(),
-                    &mut status,
-                    HELPER_POLL_TIMEOUT_MS,
-                    "nsdaemon status",
-                )?;
-                if status[0] != 1 {
-                    bail!("nsdaemon {} reported failure status {}", child_pid, status[0]);
-                }
-
-                let mut len_bytes = [0u8; 4];
-                read_exact_with_timeout(
-                    parent_sock.as_raw_fd(),
-                    &mut len_bytes,
-                    HELPER_POLL_TIMEOUT_MS,
-                    "nsdaemon mounts len",
-                )?;
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                if len > MAX_CLEAN_MOUNTS_BYTES {
-                    bail!(
-                        "nsdaemon mounts snapshot too large ({} > {})",
-                        len,
-                        MAX_CLEAN_MOUNTS_BYTES
-                    );
-                }
-                let mut clean_mounts = vec![0u8; len];
-                if len > 0 {
-                    read_exact_with_timeout(
+                let handshake_res = (|| -> Result<Vec<u8>> {
+                    let deadline = Instant::now() + HELPER_HANDSHAKE_TIMEOUT;
+                    let mut status = [0u8; 1];
+                    read_exact_with_deadline(
                         parent_sock.as_raw_fd(),
-                        &mut clean_mounts,
-                        HELPER_POLL_TIMEOUT_MS,
-                        "nsdaemon mounts data",
+                        &mut status,
+                        deadline,
+                        "nsdaemon status",
                     )?;
-                }
+                    if status[0] != 1 {
+                        bail!("nsdaemon {} reported failure status {}", child_pid, status[0]);
+                    }
+
+                    let mut len_bytes = [0u8; 4];
+                    read_exact_with_deadline(
+                        parent_sock.as_raw_fd(),
+                        &mut len_bytes,
+                        deadline,
+                        "nsdaemon mounts len",
+                    )?;
+                    let len = u32::from_le_bytes(len_bytes) as usize;
+                    if len > MAX_CLEAN_MOUNTS_BYTES {
+                        bail!(
+                            "nsdaemon mounts snapshot too large ({} > {})",
+                            len,
+                            MAX_CLEAN_MOUNTS_BYTES
+                        );
+                    }
+                    let mut clean_mounts = vec![0u8; len];
+                    if len > 0 {
+                        read_exact_with_deadline(
+                            parent_sock.as_raw_fd(),
+                            &mut clean_mounts,
+                            deadline,
+                            "nsdaemon mounts data",
+                        )?;
+                    }
+                    Ok(clean_mounts)
+                })();
+                let clean_mounts = match handshake_res {
+                    Ok(mounts) => mounts,
+                    Err(e) => {
+                        if let Some(exit_status) = reap_guard.reap_exit_status() {
+                            bail!("{} (nsdaemon pid {} exited with {})", e, child_pid, exit_status);
+                        }
+                        return Err(e);
+                    }
+                };
 
                 let ns_file = fs::File::open(format!("/proc/{}/ns/mnt", child_pid))?;
                 let ns_fd = Arc::new(OwnedFd::from(ns_file));
@@ -846,19 +1016,24 @@ impl MountNamespaceManager {
                 }
 
                 let ret_mounts = clean_mounts.clone();
-                let mut guard = self
-                    .clean_daemon
-                    .write()
-                    .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-                if self.generation.load(Ordering::Acquire) != generation {
-                    bail!("MountNamespaceManager was reset while starting nsdaemon");
-                }
-                *guard = Some(CleanDaemon {
-                    ns_fd,
-                    ctrl_sock: parent_sock,
-                    _reap_guard: reap_guard,
-                    clean_mounts,
-                });
+                let old_daemon = {
+                    let mut guard = self
+                        .clean_daemon
+                        .write()
+                        .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
+                    if self.generation.load(Ordering::Acquire) != generation {
+                        drop(guard);
+                        bail!("MountNamespaceManager was reset while starting nsdaemon");
+                    }
+                    guard.replace(CleanDaemon {
+                        ns_fd,
+                        ctrl_sock: parent_sock,
+                        _reap_guard: reap_guard,
+                        clean_mounts,
+                        dead_warned: AtomicBool::new(false),
+                    })
+                };
+                drop(old_daemon);
 
                 trace!(
                     "Clean namespace maintained by nsdaemon pid {} ({} bytes clean mounts)",
@@ -874,9 +1049,11 @@ impl MountNamespaceManager {
     /// Stops `nsdaemon` and drops the cached `Clean` mount namespace FD (e.g. on zygote restart).
     pub fn reset(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.clean_daemon.write() {
-            *guard = None;
-        }
+        let old = match self.clean_daemon.write() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        drop(old);
         debug!("MountNamespaceManager: reset Clean namespace and stopped nsdaemon");
     }
 }
@@ -944,12 +1121,12 @@ mod tests {
         assert_eq!(
             paths,
             vec![
-                "/vendor/bin/bar",
-                "/system/bin/foo",
                 "/apex/com.android.art/bin/dex2oat64",
                 "/data/adb/hybrid-mount/mnt",
                 "/data/adb/metamodule/mnt",
                 "/data/adb/ksu/tmp",
+                "/vendor/bin/bar",
+                "/system/bin/foo",
             ]
         );
 
@@ -963,7 +1140,7 @@ mod tests {
         let clean_entries = parse_fixture(clean_mountinfo);
         let late_targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources);
         let late_paths: Vec<&str> = late_targets.iter().map(|c| c.to_str().unwrap()).collect();
-        assert_eq!(late_paths, vec!["/vendor/bin/b", "/apex/com.android.art/bin/a"]);
+        assert_eq!(late_paths, vec!["/apex/com.android.art/bin/a", "/vendor/bin/b"]);
     }
 
     #[test]
@@ -1037,21 +1214,44 @@ mod tests {
     }
 
     #[test]
+    fn sorts_nested_child_before_parent_even_with_reused_lower_mnt_id() {
+        let mountinfo = "\
+500 35 254:55 /data/adb/modules/a /system/etc/pkg ro,relatime - f2fs /dev/block/dm-55 ro
+42 500 254:55 /adb/modules/b /system/etc/pkg/sub ro,relatime - f2fs /dev/block/dm-55 ro
+410 35 254:55 /adb/modules/c /system/etc/pkg ro,relatime - f2fs /dev/block/dm-55 ro
+";
+        let entries = parse_fixture(mountinfo);
+        let targets = collect_unmount_targets_from_entries(&entries, &[]);
+        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        assert_eq!(
+            paths,
+            vec!["/system/etc/pkg/sub", "/system/etc/pkg", "/system/etc/pkg"]
+        );
+    }
+
+    #[test]
     fn subpath_and_fd_conflict_checks_respect_boundaries_and_skips() {
         assert!(is_same_or_subpath("/product", "/product"));
         assert!(is_same_or_subpath("/product/overlay/a.apk", "/product"));
         assert!(!is_same_or_subpath("/product_extra/a.apk", "/product"));
         assert!(!is_same_or_subpath("/prod", "/product"));
+        assert!(is_same_or_subpath("/product", "/"));
+        assert!(is_same_or_subpath("/", "/"));
+        assert!(!is_same_or_subpath("relative/path", "/"));
+        assert!(!is_same_or_subpath("/product", ""));
 
-        let mounts = vec!["/product/overlay".to_owned(), "/system/fonts".to_owned()];
+        let mounts: Vec<Vec<u8>> = vec![
+            b"/product/overlay".to_vec(),
+            b"/system/fonts".to_vec(),
+        ];
 
         assert!(fd_targets_conflict_with_mounts(
             &[
-                "pipe:[1234]".to_owned(),
-                "/dev/null".to_owned(),
-                "/dev/binder".to_owned(),
-                "/product/overlay/foo.apk (deleted)".to_owned(),
-                "/product/overlay_other/foo.apk".to_owned(),
+                b"pipe:[1234]".to_vec(),
+                b"/dev/null".to_vec(),
+                b"/dev/binder".to_vec(),
+                b"/product/overlay/foo.apk (deleted)".to_vec(),
+                b"/product/overlay_other/foo.apk".to_vec(),
             ],
             &mounts
         )
@@ -1059,13 +1259,29 @@ mod tests {
 
         assert_eq!(
             fd_targets_conflict_with_mounts(
-                &["/product/overlay/bar.apk".to_owned()],
+                &[b"/product/overlay/bar.apk".to_vec()],
                 &mounts
             ),
             Some((
-                "/product/overlay/bar.apk".to_owned(),
-                "/product/overlay".to_owned()
+                b"/product/overlay/bar.apk".as_slice(),
+                b"/product/overlay".as_slice()
             ))
+        );
+
+        let non_utf8_fd = vec![b"/product/overlay/\xff.apk".to_vec()];
+        assert_eq!(
+            fd_targets_conflict_with_mounts(&non_utf8_fd, &mounts),
+            Some((
+                b"/product/overlay/\xff.apk".as_slice(),
+                b"/product/overlay".as_slice()
+            ))
+        );
+
+        let dev_mounts: Vec<Vec<u8>> = vec![b"/dev/pts".to_vec()];
+        assert!(fd_targets_conflict_with_mounts(&[b"/dev/null".to_vec()], &dev_mounts).is_none());
+        assert_eq!(
+            fd_targets_conflict_with_mounts(&[b"/dev/pts/0".to_vec()], &dev_mounts),
+            Some((b"/dev/pts/0".as_slice(), b"/dev/pts".as_slice()))
         );
     }
 

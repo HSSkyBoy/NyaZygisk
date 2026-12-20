@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering, fence},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
         mpsc, Arc, Mutex, OnceLock, RwLock,
     },
     thread,
@@ -43,7 +43,12 @@ const WORKER_POOL_SIZE: usize = 32;
 const WORKER_STACK_SIZE: usize = 512 * 1024;
 const WORKER_QUEUE_CAPACITY: usize = 128;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const CACHE_MOUNT_NS_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPANION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_UNSHARE_LOCK_WAITERS: usize = 4;
+const UNSHARE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const UNSHARE_LOCK_HOLD_TIMEOUT: Duration = Duration::from_secs(12);
+const UNSHARE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const ZYGISK_MODULE_MEMFD_NAME: &str = "runtime-ext";
 const ZN_MODULE_MEMFD_NAME: &str = "native-ext";
 const SHM_MEMFD_NAME: &str = "gfxstats-cache";
@@ -138,6 +143,35 @@ static DAEMON_SOCKET_NAME: OnceLock<String> = OnceLock::new();
 static SHARED_MEMORY: OnceLock<SharedShm> = OnceLock::new();
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static FALLBACK_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_UNSHARE_LOCK_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+struct UnshareLockSlotGuard;
+
+impl UnshareLockSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_UNSHARE_LOCK_HANDLERS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_UNSHARE_LOCK_WAITERS {
+                return None;
+            }
+            match ACTIVE_UNSHARE_LOCK_HANDLERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for UnshareLockSlotGuard {
+    fn drop(&mut self) {
+        ACTIVE_UNSHARE_LOCK_HANDLERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct SharedShm {
     _rw_fd: OwnedFd,
@@ -263,6 +297,10 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 warn!("CacheMountNamespace: rejecting request from untrusted peer {:?} for pid {}", peer, pid);
                 let _ = stream.write_u8(0);
             } else {
+                // Temporarily raise socket timeouts around `CacheMountNamespace` to cover
+                // `nsdaemon` cold-start without changing the wire format.
+                let _ = stream.set_read_timeout(Some(CACHE_MOUNT_NS_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(CACHE_MOUNT_NS_IO_TIMEOUT));
                 // Re-assert unmount ownership before caching mount namespaces in case
                 // late boot stages or manager settings re-enabled KernelSU kernel_umount.
                 root_impl::take_over_umount();
@@ -934,13 +972,20 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
 }
 
 fn handle_acquire_unshare_lock(stream: &mut UnixStream) -> Result<()> {
-    const UNSHARE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
-
     if utils::peer_uid(stream) != Some(0) {
         warn!("AcquireUnshareLock: rejecting request from non-root peer");
-        stream.write_u8(0)?;
+        let _ = stream.write_u8(0);
         return Ok(());
     }
+
+    let Some(_slot_guard) = UnshareLockSlotGuard::try_acquire() else {
+        warn!(
+            "AcquireUnshareLock: concurrent handler cap ({}) reached; denying",
+            MAX_UNSHARE_LOCK_WAITERS
+        );
+        let _ = stream.write_u8(0);
+        return Ok(());
+    };
 
     let lock_path = Path::new(TMP_PATH.get().unwrap()).join(constants::UNSHARE_LOCK_NAME);
     let lock_file = match fs::OpenOptions::new()
@@ -948,46 +993,90 @@ fn handle_acquire_unshare_lock(stream: &mut UnixStream) -> Result<()> {
         .write(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(&lock_path)
     {
         Ok(f) => f,
         Err(e) => {
             warn!("AcquireUnshareLock: failed to open {:?}: {}", lock_path, e);
-            stream.write_u8(0)?;
+            let _ = stream.write_u8(0);
             return Ok(());
         }
     };
 
+    let wait_deadline = Instant::now() + UNSHARE_LOCK_WAIT_TIMEOUT;
     loop {
-        let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if ret == 0 {
             break;
         }
         let err = Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) {
-            continue;
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {}
+            _ => {
+                warn!("AcquireUnshareLock: flock failed on {:?}: {}", lock_path, err);
+                let _ = stream.write_u8(0);
+                return Ok(());
+            }
         }
-        warn!("AcquireUnshareLock: flock failed on {:?}: {}", lock_path, err);
-        stream.write_u8(0)?;
-        return Ok(());
+        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            warn!(
+                "AcquireUnshareLock: timed out waiting for {:?} after {}s",
+                lock_path,
+                UNSHARE_LOCK_WAIT_TIMEOUT.as_secs()
+            );
+            let _ = stream.write_u8(0);
+            return Ok(());
+        }
+        let sleep_ms = remaining
+            .min(UNSHARE_LOCK_RETRY_INTERVAL)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let pret = unsafe { libc::poll(&mut pfd, 1, sleep_ms) };
+        if pret < 0 {
+            if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            warn!(
+                "AcquireUnshareLock: wait poll failed: {}",
+                Error::last_os_error()
+            );
+            return Ok(());
+        }
+        if pret > 0
+            && (pfd.revents
+                & (libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+        {
+            return Ok(());
+        }
     }
 
     stream.write_u8(1)?;
 
     // Hold the exclusive flock until the peer disconnects (EOF/HUP) or the safety ceiling
     // expires. Dropping `lock_file` releases the lock automatically, including on crash.
-    let deadline = Instant::now() + UNSHARE_LOCK_TIMEOUT;
+    let deadline = Instant::now() + UNSHARE_LOCK_HOLD_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            warn!("AcquireUnshareLock: timed out after 15s; releasing lock");
+            warn!(
+                "AcquireUnshareLock: timed out after {}s; releasing lock",
+                UNSHARE_LOCK_HOLD_TIMEOUT.as_secs()
+            );
             break;
         }
-        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
         let mut pfd = libc::pollfd {
             fd: stream.as_raw_fd(),
-            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR,
             revents: 0,
         };
         let pret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
@@ -1002,10 +1091,13 @@ fn handle_acquire_unshare_lock(stream: &mut UnixStream) -> Result<()> {
             break;
         }
         if pret == 0 {
-            warn!("AcquireUnshareLock: timed out after 15s; releasing lock");
+            warn!(
+                "AcquireUnshareLock: timed out after {}s; releasing lock",
+                UNSHARE_LOCK_HOLD_TIMEOUT.as_secs()
+            );
             break;
         }
-        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        if (pfd.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             break;
         }
         if (pfd.revents & libc::POLLIN) != 0 {

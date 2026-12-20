@@ -10,7 +10,7 @@
 use anyhow::Result;
 use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
-    sendto, socket, socket_with,
+    sendto, socket_with,
 };
 use rustix::thread as rustix_thread;
 #[cfg(target_os = "android")]
@@ -268,7 +268,12 @@ pub fn monitor_socket_name(workdir: &str) -> String {
 /// Creates a `UnixListener` bound to an abstract UNIX socket name (no filesystem entry).
 pub fn unix_listener_abstract(name: &str) -> Result<UnixListener> {
     let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
-    let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
     bind(&socket, &addr)?;
     listen(&socket, 128)?;
     Ok(UnixListener::from(socket))
@@ -278,7 +283,12 @@ pub fn unix_listener_abstract(name: &str) -> Result<UnixListener> {
 pub fn unix_datagram_sendto(name: &str, buf: &[u8]) -> Result<()> {
     let _ = set_socket_create_context(&get_current_attr().unwrap_or_default());
     let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
-    let socket = socket(AddressFamily::UNIX, SocketType::DGRAM, None)?;
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
     connect(&socket, &addr)?;
     let res = sendto(socket, buf, SendFlags::empty(), &addr);
     let _ = set_socket_create_context("");
