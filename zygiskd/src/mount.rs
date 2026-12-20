@@ -1,18 +1,26 @@
 // src/mount.rs
 
-//! Manages Linux mount namespaces for the NeoZygisk daemon.
+//! Manages the isolated `Clean` mount namespace for the NyaZygisk daemon.
 //!
-//! This module provides a unified API for caching, cleaning, and switching
-//! between different mount namespaces, which is crucial for isolating Zygisk
-//! modules and providing them with a clean environment.
+//! Instead of detaching root/module mounts directly inside `zygote` (and keeping a
+//! separate `Root` namespace to rescue non-denylist apps), NyaZygisk leaves `zygote`'s
+//! own mount table untouched and maintains a single private `Clean` mount namespace
+//! held alive by a persistent `nsdaemon` child process.
+//!
+//! `nsdaemon` runs inside the private `Clean` namespace (with `MS_SLAVE | MS_REC`
+//! re-asserted on `/` so detachments can never propagate back out to `init` or
+//! `zygote`) and sleeps in `poll()` on `/proc/self/mountinfo`. Whenever a late
+//! root/module mount propagates in, `nsdaemon` wakes up, detaches it immediately, and
+//! drains the notification.
 
 use anyhow::{Result, bail};
 use log::{debug, trace, warn};
 use rustix::thread as rustix_thread;
 use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead, BufReader, Error};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::io::{BufRead, BufReader, Error, Read};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicU64, Ordering},
@@ -20,29 +28,7 @@ use std::sync::{
 
 const ROOT_SOURCES: &[&str] = &["magisk", "KSU", "APatch", "kpatch"];
 const HELPER_POLL_TIMEOUT_MS: i32 = 5000;
-const REFRESH_POLL_TIMEOUT_MS: i32 = 2500;
-const MAX_UNMOUNT_PATH_BYTES: usize = 4096;
-
-/// Represents the two types of mount namespaces the daemon manages.
-#[derive(Debug, Eq, PartialEq, Copy, Clone)]
-#[repr(u8)]
-pub enum MountNamespace {
-    /// A "clean" namespace with all root-related mounts removed.
-    Clean,
-    /// The root namespace of the system, as seen by Zygote.
-    Root,
-}
-
-impl TryFrom<u8> for MountNamespace {
-    type Error = anyhow::Error;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(MountNamespace::Clean),
-            1 => Ok(MountNamespace::Root),
-            _ => anyhow::bail!("Invalid MountNamespace value: {}", value),
-        }
-    }
-}
+pub const MAX_CLEAN_MOUNTS_BYTES: usize = 256 * 1024;
 
 /// Switches the current thread into the mount namespace of a given process.
 pub fn switch_mount_namespace(pid: i32) -> Result<()> {
@@ -96,21 +82,6 @@ struct MountEntry {
     fs_type: String,
     mount_source: Option<String>,
     super_options: String,
-}
-
-/// Compact identity of a root/module mount observed in `/proc/1/mountinfo`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct MountSignature {
-    mnt_id: i32,
-    mount_point: String,
-    root: String,
-    mount_source: Option<String>,
-    super_options: String,
-}
-
-struct CleanNamespace {
-    fd: Arc<OwnedFd>,
-    init_root_mounts: Vec<MountSignature>,
 }
 
 fn unescape_mountinfo_path(raw: &str) -> String {
@@ -264,6 +235,11 @@ fn read_mount_entries(pid: i32) -> Result<Vec<MountEntry>> {
     parse_mountinfo_reader(BufReader::new(file))
 }
 
+fn read_self_mount_entries() -> Result<Vec<MountEntry>> {
+    let file = fs::File::open("/proc/self/mountinfo")?;
+    parse_mountinfo_reader(BufReader::new(file))
+}
+
 fn find_adb_loop_sources(entries: &[MountEntry]) -> Vec<String> {
     let mut sources: Vec<String> = entries
         .iter()
@@ -322,28 +298,94 @@ fn collect_unmount_targets_from_entries(
     cpaths
 }
 
-fn extract_init_root_snapshot(entries: &[MountEntry]) -> (Vec<MountSignature>, Vec<String>) {
-    let loop_sources = find_adb_loop_sources(entries);
-    let mut sigs: Vec<MountSignature> = entries
-        .iter()
-        .filter(|info| is_root_mount(info, &loop_sources))
-        .map(|info| MountSignature {
-            mnt_id: info.mnt_id,
-            mount_point: info.mount_point.clone(),
-            root: info.root.clone(),
-            mount_source: info.mount_source.clone(),
-            super_options: info.super_options.clone(),
-        })
-        .collect();
-    sigs.sort();
-    sigs.dedup();
-    (sigs, loop_sources)
+fn is_same_or_subpath(path: &str, root: &str) -> bool {
+    if path == root {
+        return true;
+    }
+    if root == "/" {
+        return path.starts_with('/');
+    }
+    path.len() > root.len()
+        && path.starts_with(root)
+        && path.as_bytes()[root.len()] == b'/'
 }
 
-/// Returns `true` if `current` contains any root/module mount not present in `previous`.
-/// Both slices must be sorted (as produced by `extract_init_root_snapshot`).
-fn has_new_root_mounts(previous: &[MountSignature], current: &[MountSignature]) -> bool {
-    current.iter().any(|sig| previous.binary_search(sig).is_err())
+fn fd_targets_conflict_with_mounts(
+    fd_paths: &[String],
+    mount_targets: &[String],
+) -> Option<(String, String)> {
+    for fd_path in fd_paths {
+        if !fd_path.starts_with('/') {
+            continue;
+        }
+        if is_same_or_subpath(fd_path, "/dev") {
+            continue;
+        }
+        if fd_path.ends_with(" (deleted)") {
+            continue;
+        }
+        for target in mount_targets {
+            if is_same_or_subpath(fd_path, target) {
+                return Some((fd_path.clone(), target.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether a child zygote (`webview_zygote`, `app_zygote`) holds any open
+/// descriptor under a mount that switching into the `Clean` namespace would detach.
+///
+/// Unlike leaf app processes, child zygotes call `ForkCommon()` ->
+/// `FileDescriptorTable::ReopenOrDetach()` on every future fork, so detaching a mount
+/// backing an inherited open FD causes every child they fork to abort with `ENOENT`.
+pub fn process_has_conflicting_fd(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let init_loop_sources = read_mount_entries(1)
+        .map(|entries| find_adb_loop_sources(&entries))
+        .unwrap_or_default();
+    let Ok(entries) = read_mount_entries(pid) else {
+        return false;
+    };
+    let mount_targets: Vec<String> =
+        collect_unmount_targets_from_entries(&entries, &init_loop_sources)
+            .into_iter()
+            .filter_map(|cstr| cstr.into_string().ok())
+            .collect();
+    if mount_targets.is_empty() {
+        return false;
+    }
+
+    let Ok(fd_dir) = fs::read_dir(format!("/proc/{}/fd", pid)) else {
+        return false;
+    };
+    let mut fd_paths = Vec::new();
+    for entry in fd_dir.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(entry.path()) {
+            if let Some(target_str) = target.to_str() {
+                fd_paths.push(target_str.to_owned());
+            }
+        }
+    }
+
+    if let Some((fd_path, mount_target)) = fd_targets_conflict_with_mounts(&fd_paths, &mount_targets)
+    {
+        warn!(
+            "skip Clean unmount for child zygote pid {}: open fd ({}) resides under {}",
+            pid, fd_path, mount_target
+        );
+        return true;
+    }
+    false
 }
 
 fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32, context: &str) -> Result<()> {
@@ -392,10 +434,15 @@ fn write_all_with_timeout(fd: RawFd, data: &[u8], timeout_ms: i32, context: &str
     Ok(())
 }
 
-/// Async-signal-safe `read_exact` for forked helper child processes.
-unsafe fn child_read_exact(fd: RawFd, buf: &mut [u8]) -> bool {
+fn read_exact_with_timeout(
+    fd: RawFd,
+    buf: &mut [u8],
+    timeout_ms: i32,
+    context: &str,
+) -> Result<()> {
     let mut read_total = 0usize;
     while read_total < buf.len() {
+        poll_fd(fd, libc::POLLIN, timeout_ms, context)?;
         let n = unsafe {
             libc::read(
                 fd,
@@ -407,359 +454,272 @@ unsafe fn child_read_exact(fd: RawFd, buf: &mut [u8]) -> bool {
             if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            return false;
+            bail!("read ({}) failed: {}", context, Error::last_os_error());
         }
         if n == 0 {
-            return false;
+            bail!("read ({}) hit unexpected EOF", context);
         }
         read_total += n as usize;
     }
-    true
+    Ok(())
 }
 
-/// Async-signal-safe single-byte signal write for forked helper child processes.
-unsafe fn child_write_byte(fd: RawFd, byte: u8) -> bool {
-    loop {
-        let n = unsafe { libc::write(fd, &byte as *const u8 as *const libc::c_void, 1) };
-        if n == 1 {
-            return true;
+fn set_cloexec(fd: RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
         }
-        if n < 0 && Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+    }
+}
+
+fn open_self_mountinfo() -> Option<OwnedFd> {
+    let raw = unsafe { libc::open(c"/proc/self/mountinfo".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if raw < 0 {
+        warn!("nsdaemon: open /proc/self/mountinfo failed: {}", Error::last_os_error());
+        None
+    } else {
+        Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+fn drain_mountinfo(fd_opt: &mut Option<OwnedFd>) {
+    let Some(fd) = fd_opt.as_ref() else {
+        *fd_opt = open_self_mountinfo();
+        return;
+    };
+    let raw_fd = fd.as_raw_fd();
+    let seek_res = unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) };
+    if seek_res < 0 {
+        *fd_opt = open_self_mountinfo();
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n > 0 {
             continue;
         }
-        return false;
+        if n == 0 {
+            break;
+        }
+        if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        *fd_opt = open_self_mountinfo();
+        break;
     }
 }
 
-/// Enters an existing cached `Clean` mount namespace inside a short-lived helper child,
-/// inspects `Clean`'s own `/proc/<child>/mountinfo`, and detaches any newly propagated
-/// root/module mounts while leaving real system mounts untouched.
-fn refresh_clean_namespace_fd(clean_fd: RawFd, init_loop_sources: &[String]) -> Result<usize> {
-    let (c2p_read, c2p_write) = rustix::pipe::pipe()?;
-    let (p2c_read, p2c_write) = rustix::pipe::pipe()?;
-    let c2p_read_fd = c2p_read.as_raw_fd();
-    let c2p_write_fd = c2p_write.as_raw_fd();
-    let p2c_read_fd = p2c_read.as_raw_fd();
-    let p2c_write_fd = p2c_write.as_raw_fd();
-
-    match unsafe { libc::fork() } {
-        0 => {
-            // --- Child Process (async-signal-safe syscalls only) ---
-            unsafe {
-                libc::close(c2p_read_fd);
-                libc::close(p2c_write_fd);
-
-                if libc::setns(clean_fd, libc::CLONE_NEWNS) != 0 {
-                    libc::_exit(1);
-                }
-
-                if !child_write_byte(c2p_write_fd, 1) {
-                    libc::_exit(2);
-                }
-
-                let mut count_bytes = [0u8; 4];
-                if !child_read_exact(p2c_read_fd, &mut count_bytes) {
-                    libc::_exit(3);
-                }
-                let count = u32::from_le_bytes(count_bytes);
-
-                if count > 0 {
-                    // Re-assert slave propagation on `/` before detaching anything so an
-                    // unmount in `Clean` can never propagate back to `init` or `Root`.
-                    if libc::mount(
-                        std::ptr::null(),
-                        c"/".as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_SLAVE | libc::MS_REC,
-                        std::ptr::null(),
-                    ) != 0
-                    {
-                        libc::_exit(4);
-                    }
-
-                    let mut path_buf = [0u8; MAX_UNMOUNT_PATH_BYTES];
-                    for _ in 0..count {
-                        let mut len_bytes = [0u8; 4];
-                        if !child_read_exact(p2c_read_fd, &mut len_bytes) {
-                            libc::_exit(5);
-                        }
-                        let len = u32::from_le_bytes(len_bytes) as usize;
-                        if len < 2 || len > path_buf.len() {
-                            libc::_exit(6);
-                        }
-                        if !child_read_exact(p2c_read_fd, &mut path_buf[..len]) {
-                            libc::_exit(7);
-                        }
-                        if path_buf[len - 1] != 0 {
-                            libc::_exit(8);
-                        }
-                        let _ = libc::umount2(
-                            path_buf.as_ptr() as *const libc::c_char,
-                            libc::MNT_DETACH,
-                        );
-                    }
-                }
-
-                let _ = child_write_byte(c2p_write_fd, 0);
-                libc::close(c2p_write_fd);
-                libc::close(p2c_read_fd);
-                libc::_exit(0);
-            }
+fn clean_current_namespace() {
+    let init_loop_sources = read_mount_entries(1)
+        .map(|entries| find_adb_loop_sources(&entries))
+        .unwrap_or_default();
+    let entries = match read_self_mount_entries() {
+        Ok(e) => e,
+        Err(err) => {
+            warn!("nsdaemon: failed to read /proc/self/mountinfo: {}", err);
+            return;
         }
-        child_pid if child_pid > 0 => {
-            // --- Parent Process ---
-            let _reap_guard = ChildReapGuard(child_pid);
-            drop(c2p_write);
-            drop(p2c_read);
+    };
+    let targets = collect_unmount_targets_from_entries(&entries, &init_loop_sources);
+    if targets.is_empty() {
+        return;
+    }
 
-            poll_fd(
-                c2p_read_fd,
-                libc::POLLIN,
-                REFRESH_POLL_TIMEOUT_MS,
-                "clean refresh ready",
-            )?;
-            let mut ready = [0u8; 1];
-            if rustix::io::read(&c2p_read, &mut ready)? == 0 {
-                bail!(
-                    "clean-refresh helper child {} exited before entering Clean namespace",
-                    child_pid
-                );
-            }
+    // Re-assert slave propagation on `/` before detaching anything so an unmount in
+    // `Clean` can never propagate back out to `init` or `zygote`.
+    let slave_ret = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_SLAVE | libc::MS_REC,
+            std::ptr::null(),
+        )
+    };
+    if slave_ret != 0 {
+        warn!(
+            "nsdaemon: mount(/, MS_SLAVE|MS_REC) failed ({}); skipping unmount",
+            Error::last_os_error()
+        );
+        return;
+    }
 
-            let clean_entries = read_mount_entries(child_pid)?;
-            let targets: Vec<CString> =
-                collect_unmount_targets_from_entries(&clean_entries, init_loop_sources)
-                    .into_iter()
-                    .filter(|cstr| {
-                        let ok = cstr.as_bytes_with_nul().len() <= MAX_UNMOUNT_PATH_BYTES;
-                        if !ok {
-                            warn!(
-                                "Skipping overlong unmount target ({} bytes)",
-                                cstr.as_bytes_with_nul().len()
-                            );
-                        }
-                        ok
-                    })
-                    .collect();
+    let mut detached = 0usize;
+    for target in &targets {
+        let ret = unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        if ret == 0 {
+            detached += 1;
+        }
+    }
+    debug!("nsdaemon: detached {}/{} root/module mount(s)", detached, targets.len());
+}
 
-            let count_u32 = u32::try_from(targets.len())
-                .map_err(|_| anyhow::anyhow!("too many unmount targets: {}", targets.len()))?;
+fn read_clean_mounts_snapshot() -> Vec<u8> {
+    let Ok(file) = fs::File::open("/proc/self/mounts") else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_CLEAN_MOUNTS_BYTES as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if buf.len() == MAX_CLEAN_MOUNTS_BYTES {
+        if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+            buf.truncate(pos + 1);
+        }
+    }
+    buf
+}
+
+/// Entrypoint for the persistent `nsdaemon` child process running inside the private
+/// `Clean` mount namespace. Never returns.
+pub fn run_nsdaemon(ctrl_fd: RawFd) -> ! {
+    set_cloexec(ctrl_fd);
+    let ctrl = unsafe { OwnedFd::from_raw_fd(ctrl_fd) };
+    // Best-effort death signal so an abrupt `SIGKILL` of `zygiskd` never orphans us.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
+    }
+
+    clean_current_namespace();
+    let clean_mounts = read_clean_mounts_snapshot();
+
+    let len_u32 = u32::try_from(clean_mounts.len()).unwrap_or(0);
+    let send_res = (|| -> Result<()> {
+        write_all_with_timeout(ctrl.as_raw_fd(), &[1u8], HELPER_POLL_TIMEOUT_MS, "nsdaemon status")?;
+        write_all_with_timeout(
+            ctrl.as_raw_fd(),
+            &len_u32.to_le_bytes(),
+            HELPER_POLL_TIMEOUT_MS,
+            "nsdaemon mounts len",
+        )?;
+        if len_u32 > 0 {
             write_all_with_timeout(
-                p2c_write_fd,
-                &count_u32.to_le_bytes(),
-                REFRESH_POLL_TIMEOUT_MS,
-                "clean refresh count",
+                ctrl.as_raw_fd(),
+                &clean_mounts[..len_u32 as usize],
+                HELPER_POLL_TIMEOUT_MS,
+                "nsdaemon mounts data",
             )?;
-            for target in &targets {
-                let bytes = target.as_bytes_with_nul();
-                let len_u32 = bytes.len() as u32;
-                write_all_with_timeout(
-                    p2c_write_fd,
-                    &len_u32.to_le_bytes(),
-                    REFRESH_POLL_TIMEOUT_MS,
-                    "clean refresh path len",
-                )?;
-                write_all_with_timeout(
-                    p2c_write_fd,
-                    bytes,
-                    REFRESH_POLL_TIMEOUT_MS,
-                    "clean refresh path",
-                )?;
-            }
-            drop(p2c_write);
-
-            poll_fd(
-                c2p_read_fd,
-                libc::POLLIN,
-                REFRESH_POLL_TIMEOUT_MS,
-                "clean refresh done",
-            )?;
-            let mut done = [0u8; 1];
-            if rustix::io::read(&c2p_read, &mut done)? == 0 {
-                bail!(
-                    "clean-refresh helper child {} failed while detaching late mounts",
-                    child_pid
-                );
-            }
-
-            Ok(targets.len())
         }
-        _ => bail!(Error::last_os_error()),
+        Ok(())
+    })();
+    if let Err(e) = send_res {
+        warn!("nsdaemon: failed to send initial ready frame: {}", e);
+        std::process::exit(1);
+    }
+
+    let mut mountinfo_fd = open_self_mountinfo();
+    drain_mountinfo(&mut mountinfo_fd);
+
+    loop {
+        let mi_raw = mountinfo_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let mut pfds = [
+            libc::pollfd {
+                fd: mi_raw,
+                events: libc::POLLERR | libc::POLLPRI,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: ctrl.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            },
+        ];
+        let pret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if pret < 0 {
+            if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            warn!("nsdaemon: poll failed: {}", Error::last_os_error());
+            std::process::exit(1);
+        }
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            debug!("nsdaemon: parent closed control socket, exiting");
+            std::process::exit(0);
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLPRI)) != 0 {
+            drain_mountinfo(&mut mountinfo_fd);
+            clean_current_namespace();
+            // Drain notifications generated by our own umount2() calls to avoid spinning.
+            drain_mountinfo(&mut mountinfo_fd);
+        } else if (pfds[0].revents & libc::POLLNVAL) != 0 {
+            mountinfo_fd = open_self_mountinfo();
+            drain_mountinfo(&mut mountinfo_fd);
+        }
     }
 }
 
-/// Manages the lifecycle and caching of mount namespace file descriptors.
-///
-/// This manager is responsible for creating and holding onto file descriptors
-/// that represent specific mount namespaces, preventing them from being destroyed.
+struct CleanDaemon {
+    // Field declaration order matters: Rust drops fields top-to-bottom, so `ctrl_sock`
+    // closes before `_reap_guard` sends `SIGKILL` and calls `waitpid`.
+    ns_fd: Arc<OwnedFd>,
+    ctrl_sock: OwnedFd,
+    _reap_guard: ChildReapGuard,
+    clean_mounts: Vec<u8>,
+}
+
+impl CleanDaemon {
+    fn is_alive(&self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.ctrl_sock.as_raw_fd(),
+            events: libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret < 0 {
+            return true;
+        }
+        (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0
+    }
+}
+
+/// Manages the lifecycle of the persistent `nsdaemon` and its cached `Clean` mount namespace FD.
 pub struct MountNamespaceManager {
-    clean_mnt_ns: RwLock<Option<CleanNamespace>>,
-    root_mnt_ns_fd: RwLock<Option<Arc<OwnedFd>>>,
-    /// Serializes slow-path namespace creation and on-demand `Clean` refreshes
-    /// without blocking concurrent fast-path readers.
+    self_exe: PathBuf,
+    clean_daemon: RwLock<Option<CleanDaemon>>,
+    /// Serializes `nsdaemon` spawning without blocking concurrent fast-path readers.
     ops_lock: Mutex<()>,
     generation: AtomicU64,
 }
 
 impl MountNamespaceManager {
-    /// Creates a new, empty `MountNamespaceManager`.
-    pub fn new() -> Self {
+    pub fn new(self_exe: PathBuf) -> Self {
         Self {
-            clean_mnt_ns: RwLock::new(None),
-            root_mnt_ns_fd: RwLock::new(None),
+            self_exe,
+            clean_daemon: RwLock::new(None),
             ops_lock: Mutex::new(()),
             generation: AtomicU64::new(0),
         }
     }
 
-    /// Gets the cached file descriptor for a given namespace type, if it exists.
-    ///
-    /// For `MountNamespace::Clean`, checks `/proc/1/mountinfo` for late-arriving
-    /// root/module mounts and detaches any that propagated into `Clean` before
-    /// handing the FD to the caller.
-    ///
-    /// Returns a cloned `Arc<OwnedFd>` so concurrent `reset()` cannot close the FD
-    /// while a caller is sending it over a Unix socket.
-    pub fn get_namespace_fd(&self, namespace_type: MountNamespace) -> Option<Arc<OwnedFd>> {
-        match namespace_type {
-            MountNamespace::Root => {
-                let guard = self.root_mnt_ns_fd.read().ok()?;
-                guard.as_ref().map(Arc::clone)
-            }
-            MountNamespace::Clean => self.get_clean_namespace_fd(),
+    /// Returns a cloned handle to the cached `Clean` mount namespace FD, if ready.
+    pub fn get_clean_namespace_fd(&self) -> Option<Arc<OwnedFd>> {
+        let guard = self.clean_daemon.read().ok()?;
+        let daemon = guard.as_ref()?;
+        if !daemon.is_alive() {
+            warn!("nsdaemon control socket closed; continuing with pinned Clean namespace FD");
         }
+        Some(Arc::clone(&daemon.ns_fd))
     }
 
-    fn get_clean_namespace_fd(&self) -> Option<Arc<OwnedFd>> {
-        // Fast check before touching /proc/1/mountinfo when Clean has not been cached yet.
+    /// Ensures the `Clean` mount namespace and its persistent `nsdaemon` are running,
+    /// returning the sanitized `/proc/self/mounts` snapshot for scrubbing bionic's `mntbuf`.
+    pub fn ensure_clean_namespace(&self, pid: i32) -> Result<Vec<u8>> {
         {
-            let guard = self.clean_mnt_ns.read().ok()?;
-            guard.as_ref()?;
-        }
-
-        let current_sigs = match read_mount_entries(1) {
-            Ok(entries) => extract_init_root_snapshot(&entries).0,
-            Err(e) => {
-                warn!("Failed to read /proc/1/mountinfo for Clean check: {}", e);
-                let guard = self.clean_mnt_ns.read().ok()?;
-                return guard.as_ref().map(|state| Arc::clone(&state.fd));
-            }
-        };
-
-        // Fast path: no new root/module mounts in PID 1.
-        let shrink_candidate: Option<Arc<OwnedFd>> = {
-            let guard = self.clean_mnt_ns.read().ok()?;
-            let state = guard.as_ref()?;
-            if state.init_root_mounts == current_sigs {
-                return Some(Arc::clone(&state.fd));
-            }
-            if !has_new_root_mounts(&state.init_root_mounts, &current_sigs) {
-                Some(Arc::clone(&state.fd))
-            } else {
-                None
-            }
-        };
-
-        if let Some(fd) = shrink_candidate {
-            // PID 1 lost a previously seen root mount (no new ones appeared). Record the
-            // shrunken snapshot so future mnt_id reuse at the same path is still detected.
-            if let Ok(mut guard) = self.clean_mnt_ns.write() {
-                if let Some(state) = guard.as_mut() {
-                    if Arc::ptr_eq(&state.fd, &fd)
-                        && !has_new_root_mounts(&state.init_root_mounts, &current_sigs)
-                    {
-                        state.init_root_mounts = current_sigs;
-                    }
+            let guard = self
+                .clean_daemon
+                .read()
+                .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
+            if let Some(daemon) = guard.as_ref() {
+                if daemon.is_alive() {
+                    return Ok(daemon.clean_mounts.clone());
                 }
             }
-            return Some(fd);
-        }
-
-        // Slow path: serialize on-demand Clean refresh across workers.
-        let _ops = self.ops_lock.lock().ok()?;
-
-        let (fresh_sigs, fresh_loop_sources) = match read_mount_entries(1) {
-            Ok(entries) => extract_init_root_snapshot(&entries),
-            Err(e) => {
-                warn!("Failed to re-read /proc/1/mountinfo for Clean refresh: {}", e);
-                let guard = self.clean_mnt_ns.read().ok()?;
-                return guard.as_ref().map(|state| Arc::clone(&state.fd));
-            }
-        };
-
-        let (fd, needs_refresh, needs_shrink) = {
-            let guard = self.clean_mnt_ns.read().ok()?;
-            let state = guard.as_ref()?;
-            let new_mounts = has_new_root_mounts(&state.init_root_mounts, &fresh_sigs);
-            let shrunk = !new_mounts && state.init_root_mounts != fresh_sigs;
-            (Arc::clone(&state.fd), new_mounts, shrunk)
-        };
-
-        if !needs_refresh {
-            if needs_shrink {
-                if let Ok(mut guard) = self.clean_mnt_ns.write() {
-                    if let Some(state) = guard.as_mut() {
-                        if Arc::ptr_eq(&state.fd, &fd)
-                            && !has_new_root_mounts(&state.init_root_mounts, &fresh_sigs)
-                        {
-                            state.init_root_mounts = fresh_sigs;
-                        }
-                    }
-                }
-            }
-            return Some(fd);
-        }
-
-        match refresh_clean_namespace_fd(fd.as_raw_fd(), &fresh_loop_sources) {
-            Ok(detached) => {
-                debug!(
-                    "Refreshed cached Clean mount namespace (detached {} late mount(s))",
-                    detached
-                );
-                if let Ok(mut guard) = self.clean_mnt_ns.write() {
-                    if let Some(state) = guard.as_mut() {
-                        if Arc::ptr_eq(&state.fd, &fd) {
-                            state.init_root_mounts = fresh_sigs;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to refresh cached Clean mount namespace (will retry next launch): {}",
-                    e
-                );
-            }
-        }
-
-        Some(fd)
-    }
-
-    /// Resets cached namespace file descriptors (e.g. on soft reboot / Zygote restart).
-    pub fn reset(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.clean_mnt_ns.write() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.root_mnt_ns_fd.write() {
-            *guard = None;
-        }
-        debug!("MountNamespaceManager: reset cached mount namespaces");
-    }
-
-    /// Caches a handle to a specific mount namespace (`Clean` or `Root`).
-    ///
-    /// # Arguments
-    /// * `pid` - The PID of a process currently in the target mount namespace.
-    /// * `namespace_type` - The type of namespace to save.
-    pub fn save_mount_namespace(
-        &self,
-        pid: i32,
-        namespace_type: MountNamespace,
-    ) -> Result<Arc<OwnedFd>> {
-        // Fast path: check under read lock without contending on ops_lock.
-        if let Some(fd) = self.get_cached_raw(namespace_type)? {
-            return Ok(fd);
         }
 
         let _ops = self
@@ -767,49 +727,47 @@ impl MountNamespaceManager {
             .lock()
             .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
 
-        // Re-check after acquiring ops_lock in case another worker populated it.
-        if let Some(fd) = self.get_cached_raw(namespace_type)? {
-            return Ok(fd);
+        {
+            let guard = self
+                .clean_daemon
+                .read()
+                .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
+            if let Some(daemon) = guard.as_ref() {
+                if daemon.is_alive() {
+                    return Ok(daemon.clean_mounts.clone());
+                }
+            }
         }
 
         let generation = self.generation.load(Ordering::Acquire);
 
-        // Prepare every heap allocation BEFORE fork() so the child in a multi-threaded
-        // daemon calls only async-signal-safe libc syscalls and never deadlocks on
-        // allocator or logger mutexes.
-        let pid_ns_path = CString::new(format!("/proc/{}/ns/mnt", pid))?;
-        let (init_root_mounts, unmount_targets) = if namespace_type == MountNamespace::Clean {
-            // Capture PID 1's root-mount snapshot BEFORE inspecting `pid` so any mount
-            // arriving mid-setup is absent from `init_root_mounts` and triggers a Clean
-            // refresh on the next lookup.
-            let (init_sigs, init_loop_sources) = match read_mount_entries(1) {
-                Ok(entries) => extract_init_root_snapshot(&entries),
-                Err(e) => {
-                    warn!(
-                        "Failed to read /proc/1/mountinfo while caching Clean namespace: {}",
-                        e
-                    );
-                    (Vec::new(), Vec::new())
-                }
-            };
-            let pid_entries = read_mount_entries(pid)?;
-            let targets = collect_unmount_targets_from_entries(&pid_entries, &init_loop_sources);
-            (init_sigs, targets)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let mut sv = [-1 as RawFd; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
+            bail!("socketpair for nsdaemon failed: {}", Error::last_os_error());
+        }
+        let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        set_cloexec(parent_sock.as_raw_fd());
 
-        // Create a pipe for synchronization between parent and child.
-        let (pipe_reader, pipe_writer) = rustix::pipe::pipe()?;
-        let reader_fd = pipe_reader.as_raw_fd();
-        let writer_fd = pipe_writer.as_raw_fd();
+        // Prepare every heap allocation BEFORE fork() so the child in a multi-threaded
+        // daemon calls only async-signal-safe libc syscalls before execv().
+        let pid_ns_path = CString::new(format!("/proc/{}/ns/mnt", pid))?;
+        let exe_cstr = CString::new(self.self_exe.to_string_lossy().as_bytes())?;
+        let argv0 = CString::new("nsdaemon")?;
+        let arg_subcmd = CString::new("nsdaemon")?;
+        let arg_fd = CString::new(child_sock.as_raw_fd().to_string())?;
+        let argv_ptrs: [*const libc::c_char; 4] = [
+            argv0.as_ptr(),
+            arg_subcmd.as_ptr(),
+            arg_fd.as_ptr(),
+            std::ptr::null(),
+        ];
 
         match unsafe { libc::fork() } {
             0 => {
                 // --- Child Process (async-signal-safe syscalls only) ---
                 unsafe {
-                    libc::close(reader_fd);
-
+                    libc::close(parent_sock.as_raw_fd());
                     let ns_fd =
                         libc::open(pid_ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
                     if ns_fd < 0 {
@@ -821,131 +779,105 @@ impl MountNamespaceManager {
                     }
                     libc::close(ns_fd);
 
-                    // Clone a private mount namespace with slave propagation for both `Root`
-                    // and `Clean`:
-                    // - `Root`: isolates the pre-unmount snapshot from `zygote` (which shares
-                    //   `system_server`'s namespace and subsequently detaches root mounts),
-                    //   while still receiving downstream mounts from `init` (e.g. vold).
-                    // - `Clean`: prevents `umount2()` below from propagating back out to
-                    //   `init` / `zygote` on older devices where `/` or `/sbin` is `MS_SHARED`.
                     if libc::unshare(libc::CLONE_NEWNS) != 0 {
                         libc::_exit(3);
                     }
-                    let slave_ret = libc::mount(
+                    if libc::mount(
                         std::ptr::null(),
                         c"/".as_ptr(),
                         std::ptr::null(),
                         libc::MS_SLAVE | libc::MS_REC,
                         std::ptr::null(),
-                    );
-                    if namespace_type == MountNamespace::Clean && !unmount_targets.is_empty() {
-                        if slave_ret != 0 {
-                            libc::_exit(4);
-                        }
-                        for target in &unmount_targets {
-                            let _ = libc::umount2(target.as_ptr(), libc::MNT_DETACH);
-                        }
+                    ) != 0
+                    {
+                        libc::_exit(4);
                     }
 
-                    // Signal to the parent that setup is complete.
-                    let _ = child_write_byte(writer_fd, 0);
-                    libc::close(writer_fd);
-
-                    // Wait indefinitely until parent kills us after opening /proc/<child>/ns/mnt.
-                    loop {
-                        libc::pause();
-                    }
+                    libc::execv(exe_cstr.as_ptr(), argv_ptrs.as_ptr());
+                    libc::_exit(127);
                 }
             }
             child_pid if child_pid > 0 => {
                 // --- Parent Process ---
-                let _reap_guard = ChildReapGuard(child_pid);
-                drop(pipe_writer);
+                let reap_guard = ChildReapGuard(child_pid);
+                drop(child_sock);
 
-                poll_fd(
-                    pipe_reader.as_raw_fd(),
-                    libc::POLLIN,
+                let mut status = [0u8; 1];
+                read_exact_with_timeout(
+                    parent_sock.as_raw_fd(),
+                    &mut status,
                     HELPER_POLL_TIMEOUT_MS,
-                    "mount-ns helper pipe",
+                    "nsdaemon status",
                 )?;
+                if status[0] != 1 {
+                    bail!("nsdaemon {} reported failure status {}", child_pid, status[0]);
+                }
 
-                let mut buf: [u8; 1] = [0];
-                if rustix::io::read(&pipe_reader, &mut buf)? == 0 {
+                let mut len_bytes = [0u8; 4];
+                read_exact_with_timeout(
+                    parent_sock.as_raw_fd(),
+                    &mut len_bytes,
+                    HELPER_POLL_TIMEOUT_MS,
+                    "nsdaemon mounts len",
+                )?;
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                if len > MAX_CLEAN_MOUNTS_BYTES {
                     bail!(
-                        "child {} exited before setting up the mount namespace",
-                        child_pid
+                        "nsdaemon mounts snapshot too large ({} > {})",
+                        len,
+                        MAX_CLEAN_MOUNTS_BYTES
                     );
                 }
-                trace!("Child {} finished setting up mount namespace.", child_pid);
+                let mut clean_mounts = vec![0u8; len];
+                if len > 0 {
+                    read_exact_with_timeout(
+                        parent_sock.as_raw_fd(),
+                        &mut clean_mounts,
+                        HELPER_POLL_TIMEOUT_MS,
+                        "nsdaemon mounts data",
+                    )?;
+                }
 
-                let ns_path = format!("/proc/{}/ns/mnt", child_pid);
-                let ns_file = fs::File::open(&ns_path)?;
-                let ns_arc = Arc::new(OwnedFd::from(ns_file));
+                let ns_file = fs::File::open(format!("/proc/{}/ns/mnt", child_pid))?;
+                let ns_fd = Arc::new(OwnedFd::from(ns_file));
 
-                let raw_fd = ns_arc.as_raw_fd();
                 if self.generation.load(Ordering::Acquire) != generation {
-                    bail!(
-                        "MountNamespaceManager was reset while caching {:?}",
-                        namespace_type
-                    );
+                    bail!("MountNamespaceManager was reset while starting nsdaemon");
                 }
 
-                match namespace_type {
-                    MountNamespace::Clean => {
-                        let mut guard = self
-                            .clean_mnt_ns
-                            .write()
-                            .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-                        if self.generation.load(Ordering::Acquire) != generation {
-                            bail!("MountNamespaceManager was reset while caching Clean");
-                        }
-                        *guard = Some(CleanNamespace {
-                            fd: Arc::clone(&ns_arc),
-                            init_root_mounts,
-                        });
-                    }
-                    MountNamespace::Root => {
-                        let mut guard = self
-                            .root_mnt_ns_fd
-                            .write()
-                            .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-                        if self.generation.load(Ordering::Acquire) != generation {
-                            bail!("MountNamespaceManager was reset while caching Root");
-                        }
-                        *guard = Some(Arc::clone(&ns_arc));
-                    }
+                let ret_mounts = clean_mounts.clone();
+                let mut guard = self
+                    .clean_daemon
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
+                if self.generation.load(Ordering::Acquire) != generation {
+                    bail!("MountNamespaceManager was reset while starting nsdaemon");
                 }
+                *guard = Some(CleanDaemon {
+                    ns_fd,
+                    ctrl_sock: parent_sock,
+                    _reap_guard: reap_guard,
+                    clean_mounts,
+                });
 
-                trace!("{:?} namespace cached as FD {}", namespace_type, raw_fd);
-                Ok(ns_arc)
+                trace!(
+                    "Clean namespace maintained by nsdaemon pid {} ({} bytes clean mounts)",
+                    child_pid,
+                    ret_mounts.len()
+                );
+                Ok(ret_mounts)
             }
             _ => bail!(Error::last_os_error()),
         }
     }
 
-    fn get_cached_raw(&self, namespace_type: MountNamespace) -> Result<Option<Arc<OwnedFd>>> {
-        match namespace_type {
-            MountNamespace::Clean => {
-                let guard = self
-                    .clean_mnt_ns
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-                Ok(guard.as_ref().map(|state| Arc::clone(&state.fd)))
-            }
-            MountNamespace::Root => {
-                let guard = self
-                    .root_mnt_ns_fd
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-                Ok(guard.as_ref().map(Arc::clone))
-            }
+    /// Stops `nsdaemon` and drops the cached `Clean` mount namespace FD (e.g. on zygote restart).
+    pub fn reset(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.clean_daemon.write() {
+            *guard = None;
         }
-    }
-}
-
-impl Default for MountNamespaceManager {
-    fn default() -> Self {
-        Self::new()
+        debug!("MountNamespaceManager: reset Clean namespace and stopped nsdaemon");
     }
 }
 
@@ -966,21 +898,17 @@ mod tests {
 389 92 7:38 /zygisk_lsposed/bin/dex2oat64 /apex/com.android.art/bin/dex2oat64 ro,relatime shared:88 - ext4 /dev/block/loop38 ro,seclabel
 ";
         let init_entries = parse_fixture(init_mountinfo);
-        let (sigs, init_loop_sources) = extract_init_root_snapshot(&init_entries);
+        let init_loop_sources = find_adb_loop_sources(&init_entries);
         assert_eq!(init_loop_sources, vec!["/dev/block/loop38"]);
-        assert_eq!(sigs.len(), 2);
 
-        // Clean namespace already detached /data/adb/modules, but late dex2oat64 propagated in.
         let clean_mountinfo = "\
 35 1 254:0 / / ro,relatime master:1 - erofs /dev/block/dm-0 ro,seclabel
 389 92 7:38 /zygisk_lsposed/bin/dex2oat64 /apex/com.android.art/bin/dex2oat64 ro,relatime master:88 - ext4 /dev/block/loop38 ro,seclabel
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
 
-        // Without init_loop_sources, Clean cannot identify /dev/block/loop38 once /data/adb/modules is gone.
         assert!(collect_unmount_targets_from_entries(&clean_entries, &[]).is_empty());
 
-        // With init_loop_sources from /proc/1/mountinfo, it catches the late bind mount cleanly.
         let targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources);
         assert_eq!(
             targets,
@@ -1005,12 +933,11 @@ mod tests {
 212 35 254:40 /data/adb/custom/bar /vendor/bin/bar ro,relatime shared:1 - f2fs /dev/block/dm-40 ro,seclabel
 ";
         let init_entries = parse_fixture(init_mountinfo);
-        let (sigs, init_loop_sources) = extract_init_root_snapshot(&init_entries);
+        let init_loop_sources = find_adb_loop_sources(&init_entries);
         assert_eq!(
             init_loop_sources,
             vec!["/dev/block/loop42", "/dev/block/loop43"]
         );
-        assert_eq!(sigs.len(), 6);
 
         let targets = collect_unmount_targets_from_entries(&init_entries, &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
@@ -1026,8 +953,6 @@ mod tests {
             ]
         );
 
-        // Once Clean detached all /data/adb/* mounts, init_loop_sources still identifies
-        // late bind mounts from either metamodule loop image without touching stock loop5.
         let clean_mountinfo = "\
 35 1 254:0 / / ro,relatime master:1 - erofs /dev/block/dm-0 ro,seclabel
 95 35 7:5 / /apex/com.android.art ro,relatime master:10 - erofs /dev/block/loop5 ro,seclabel
@@ -1056,7 +981,6 @@ mod tests {
         let targets = collect_unmount_targets_from_entries(&entries, &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
 
-        // Reverse mnt_id order; stock overlays (/odm/etc, /vendor/etc) excluded.
         assert_eq!(
             paths,
             vec![
@@ -1066,41 +990,6 @@ mod tests {
                 "/product/overlay",
             ]
         );
-    }
-
-    #[test]
-    fn detects_new_and_reused_root_mount_signatures() {
-        let boot_init = "\
-35 1 254:0 / / ro,relatime shared:1 - erofs /dev/block/dm-0 ro
-112 48 7:38 / /data/adb/modules rw,relatime shared:45 - ext4 /dev/block/loop38 rw
-200 35 0:50 / /system/bin/foo ro,relatime shared:1 - tmpfs KSU ro
-";
-        let (boot_sigs, _) = extract_init_root_snapshot(&parse_fixture(boot_init));
-
-        // Identical snapshot -> no refresh needed.
-        assert!(!has_new_root_mounts(&boot_sigs, &boot_sigs));
-
-        // Shrunk snapshot (a mount was detached in PID 1) -> no new mounts.
-        let shrunk_init = "\
-35 1 254:0 / / ro,relatime shared:1 - erofs /dev/block/dm-0 ro
-112 48 7:38 / /data/adb/modules rw,relatime shared:45 - ext4 /dev/block/loop38 rw
-";
-        let (shrunk_sigs, _) = extract_init_root_snapshot(&parse_fixture(shrunk_init));
-        assert!(!has_new_root_mounts(&boot_sigs, &shrunk_sigs));
-
-        // Late mount added -> refresh required.
-        let late_init = "\
-35 1 254:0 / / ro,relatime shared:1 - erofs /dev/block/dm-0 ro
-112 48 7:38 / /data/adb/modules rw,relatime shared:45 - ext4 /dev/block/loop38 rw
-200 35 0:50 / /system/bin/foo ro,relatime shared:1 - tmpfs KSU ro
-389 92 7:38 /zygisk_lsposed/bin/dex2oat64 /apex/com.android.art/bin/dex2oat64 ro,relatime shared:88 - ext4 /dev/block/loop38 ro
-";
-        let (late_sigs, _) = extract_init_root_snapshot(&parse_fixture(late_init));
-        assert!(has_new_root_mounts(&boot_sigs, &late_sigs));
-
-        // After updating stored snapshot to `shrunk_sigs`, re-mounting on the same path
-        // even with the reused mnt_id 200 triggers a refresh.
-        assert!(has_new_root_mounts(&shrunk_sigs, &boot_sigs));
     }
 
     #[test]
@@ -1148,49 +1037,45 @@ mod tests {
     }
 
     #[test]
-    fn pipe_framing_helpers_roundtrip_targets() {
-        let (r, w) = rustix::pipe::pipe().expect("pipe");
-        let payload = CString::new("/apex/com.android.art/bin/dex2oat64").unwrap();
-        let bytes = payload.as_bytes_with_nul();
+    fn subpath_and_fd_conflict_checks_respect_boundaries_and_skips() {
+        assert!(is_same_or_subpath("/product", "/product"));
+        assert!(is_same_or_subpath("/product/overlay/a.apk", "/product"));
+        assert!(!is_same_or_subpath("/product_extra/a.apk", "/product"));
+        assert!(!is_same_or_subpath("/prod", "/product"));
 
-        write_all_with_timeout(w.as_raw_fd(), &(1u32).to_le_bytes(), 1000, "test count").unwrap();
-        write_all_with_timeout(
-            w.as_raw_fd(),
-            &(bytes.len() as u32).to_le_bytes(),
-            1000,
-            "test len",
+        let mounts = vec!["/product/overlay".to_owned(), "/system/fonts".to_owned()];
+
+        assert!(fd_targets_conflict_with_mounts(
+            &[
+                "pipe:[1234]".to_owned(),
+                "/dev/null".to_owned(),
+                "/dev/binder".to_owned(),
+                "/product/overlay/foo.apk (deleted)".to_owned(),
+                "/product/overlay_other/foo.apk".to_owned(),
+            ],
+            &mounts
         )
-        .unwrap();
-        write_all_with_timeout(w.as_raw_fd(), bytes, 1000, "test path").unwrap();
-        assert!(unsafe { child_write_byte(w.as_raw_fd(), 0x5a) });
-        drop(w);
+        .is_none());
 
-        let mut count_bytes = [0u8; 4];
-        assert!(unsafe { child_read_exact(r.as_raw_fd(), &mut count_bytes) });
-        assert_eq!(u32::from_le_bytes(count_bytes), 1);
-
-        let mut len_bytes = [0u8; 4];
-        assert!(unsafe { child_read_exact(r.as_raw_fd(), &mut len_bytes) });
-        let len = u32::from_le_bytes(len_bytes) as usize;
-        assert_eq!(len, bytes.len());
-
-        let mut buf = vec![0u8; len];
-        assert!(unsafe { child_read_exact(r.as_raw_fd(), &mut buf) });
-        assert_eq!(buf.as_slice(), bytes);
-
-        let mut sig = [0u8; 1];
-        assert!(unsafe { child_read_exact(r.as_raw_fd(), &mut sig) });
-        assert_eq!(sig[0], 0x5a);
+        assert_eq!(
+            fd_targets_conflict_with_mounts(
+                &["/product/overlay/bar.apk".to_owned()],
+                &mounts
+            ),
+            Some((
+                "/product/overlay/bar.apk".to_owned(),
+                "/product/overlay".to_owned()
+            ))
+        );
     }
 
     #[test]
     fn parses_live_self_mountinfo_and_handles_empty_manager() {
-        let entries = read_mount_entries(std::process::id() as i32).expect("read self mountinfo");
+        let entries = read_self_mount_entries().expect("read self mountinfo");
         assert!(entries.iter().any(|e| e.mount_point == "/"));
 
-        let mgr = MountNamespaceManager::new();
-        assert!(mgr.get_namespace_fd(MountNamespace::Clean).is_none());
-        assert!(mgr.get_namespace_fd(MountNamespace::Root).is_none());
+        let mgr = MountNamespaceManager::new(PathBuf::from("/proc/self/exe"));
+        assert!(mgr.get_clean_namespace_fd().is_none());
         mgr.reset();
         assert_eq!(mgr.generation.load(Ordering::Acquire), 1);
     }
