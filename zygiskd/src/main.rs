@@ -104,6 +104,7 @@ fn init_android_logger(tag: &str) {
 fn select_log_tag<'a>(process_name: &'a str, subcmd: Option<&str>) -> &'a str {
     match subcmd {
         Some("monitor") => lp_select!("zygisk-monitor32", "zygisk-monitor64"),
+        Some("nsdaemon") => lp_select!("zygisk-ns32", "zygisk-ns64"),
         Some("ctl" | "status") => "zygisk-ctl",
         Some("stage") => "zygisk-stage",
         _ => process_name,
@@ -121,7 +122,7 @@ fn main() {
             let Some(dir) = args.get(2).map(String::as_str) else {
                 init_android_logger(process_name);
                 error!(
-                    "Usage: zygiskd [--workdir <path>] [monitor | stage <name> | ctl <action> | status | companion <fd> | zn-companion <lib> <fd> | version | root]"
+                    "Usage: zygiskd [--workdir <path>] [monitor | nsdaemon <fd> | stage <name> | ctl <action> | status | companion <fd> | zn-companion <lib> <fd> | version | root]"
                 );
                 std::process::exit(1);
             };
@@ -146,6 +147,20 @@ fn main() {
             let code = monitor::run_monitor(effective_workdir);
             if code != 0 {
                 std::process::exit(code);
+            }
+        }
+        Some("nsdaemon") => {
+            if let Some(fd_str) = rest.get(1) {
+                match fd_str.parse::<std::os::fd::RawFd>() {
+                    Ok(fd) if fd >= 0 => mount::run_nsdaemon(fd),
+                    _ => {
+                        error!("nsdaemon: invalid control fd '{}'", fd_str);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                error!("nsdaemon: missing control fd argument");
+                std::process::exit(1);
             }
         }
         Some("stage") => {

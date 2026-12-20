@@ -54,6 +54,9 @@ pub const MONITOR_LOCK_NAME: &str = "init_monitor.lock";
 pub const BRIDGE_LIB_NAME: &str = "libsys_bridge.so";
 /// Dynamic `zn_modules.txt` target file read by `libsys_bridge.so` (`<work_dir>/init_targets`).
 pub const INIT_TARGETS_FILE_NAME: &str = "init_targets";
+/// Cross-zygote flock filename inside the work directory (`<work_dir>/.ul`) used by
+/// `DaemonSocketAction::AcquireUnshareLock` to serialize zygote64/zygote32 init unshare.
+pub const UNSHARE_LOCK_NAME: &str = ".ul";
 
 /// Exit codes returned by `zygisk-ptrace{64,32} trace ...`.
 pub const TRACE_OK: i32 = 0;
@@ -141,8 +144,11 @@ pub enum DaemonSocketAction {
     /// Same target plan as `GetZnPlan`, but backed by regular files labeled
     /// `u:object_r:system_file:s0` under `<TMP_PATH>/zn_libs` (passed to the target
     /// as an open fd, never by path) for non-zygote services whose SELinux domain
-    /// forbids `su:memfd_file`. Must stay last to match `SocketAction` in `daemon.hpp`.
+    /// forbids `su:memfd_file`.
     GetZnFilePlan,
+    /// Acquires an exclusive cross-zygote `flock` on `<TMP_PATH>/.ul` held for the
+    /// lifetime of the connection. Must stay last to match `SocketAction` in `daemon.hpp`.
+    AcquireUnshareLock,
 }
 
 bitflags! {

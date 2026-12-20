@@ -6,8 +6,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mntent.h>
+#include <sched.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/syscall.h>
@@ -15,6 +16,8 @@
 
 #include <lsplt.hpp>
 #include <algorithm>
+#include <array>
+#include <memory>
 #include <string_view>
 
 #include "daemon.hpp"
@@ -22,6 +25,7 @@
 #include "files.hpp"
 #include "logging.hpp"
 #include "module_loader.hpp"
+#include "obfuscated_string.hpp"
 #include "solist.hpp"
 #include "misc.hpp"
 #include "zygisk.hpp"
@@ -124,7 +128,7 @@ void ZygiskModule::setOption(zygisk::Option opt) {
     if (g_ctx == nullptr) return;
     switch (opt) {
     case zygisk::FORCE_DENYLIST_UNMOUNT:
-        g_ctx->flags |= DO_REVERT_UNMOUNT;
+        g_ctx->flags |= DO_FORCE_UNMOUNT;
         break;
     case zygisk::DLCLOSE_MODULE_LIBRARY:
         unload = true;
@@ -335,7 +339,7 @@ void ZygiskContext::sanitize_fds() {
 }
 
 bool ZygiskContext::exempt_fd(int fd) {
-    if ((flags & POST_SPECIALIZE) || (flags & SKIP_CLOSE_LOG_PIPE)) return true;
+    if (has_flag(POST_SPECIALIZE | SKIP_CLOSE_LOG_PIPE)) return true;
     if (!can_exempt_fd()) return false;
     exempted_fds.push_back(fd);
     LOGV("exempt fd %d", fd);
@@ -343,7 +347,7 @@ bool ZygiskContext::exempt_fd(int fd) {
 }
 
 bool ZygiskContext::can_exempt_fd() const {
-    return (flags & APP_FORK_AND_SPECIALIZE) && args.app->fds_to_ignore;
+    return has_flag(APP_FORK_AND_SPECIALIZE) && args.app->fds_to_ignore;
 }
 
 static int sigmask(int how, int signum) {
@@ -420,7 +424,7 @@ void ZygiskContext::run_modules_pre() {
     for (size_t i = 0; i < size; i++) {
         auto &m = ms[i];
         bool via_system = false;
-        void *handle = modloader::Dlopen(m.memfd, kZygiskModuleMemfdName, &via_system);
+        void *handle = modloader::Dlopen(m.memfd.get(), kZygiskModuleMemfdName, &via_system);
         if (!handle) continue;
         void *entry = modloader::Dlsym(handle, "zygisk_module_entry");
         if (!entry) {
@@ -447,9 +451,9 @@ void ZygiskContext::run_modules_pre() {
             it = modules.erase(it);
             continue;
         }
-        if (flags & APP_SPECIALIZE) {
+        if (has_flag(APP_SPECIALIZE)) {
             it->preAppSpecialize(args.app);
-        } else if (flags & SERVER_FORK_AND_SPECIALIZE) {
+        } else if (has_flag(SERVER_FORK_AND_SPECIALIZE)) {
             it->preServerSpecialize(args.server);
         }
         ++it;
@@ -461,9 +465,9 @@ void ZygiskContext::run_modules_post() {
 
     size_t modules_unloaded = 0;
     for (const auto &m : modules) {
-        if (flags & APP_SPECIALIZE) {
+        if (has_flag(APP_SPECIALIZE)) {
             m.postAppSpecialize(args.app);
-        } else if (flags & SERVER_FORK_AND_SPECIALIZE) {
+        } else if (has_flag(SERVER_FORK_AND_SPECIALIZE)) {
             m.postServerSpecialize(args.server);
         }
     }
@@ -498,79 +502,23 @@ void ZygiskContext::run_modules_post() {
         }
         if (g_hook != nullptr) {
             g_hook->should_spoof_maps =
-                (flags & APP_SPECIALIZE) && (modules.size() - modules_unloaded) > 0;
+                has_flag(APP_SPECIALIZE) && (modules.size() - modules_unloaded) > 0;
         }
     }
-}
-
-static bool is_same_or_subpath(std::string_view path, std::string_view root) {
-    return path == root ||
-           (path.size() > root.size() && path.rfind(root, 0) == 0 && path[root.size()] == '/');
-}
-
-// Unlike leaf app processes, child zygotes (webview_zygote, app_zygote) run
-// ForkCommon() -> FileDescriptorTable::ReopenOrDetach() again on every future fork.
-// If switching the child zygote into Clean would detach a mount backing an open FD
-// inherited from zygote, every forked child aborts with ENOENT.
-static bool child_zygote_has_conflicting_fd(uint32_t info_flags, const char *process) {
-    constexpr uint32_t kKnownRoots =
-        PROCESS_ROOT_IS_MAGISK | PROCESS_ROOT_IS_KSU | PROCESS_ROOT_IS_APATCH;
-    if ((info_flags & kKnownRoots) == 0) return false;
-
-    // Read per-thread mountinfo (/proc/self/task/<tid>/mountinfo) so we do not
-    // instantiate the tgid-level /proc/self/mountinfo inode (matches
-    // clean_module_mount_traces()).
-    char proc_target[64];
-    snprintf(proc_target, sizeof(proc_target), "self/task/%ld", static_cast<long>(gettid()));
-    auto traces = check_zygote_traces(info_flags, 0, proc_target);
-    if (traces.empty()) return false;
-
-    int fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd_dir < 0) return false;
-
-    bool conflict = false;
-    char buf[4096];
-    char target[PATH_MAX];
-    int nread;
-    while (!conflict && (nread = syscall(__NR_getdents64, fd_dir, buf, sizeof(buf))) > 0) {
-        for (int bpos = 0; bpos < nread;) {
-            auto d = reinterpret_cast<struct linux_dirent64 *>(buf + bpos);
-            bpos += d->d_reclen;
-            if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
-            int fd = fast_atoi(d->d_name);
-            if (fd == fd_dir) continue;
-            ssize_t len = readlinkat(fd_dir, d->d_name, target, sizeof(target) - 1);
-            if (len <= 0 || len >= static_cast<ssize_t>(sizeof(target) - 1)) continue;
-            target[len] = '\0';
-            std::string_view fd_path(target, static_cast<size_t>(len));
-            if (fd_path[0] != '/') continue;
-            if (is_same_or_subpath(fd_path, "/dev")) continue;
-            if (fd_path.ends_with(" (deleted)")) continue;
-            for (const auto &trace : traces) {
-                if (is_same_or_subpath(fd_path, trace.target)) {
-                    LOGW("skip Clean unmount for child zygote [%s]: fd %d (%s) resides under %s",
-                         process ? process : "unknown", fd, target, trace.target.c_str());
-                    conflict = true;
-                    break;
-                }
-            }
-        }
-    }
-    close(fd_dir);
-    return conflict;
 }
 
 void ZygiskContext::app_specialize_pre() {
+    constexpr uid_t kAidUserOffset = 100000;
+    constexpr uid_t kAidWebviewZygote = 1053;
+
     uid_t uid = args.app->uid;
-    const uid_t app_id = uid % 100000;
-    bool is_isolated_aid =
-        (app_id >= AID_ISOLATED_START && app_id <= AID_ISOLATED_END) ||
-        (app_id >= 90000 && app_id < AID_ISOLATED_START);
+    const uid_t app_id = uid % kAidUserOffset;
+    const bool is_isolated_aid =
+        (app_id >= AID_ISOLATED_START && app_id <= AID_ISOLATED_END);
     if (is_isolated_aid && args.app->app_data_dir) {
-        const char *data_dir = nullptr;
-        data_dir = env->GetStringUTFChars(args.app->app_data_dir, nullptr);
+        const char *data_dir = env->GetStringUTFChars(args.app->app_data_dir, nullptr);
         if (data_dir != nullptr) {
-            struct stat st;
+            struct stat st{};
             if (stat(data_dir, &st) != -1) {
                 // Correct uid for isolated services / app-zygotes
                 uid = st.st_uid;
@@ -580,10 +528,9 @@ void ZygiskContext::app_specialize_pre() {
         }
     }
 
-    bool skip_zygiskd = false;
     if (is_isolated_aid && uid == static_cast<uid_t>(args.app->uid)) {
-        UniqueFd fd = zygiskd::Connect(1);
-        if (fd == -1) {
+        UniqueFd fd{zygiskd::Connect(1)};
+        if (!fd) {
             skip_zygiskd = true;
         }
     }
@@ -602,37 +549,37 @@ void ZygiskContext::app_specialize_pre() {
     // process. The app-zygote's sandboxed children inherit its namespace directly, so
     // routing it down the revert-unmount path is what keeps the mount view uniform
     // across all isolated processes.
-    if (process != nullptr && strcmp(process, "webview_zygote") == 0) {
+    const bool is_webview_zygote =
+        (process != nullptr && strcmp(process, "webview_zygote") == 0) ||
+        static_cast<uid_t>(args.app->uid) == kAidWebviewZygote;
+    if (is_webview_zygote) {
         flags |= DO_REVERT_UNMOUNT;
+    }
+
+    const bool is_child_zygote =
+        is_webview_zygote ||
+        (args.app->is_child_zygote != nullptr && *args.app->is_child_zygote);
+    if (is_child_zygote) {
+        flags |= IS_CHILD_ZYGOTE;
     }
 
     // Plain isolated processes (99000..99999) have no app_data_dir to resolve back to
     // their owning app's UID, so Magisk, APatch, and exclude_apps cannot match them by
     // UID. Route unresolved isolated processes down the revert-unmount path so they stay
-    // aligned with webview_zygote and never get switched into the Root mount namespace.
+    // aligned with webview_zygote and always switch into the Clean mount namespace.
     if (is_isolated_aid && uid == static_cast<uid_t>(args.app->uid)) {
         flags |= DO_REVERT_UNMOUNT;
     }
 
     // User apps picked in the WebUI never load any module. The daemon only ever sets this
     // flag for regular app uids, so system_server and system apps are not affected.
-    bool excluded = (info_flags & PROCESS_EXCLUDED) == PROCESS_EXCLUDED;
+    const bool excluded = (info_flags & PROCESS_EXCLUDED) == PROCESS_EXCLUDED;
     if (excluded) {
         LOGV("[%s] is on the exclusion list, skip loading modules", process);
     }
 
     flags |= APP_SPECIALIZE;
     if (!skip_zygiskd && !excluded) run_modules_pre();
-
-    // Check after run_modules_pre() so modules setting FORCE_DENYLIST_UNMOUNT cannot
-    // re-enable Clean unmount for a child zygote whose open FDs would ENOENT on fork.
-    const bool is_child_zygote =
-        (process != nullptr && strcmp(process, "webview_zygote") == 0) ||
-        (args.app->is_child_zygote != nullptr && *args.app->is_child_zygote);
-    if (is_child_zygote && (flags & DO_REVERT_UNMOUNT) &&
-        child_zygote_has_conflicting_fd(info_flags, process)) {
-        flags &= ~DO_REVERT_UNMOUNT;
-    }
 }
 
 void ZygiskContext::app_specialize_post() {
@@ -656,18 +603,26 @@ void ZygiskContext::server_specialize_post() { run_modules_post(); }
 
 // -----------------------------------------------------------------
 
+static void scrub_bionic_mntbuf(std::string_view clean_mounts);
+
 void ZygiskContext::nativeSpecializeAppProcess_pre() {
     child_process = true;
     process = env->GetStringUTFChars(args.app->nice_name, nullptr);
     LOGV("pre specialize [%s]", process);
-    g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
+    if (g_hook != nullptr) {
+        g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
+    }
     zn::initHookEngine();
-    if (!g_hook->mount_ns_cached) {
+    if (g_hook != nullptr && !g_hook->mount_ns_cached) {
         // Cache from parent zygote rather than self so zygiskd never reads this
         // app process's /proc/<pid>/mountinfo (which would advance its inode ctime).
-        pid_t ppid = getppid();
-        if (ppid > 1 && zygiskd::CacheMountNamespace(ppid)) {
-            g_hook->mount_ns_cached = true;
+        const pid_t ppid = getppid();
+        if (ppid > 1) {
+            if (auto clean_mounts = zygiskd::CacheMountNamespace(ppid)) {
+                ScopedWipe wipe_mounts(*clean_mounts);
+                g_hook->mount_ns_cached = true;
+                scrub_bionic_mntbuf(*clean_mounts);
+            }
         }
     }
     // App specialize does not check FD
@@ -683,31 +638,33 @@ void ZygiskContext::nativeSpecializeAppProcess_post() {
 
 void ZygiskContext::nativeForkSystemServer_pre() {
     LOGV("pre forkSystemServer");
-    g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
+    if (g_hook != nullptr) {
+        g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
+    }
     flags |= SERVER_FORK_AND_SPECIALIZE;
 
-    for (auto &map : g_hook->cached_map_infos) {
-        if (map.dev == 0 && map.inode == 0 && map.offset == 0 && map.is_private &&
-            map.path == "[anon:stack_and_tls:main]") {
-            if ((map.perms & PROT_READ) == 0) {
-                LOGV("Skipping non-readable stack map at %p", reinterpret_cast<void *>(map.start));
-                continue;
+    if (g_hook != nullptr) {
+        for (auto &map : g_hook->cached_map_infos) {
+            if (map.dev == 0 && map.inode == 0 && map.offset == 0 && map.is_private &&
+                map.path == "[anon:stack_and_tls:main]") {
+                if ((map.perms & PROT_READ) == 0) {
+                    LOGV("Skipping non-readable stack map at %p", reinterpret_cast<void *>(map.start));
+                    continue;
+                }
+                auto search_from = reinterpret_cast<char *>(map.start);
+                auto search_to = reinterpret_cast<char *>(map.end);
+                spoof_zygote_fossil(search_from, search_to, "ref_profiles");
+                break;
             }
-            auto search_from = reinterpret_cast<char *>(map.start);
-            auto search_to = reinterpret_cast<char *>(map.end);
-            spoof_zygote_fossil(search_from, search_to, "ref_profiles");
-            break;
         }
-    }
 
-    if (!g_hook->mount_ns_cached && zygiskd::CacheMountNamespace(getpid())) {
-        g_hook->mount_ns_cached = true;
+        static_cast<void>(g_hook->cache_clean_mount_namespace());
     }
 
     fork_pre();
     if (is_child()) {
-        if (!g_hook->mount_ns_cached) {
-            zygiskd::CacheMountNamespace(getpid());
+        if (g_hook != nullptr && !g_hook->mount_ns_cached) {
+            static_cast<void>(g_hook->cache_clean_mount_namespace());
         }
         server_specialize_pre();
     }
@@ -723,133 +680,89 @@ void ZygiskContext::nativeForkSystemServer_post() {
     fork_post();
 }
 
-bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_flags) {
-    if (traces.empty()) {
-        LOGV("abort unmounting zygote with an empty trace list");
-        return true;
-    }
+namespace {
+struct EndMntEntDeleter {
+    void operator()(FILE *fp) const noexcept { endmntent(fp); }
+};
+}  // namespace
 
-    // On older Android releases without a separate runtime mount namespace, zygote runs
-    // directly inside init's mount namespace (or holds non-slave MS_SHARED mounts).
-    // Unmounting there would strip root binaries globally; fall back to per-app Clean setns.
-    struct stat self_ns{}, init_ns{};
-    if (stat("/proc/self/ns/mnt", &self_ns) != 0) {
-        if (errno == ENOENT) {
-            LOGV("abort unmounting zygote: /proc/self/ns/mnt unavailable");
-            return true;
+static void scrub_bionic_mntbuf(std::string_view clean_mounts) {
+    // Bionic's getmntent() stores its 1024-byte line buffer (mntent_strings[BUFSIZ]) in
+    // per-thread bionic_tls, which fork() copies from zygote's main thread into every child.
+    // Lead with a 1023-byte comment line ('#' + 1021 spaces + '\n') so the very first
+    // fgets(..., 1024, fp) overwrites every byte of that buffer before parsing clean entries.
+    constexpr size_t kBionicMntBufSize = 1024;
+    static_assert(kBionicMntBufSize == BUFSIZ);
+    constexpr size_t kCommentPaddingLen = kBionicMntBufSize - 3;
+
+    std::string buf;
+    buf.reserve(kBionicMntBufSize + clean_mounts.size());
+    buf.push_back('#');
+    buf.append(kCommentPaddingLen, ' ');
+    buf.push_back('\n');
+    buf.append(clean_mounts);
+    ScopedWipe wipe_buf(buf);
+
+    using MntFilePtr = std::unique_ptr<FILE, EndMntEntDeleter>;
+    if (MntFilePtr fp{fmemopen(buf.data(), buf.size(), "r")}; fp) {
+        while (getmntent(fp.get()) != nullptr) {
         }
-    } else if (stat("/proc/1/ns/mnt", &init_ns) == 0 &&
-               self_ns.st_dev == init_ns.st_dev && self_ns.st_ino == init_ns.st_ino) {
-        LOGV("abort unmounting zygote: shares mount namespace with init");
-        return true;
     }
+}
 
-    // mountinfo optional fields are whitespace-separated tokens. Any token starting with
-    // "shared:" marks a peer-group member, even for slave-and-shared mounts that also
-    // carry master:N. Those mounts can propagate a detach sideways to already-forked
-    // siblings, so abort direct zygote unmount and fall back to per-app Clean setns.
-    bool has_shared_propagation = false;
-    for (const auto &trace : traces) {
-        std::string_view opts(trace.vfs_options);
-        while (!opts.empty()) {
-            const size_t end = opts.find_first_of(" \t");
-            const std::string_view token = opts.substr(0, end);
-            if (token.rfind("shared:", 0) == 0) {
-                has_shared_propagation = true;
-                break;
-            }
-            if (end == std::string_view::npos) break;
-            opts.remove_prefix(end + 1);
-            const size_t next = opts.find_first_not_of(" \t");
-            if (next == std::string_view::npos) break;
-            opts.remove_prefix(next);
+HookContext::ScopedZygoteMountInit::ScopedZygoteMountInit(HookContext *hook) noexcept
+    : hook_(hook) {
+    if (hook_ != nullptr) {
+        ++hook_->zygote_mount_init_depth;
+    }
+}
+
+HookContext::ScopedZygoteMountInit::~ScopedZygoteMountInit() {
+    if (hook_ != nullptr && hook_->zygote_mount_init_depth > 0) {
+        --hook_->zygote_mount_init_depth;
+        if (hook_->zygote_mount_init_depth == 0) {
+            static_cast<void>(hook_->cache_clean_mount_namespace());
+            hook_->release_unshare_lock();
         }
-        if (has_shared_propagation) break;
     }
-    if (has_shared_propagation) {
-        LOGV("abort unmounting zygote: trace mount has MS_SHARED propagation");
-        return true;
-    }
+}
 
-    // Font overlay modules may mount files that the framework needs during early boot.
-    // Detaching them from zygote can cause crashes; fall back to per-process setns instead.
-    bool has_font_overlay = std::any_of(traces.begin(), traces.end(), [](const mount_info &trace) {
-        return trace.target.find("/font") != std::string::npos;
-    });
-    if (has_font_overlay) {
-        LOGV("abort unmounting zygote: font overlay detected");
-        return true;
-    }
+HookContext::ScopedZygoteMountInit HookContext::enter_zygote_mount_init() noexcept {
+    return ScopedZygoteMountInit(this);
+}
 
-    // Protect /product (except /product/bin) and resource overlays from direct zygote
-    // unmount regardless of root implementation: Magic Mount / HybridMount can mount
-    // /product/overlay or OEM resource partitions under KSU/APatch just like Magisk,
-    // and detaching them from zygote makes forked children hit ENOENT when reopening
-    // inherited APKs/overlays. Fall back to per-app Clean setns instead.
-    // Keep the caller's signature stable; root identity is already filtered in
-    // check_zygote_traces().
-    (void) info_flags;
-    static constexpr std::string_view protected_overlay_roots[] = {
-        "/system/overlay", "/system_ext/overlay", "/vendor/overlay",
-        "/odm/overlay", "/my_product",
-    };
-    bool has_resource_overlay = false;
-    for (const auto &trace : traces) {
-        std::string_view target(trace.target);
-        // /product/bin holds system binaries; keep that legacy exception with a real
-        // path boundary so /product/binary is not treated as /product/bin.
-        if (is_same_or_subpath(target, "/product") && !is_same_or_subpath(target, "/product/bin")) {
-            has_resource_overlay = true;
-            break;
-        }
-        for (std::string_view root : protected_overlay_roots) {
-            if (is_same_or_subpath(target, root)) {
-                has_resource_overlay = true;
-                break;
-            }
-        }
-        if (has_resource_overlay) break;
+void HookContext::acquire_unshare_lock() {
+    if (unshare_lock_fd) return;
+    unshare_lock_fd = zygiskd::AcquireUnshareLock();
+    if (!unshare_lock_fd) {
+        LOGW("failed to acquire cross-zygote unshare lock; proceeding without serialization");
     }
-    if (has_resource_overlay) {
-        LOGV("abort unmounting zygote: resource overlay detected");
-        return true;
-    }
+}
 
-    return false;
+void HookContext::release_unshare_lock() { unshare_lock_fd.reset(); }
+
+bool HookContext::cache_clean_mount_namespace() {
+    if (mount_ns_cached) return true;
+    auto clean_mounts = zygiskd::CacheMountNamespace(getpid());
+    if (!clean_mounts) {
+        return false;
+    }
+    ScopedWipe wipe_mounts(*clean_mounts);
+    mount_ns_cached = true;
+    scrub_bionic_mntbuf(*clean_mounts);
+    return true;
 }
 
 void ZygiskContext::nativeForkAndSpecialize_pre() {
     process = env->GetStringUTFChars(args.app->nice_name, nullptr);
     LOGV("pre forkAndSpecialize [%s]", process);
-    g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
+    if (g_hook != nullptr) {
+        g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
+    }
     flags |= APP_FORK_AND_SPECIALIZE;
 
-    if (!g_hook->mount_ns_cached && zygiskd::CacheMountNamespace(getpid())) {
-        g_hook->mount_ns_cached = true;
-    }
-
-    if (g_hook->zygote_unmounted_times < 5 && g_hook->zygote_traces.size() == 0) {
-        info_flags = zygiskd::GetProcessFlags(args.app->uid);
-
-        g_hook->zygote_traces = check_zygote_traces(info_flags, g_hook->zygote_unmounted_times);
-
-        if (!abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
-            auto removal_predicate = [](const mount_info &trace) {
-                LOGV("unmounting %s (mnt_id: %u)", trace.target.c_str(), trace.id);
-                if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {
-                    return true;  // Success: Mark for removal.
-                } else {
-                    LOGE("failed to unmount %s: %s", trace.target.c_str(), strerror(errno));
-                    return false;  // Failure: Keep this trace in the vector.
-                }
-            };
-
-            auto new_end = std::remove_if(g_hook->zygote_traces.begin(),
-                                          g_hook->zygote_traces.end(), removal_predicate);
-
-            g_hook->zygote_traces.erase(new_end, g_hook->zygote_traces.end());
-            g_hook->zygote_unmounted_times += 1;
-        }
+    if (g_hook != nullptr) {
+        static_cast<void>(g_hook->cache_clean_mount_namespace());
     }
 
     fork_pre();
@@ -871,64 +784,21 @@ void ZygiskContext::nativeForkAndSpecialize_post() {
 
 // -----------------------------------------------------------------
 
-bool ZygiskContext::update_mount_namespace(zygiskd::MountNamespace namespace_type) {
-    const char *type_str = (namespace_type == zygiskd::MountNamespace::Clean ? "Clean" : "Root");
-    LOGV("updating mount namespace to type %s", type_str);
+bool ZygiskContext::switch_to_clean_mount_namespace(bool is_child_zygote) {
+    LOGV("switching to Clean mount namespace (is_child_zygote=%d)", is_child_zygote ? 1 : 0);
 
-    int ns_fd = zygiskd::UpdateMountNamespace(namespace_type);
-
-    // Check for failure (Not cached or error)
-    if (ns_fd < 0) {
-        LOGW("mount namespace [%s] not available/cached", type_str);
+    UniqueFd ns_fd = zygiskd::GetCleanMountNamespace(is_child_zygote);
+    if (!ns_fd) {
+        LOGW("Clean mount namespace unavailable or skipped (is_child_zygote=%d)",
+             is_child_zygote ? 1 : 0);
         return false;
     }
 
-    // Apply the namespace
-    // setns works directly with the FD received from the socket.
-    int ret = setns(ns_fd, CLONE_NEWNS);
-    if (ret != 0) {
-        PLOGE("setns failed for type %s", type_str);
-        close(ns_fd);
+    if (setns(ns_fd.get(), CLONE_NEWNS) != 0) {
+        PLOGE("setns for Clean mount namespace");
         return false;
     }
 
-    close(ns_fd);
     return true;
-}
-
-bool ZygiskContext::clean_module_mount_traces() {
-    if (g_ctx == nullptr) return false;
-    constexpr uint32_t kKnownRoots =
-        PROCESS_ROOT_IS_MAGISK | PROCESS_ROOT_IS_KSU | PROCESS_ROOT_IS_APATCH;
-    if ((g_ctx->info_flags & kKnownRoots) == 0) {
-        // Without a root implementation there is no way to tell module mounts from system ones.
-        return false;
-    }
-    // Read the per-thread mountinfo entry (/proc/self/task/<tid>/mountinfo) rather than
-    // /proc/self/mountinfo so this emergency fallback never instantiates the tgid-level
-    // procfs inode (leaving /proc/self/mountinfo's ctime untouched, while remaining
-    // compatible with pre-3.17 kernels that lack /proc/thread-self).
-    char proc_target[64];
-    snprintf(proc_target, sizeof(proc_target), "self/task/%ld", static_cast<long>(gettid()));
-    // `unshare(CLONE_NEWNS)` clones the mount table while preserving `MS_SHARED` peer groups,
-    // and Android only applies `MS_SLAVE | MS_REC` after `unshare()` returns. Break shared
-    // propagation first so `umount2(MNT_DETACH)` stays strictly private to this child.
-    auto traces = check_zygote_traces(g_ctx->info_flags, 0, proc_target);
-    if (traces.empty()) return false;
-    if (mount(nullptr, "/", nullptr, MS_SLAVE | MS_REC, nullptr) != 0) {
-        PLOGE("clean_module_mount_traces: mount(/, MS_SLAVE|MS_REC) failed; aborting unmount");
-        return false;
-    }
-    size_t removed = 0;
-    for (const auto &trace : traces) {
-        LOGV("unmounting inherited module mount %s (mnt_id: %u)", trace.target.c_str(), trace.id);
-        if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {
-            ++removed;
-        } else {
-            LOGE("failed to unmount inherited mount %s: %s", trace.target.c_str(), strerror(errno));
-        }
-    }
-    LOGV("removed %zu/%zu inherited module mount(s)", removed, traces.size());
-    return removed > 0;
 }
 

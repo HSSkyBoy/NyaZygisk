@@ -84,9 +84,8 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         // A zygote caught at its entry point runs these itself on the way up. One that
         // was already running is past that point, so drive them here.
         if (!trigger_zygote_hooks()) return 0;
-        if (g_hook != nullptr && !g_hook->mount_ns_cached &&
-            zygiskd::CacheMountNamespace(getpid())) {
-            g_hook->mount_ns_cached = true;
+        if (g_hook != nullptr) {
+            static_cast<void>(g_hook->cache_clean_mount_namespace());
         }
         return 1;
     default:

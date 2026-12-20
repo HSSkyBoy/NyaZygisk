@@ -11,7 +11,7 @@
 
 use crate::constants::{self, DaemonSocketAction, ProcessFlags, ZKSU_VERSION};
 use crate::exclude;
-use crate::mount::{MountNamespace, MountNamespaceManager};
+use crate::mount::{self, MountNamespaceManager};
 use crate::utils::{self, UnixStreamExt};
 use crate::{lp_select, root_impl};
 use anyhow::{Context as AnyhowContext, Result, bail};
@@ -21,7 +21,7 @@ use passfd::FdPassingExt;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::{Error, ErrorKind, Write};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -31,11 +31,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering, fence},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
         mpsc, Arc, Mutex, OnceLock, RwLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const AID_SYSTEM: u32 = 1000;
@@ -43,7 +43,12 @@ const WORKER_POOL_SIZE: usize = 32;
 const WORKER_STACK_SIZE: usize = 512 * 1024;
 const WORKER_QUEUE_CAPACITY: usize = 128;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const CACHE_MOUNT_NS_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPANION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_UNSHARE_LOCK_WAITERS: usize = 4;
+const UNSHARE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const UNSHARE_LOCK_HOLD_TIMEOUT: Duration = Duration::from_secs(12);
+const UNSHARE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const ZYGISK_MODULE_MEMFD_NAME: &str = "runtime-ext";
 const ZN_MODULE_MEMFD_NAME: &str = "native-ext";
 const SHM_MEMFD_NAME: &str = "gfxstats-cache";
@@ -138,6 +143,35 @@ static DAEMON_SOCKET_NAME: OnceLock<String> = OnceLock::new();
 static SHARED_MEMORY: OnceLock<SharedShm> = OnceLock::new();
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static FALLBACK_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_UNSHARE_LOCK_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+struct UnshareLockSlotGuard;
+
+impl UnshareLockSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_UNSHARE_LOCK_HANDLERS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_UNSHARE_LOCK_WAITERS {
+                return None;
+            }
+            match ACTIVE_UNSHARE_LOCK_HANDLERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for UnshareLockSlotGuard {
+    fn drop(&mut self) {
+        ACTIVE_UNSHARE_LOCK_HANDLERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct SharedShm {
     _rw_fd: OwnedFd,
@@ -181,7 +215,9 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
         warn!("Failed to send startup info to controller: {:?}", e);
     }
 
-    let mount_manager = Arc::new(MountNamespaceManager::new());
+    let mount_manager = Arc::new(MountNamespaceManager::new(
+        SELF_EXE.get().unwrap().clone(),
+    ));
     let context = Arc::new(AppContext {
         modules: RwLock::new(Arc::new(modules)),
         mount_manager,
@@ -261,23 +297,22 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 warn!("CacheMountNamespace: rejecting request from untrusted peer {:?} for pid {}", peer, pid);
                 let _ = stream.write_u8(0);
             } else {
+                // Temporarily raise socket timeouts around `CacheMountNamespace` to cover
+                // `nsdaemon` cold-start without changing the wire format.
+                let _ = stream.set_read_timeout(Some(CACHE_MOUNT_NS_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(CACHE_MOUNT_NS_IO_TIMEOUT));
                 // Re-assert unmount ownership before caching mount namespaces in case
                 // late boot stages or manager settings re-enabled KernelSU kernel_umount.
                 root_impl::take_over_umount();
-                // Snapshot `Root` BEFORE `Clean` and reply synchronously once both are cached,
-                // so Zygote can never detach root mounts from its own namespace before `Root`
-                // has been isolated.
-                let res = context
-                    .mount_manager
-                    .save_mount_namespace(pid, MountNamespace::Root)
-                    .and_then(|_| {
-                        context
-                            .mount_manager
-                            .save_mount_namespace(pid, MountNamespace::Clean)
-                    });
+                let res = context.mount_manager.ensure_clean_namespace(pid);
                 match res {
-                    Ok(_) => {
-                        let _ = stream.write_u8(1);
+                    Ok(clean_mounts) => {
+                        let len = u32::try_from(clean_mounts.len()).unwrap_or(0);
+                        stream.write_u8(1)?;
+                        stream.write_u32(len)?;
+                        if len > 0 {
+                            stream.write_all(&clean_mounts[..len as usize])?;
+                        }
                     }
                     Err(e) => {
                         let _ = stream.write_u8(0);
@@ -415,6 +450,9 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 return Ok(());
             }
             handle_get_zn_plan(&mut stream, context, false)?;
+        }
+        DaemonSocketAction::AcquireUnshareLock => {
+            handle_acquire_unshare_lock(&mut stream)?;
         }
     }
     Ok(())
@@ -893,19 +931,33 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
 }
 
 fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
-    let namespace_type = MountNamespace::try_from(stream.read_u8()?)?;
+    let is_child_zygote = stream.read_u8()? != 0;
 
     // Only the zygote/root context, mid-specialize, legitimately needs to setns()
     // into the cached namespaces (setns itself would fail without CAP_SYS_ADMIN for
     // anyone else), but there's no reason to hand the fd out at all to a peer that
     // isn't root.
-    if utils::peer_uid(stream) != Some(0) {
-        warn!("UpdateMountNamespace: rejecting request from non-root peer");
+    let Some(cred) = utils::peer_cred(stream) else {
+        warn!("UpdateMountNamespace: unable to verify peer credentials");
+        stream.write_u8(0)?;
+        return Ok(());
+    };
+    if cred.uid != 0 {
+        warn!("UpdateMountNamespace: rejecting request from non-root peer uid {}", cred.uid);
         stream.write_u8(0)?;
         return Ok(());
     }
 
-    if let Some(fd) = context.mount_manager.get_namespace_fd(namespace_type) {
+    if is_child_zygote && cred.pid > 0 && mount::process_has_conflicting_fd(cred.pid) {
+        warn!(
+            "UpdateMountNamespace: skipping Clean namespace for child zygote pid {} due to conflicting open FD",
+            cred.pid
+        );
+        stream.write_u8(0)?;
+        return Ok(());
+    }
+
+    if let Some(fd) = context.mount_manager.get_clean_namespace_fd() {
         // Namespace is already cached, send the FD to the client while keeping Arc<OwnedFd> alive.
         // SUCCESS: Send Status '1', then the FD.
         stream.write_u8(1)?;
@@ -913,9 +965,149 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
     } else {
         // FAILURE: Send Status '0'.
         // Do NOT send an FD or random u32 bytes, just stop here.
-        warn!("Namespace {:?} is not cached yet.", namespace_type);
+        warn!("Clean namespace is not cached yet.");
         stream.write_u8(0)?;
     }
+    Ok(())
+}
+
+fn handle_acquire_unshare_lock(stream: &mut UnixStream) -> Result<()> {
+    if utils::peer_uid(stream) != Some(0) {
+        warn!("AcquireUnshareLock: rejecting request from non-root peer");
+        let _ = stream.write_u8(0);
+        return Ok(());
+    }
+
+    let Some(_slot_guard) = UnshareLockSlotGuard::try_acquire() else {
+        warn!(
+            "AcquireUnshareLock: concurrent handler cap ({}) reached; denying",
+            MAX_UNSHARE_LOCK_WAITERS
+        );
+        let _ = stream.write_u8(0);
+        return Ok(());
+    };
+
+    let lock_path = Path::new(TMP_PATH.get().unwrap()).join(constants::UNSHARE_LOCK_NAME);
+    let lock_file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            warn!("AcquireUnshareLock: failed to open {:?}: {}", lock_path, e);
+            let _ = stream.write_u8(0);
+            return Ok(());
+        }
+    };
+
+    let wait_deadline = Instant::now() + UNSHARE_LOCK_WAIT_TIMEOUT;
+    loop {
+        let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret == 0 {
+            break;
+        }
+        let err = Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {}
+            _ => {
+                warn!("AcquireUnshareLock: flock failed on {:?}: {}", lock_path, err);
+                let _ = stream.write_u8(0);
+                return Ok(());
+            }
+        }
+        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            warn!(
+                "AcquireUnshareLock: timed out waiting for {:?} after {}s",
+                lock_path,
+                UNSHARE_LOCK_WAIT_TIMEOUT.as_secs()
+            );
+            let _ = stream.write_u8(0);
+            return Ok(());
+        }
+        let sleep_ms = remaining
+            .min(UNSHARE_LOCK_RETRY_INTERVAL)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let pret = unsafe { libc::poll(&mut pfd, 1, sleep_ms) };
+        if pret < 0 {
+            if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            warn!(
+                "AcquireUnshareLock: wait poll failed: {}",
+                Error::last_os_error()
+            );
+            return Ok(());
+        }
+        if pret > 0
+            && (pfd.revents
+                & (libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+        {
+            return Ok(());
+        }
+    }
+
+    stream.write_u8(1)?;
+
+    // Hold the exclusive flock until the peer disconnects (EOF/HUP) or the safety ceiling
+    // expires. Dropping `lock_file` releases the lock automatically, including on crash.
+    let deadline = Instant::now() + UNSHARE_LOCK_HOLD_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            warn!(
+                "AcquireUnshareLock: timed out after {}s; releasing lock",
+                UNSHARE_LOCK_HOLD_TIMEOUT.as_secs()
+            );
+            break;
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let pret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if pret < 0 {
+            if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            warn!(
+                "AcquireUnshareLock: poll failed: {}",
+                Error::last_os_error()
+            );
+            break;
+        }
+        if pret == 0 {
+            warn!(
+                "AcquireUnshareLock: timed out after {}s; releasing lock",
+                UNSHARE_LOCK_HOLD_TIMEOUT.as_secs()
+            );
+            break;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            break;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut b = [0u8; 1];
+            let _ = stream.read(&mut b);
+            break;
+        }
+    }
+
+    drop(lock_file);
     Ok(())
 }
 
