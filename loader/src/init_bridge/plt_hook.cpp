@@ -1335,8 +1335,9 @@ bool install_plt_hooks(uintptr_t self_base, size_t self_size, HookSpec *specs, s
     return !summary.slot_table_overflow && g_patched_count > 0;
 }
 
-void rollback_plt_hooks() {
+bool rollback_plt_hooks() {
     const size_t pg_sz = get_page_size();
+    bool all_ok = true;
     while (g_patched_count > 0) {
         const auto &entry = g_patched[--g_patched_count];
         const bool need_mprotect = (entry.orig_prot & PROT_WRITE) == 0;
@@ -1348,8 +1349,11 @@ void rollback_plt_hooks() {
                 (void) syscall(SYS_mprotect, reinterpret_cast<void *>(entry.page), pg_sz,
                                entry.orig_prot);
             }
+        } else {
+            all_ok = false;
         }
     }
+    return all_ok;
 }
 
 }  // namespace init_bridge

@@ -356,7 +356,8 @@ private:
  * @brief Shared logic to remotely load and initialize the injected library.
  */
 static bool execute_remote_injection(int pid, struct user_regs_struct &regs, const char *lib_path,
-                                     TraceMode mode, bool *hooked) {
+                                     TraceMode mode, bool *hooked,
+                                     bool *rollback_failed = nullptr) {
     struct RemoteStackCleaner {
         int pid;
         std::vector<std::pair<uintptr_t, size_t>> regions;
@@ -1001,6 +1002,16 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         return false;
     }
 
+    constexpr uint32_t kInitAgentEntryRollbackFailed = 2;
+    if (mode == TraceMode::INIT_AGENT &&
+        static_cast<uint32_t>(reported) == kInitAgentEntryRollbackFailed) {
+        LOGE("INIT_AGENT: PLT rollback failed in pid %d; skipping dlclose to keep passthrough live",
+             pid);
+        if (hooked != nullptr) *hooked = false;
+        if (rollback_failed != nullptr) *rollback_failed = true;
+        return true;
+    }
+
     if (mode == TraceMode::INIT_AGENT && static_cast<uint32_t>(reported) == 0 &&
         !init_bridge_resident) {
         if (auto dlclose_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlclose")) {
@@ -1209,7 +1220,8 @@ static void cancel_syscall_restart(int pid) {
 }
 #endif
 
-bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
+bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hooked,
+                        bool *rollback_failed = nullptr) {
     LOGI("starting late library injection for PID: %d, library: %s", pid, lib_path);
 
     struct user_regs_struct regs{}, backup{};
@@ -1323,7 +1335,7 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
         }
     } sig_guard(pid);
 
-    bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked);
+    bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked, rollback_failed);
 
     // After remote_call() triggers a userspace SIGSEGV at libc_return_addr, the kernel
     // clears in_syscall state. Rewrite -ERESTART* (-512..-516) to -EINTR (-4) so a
@@ -1368,7 +1380,8 @@ static bool wait_for_process(int pid, int *status, bool honor_abort = false) {
     return true;
 }
 
-static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
+static bool perform_injection(int pid, TraceMode mode, bool *hooked,
+                              bool *rollback_failed = nullptr) {
     char tmp_path[256];
     size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
     std::string lib_path;
@@ -1380,7 +1393,7 @@ static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
                            mode == TraceMode::INIT_AGENT;
 
     if (process_started) {
-        return inject_after_start(pid, lib_path.c_str(), mode, hooked);
+        return inject_after_start(pid, lib_path.c_str(), mode, hooked, rollback_failed);
     }
     return inject_before_start(pid, lib_path.c_str(), mode, hooked);
 }
@@ -1421,7 +1434,7 @@ static bool detach_with_gki_workaround(int pid, int detach_signal) {
 // --- Strategy 1: PTRACE_SEIZE (Preferred) ---
 
 static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *hooked,
-                             bool require_idle, bool *deferred) {
+                             bool require_idle, bool *deferred, bool *rollback_failed) {
     LOGI("attempting trace_seize on PID %d", pid);
     if (seize_errno) *seize_errno = 0;
 
@@ -1505,7 +1518,7 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
             arm_seccomp_events(pid, options);
         }
 
-        if (!perform_injection(pid, mode, hooked)) {
+        if (!perform_injection(pid, mode, hooked, rollback_failed)) {
             BAIL_AND_DETACH
         }
 
@@ -1621,17 +1634,20 @@ static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
     return detach_with_gki_workaround(pid, process_started ? 0 : SIGCONT);
 }
 
-bool trace_target(int pid, TraceMode mode, bool *hooked, bool require_idle, bool *deferred) {
+bool trace_target(int pid, TraceMode mode, bool *hooked, bool require_idle, bool *deferred,
+                  bool *rollback_failed) {
     LOGI("attaching to pid %d in %s mode", pid, name_of(mode));
     if (hooked != nullptr) *hooked = false;
     if (deferred != nullptr) *deferred = false;
+    if (rollback_failed != nullptr) *rollback_failed = false;
     if (require_idle && !is_zygote_idle(pid)) {
         if (deferred != nullptr) *deferred = true;
         return false;
     }
 
     int seize_errno = 0;
-    if (trace_with_seize(pid, mode, &seize_errno, hooked, require_idle, deferred)) {
+    if (trace_with_seize(pid, mode, &seize_errno, hooked, require_idle, deferred,
+                         rollback_failed)) {
         LOGI("injected pid %d and detached, via PTRACE_SEIZE", pid);
         return true;
     }

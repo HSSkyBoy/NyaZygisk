@@ -90,7 +90,6 @@ pub const TRACE_OK: i32 = 0;
 pub const TRACE_FAILED: i32 = 1;
 pub const TRACE_MAPPED_ONLY: i32 = 2;
 pub const TRACE_DEFERRED: i32 = 3;
-#[allow(dead_code)]
 pub const TRACE_ROLLBACK_FAILED: i32 = 4;
 
 // --- IPC Constants ---

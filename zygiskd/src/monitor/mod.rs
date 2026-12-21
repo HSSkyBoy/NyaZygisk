@@ -17,7 +17,8 @@ pub mod status;
 use crate::constants::{
     BRIDGE_LIB_NAME, BRIDGE_V2_MARKER_NAME, INIT_ABORT_MSG, INIT_INJECTING_SENTINEL,
     INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME, MONITOR_SOCKET_NAME, MonitorCommand,
-    PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY, TRACE_OK, ZKSU_VERSION,
+    PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY, TRACE_OK, TRACE_ROLLBACK_FAILED,
+    ZKSU_VERSION,
 };
 use crate::ctl;
 use crate::monitor::abi::ZygoteAbiManager;
@@ -70,10 +71,10 @@ const TOKEN_PIDFD_BASE: u64 = 1u64 << 32;
 /// can still catch the zygote at its exec. The stage only waits 5s for the control socket and then
 /// lets init continue: a bridge still resolving remote symbols at that point would arm *after*
 /// zygote-start, lose the pre-exec event, and leave every Zygote on that boot uninjected
-/// (`[Monitor: OK, NyaZygisk ...: NO]`, as reported on slower ROMs). 4s keeps the decision inside
-/// that window, so a slow bridge is replaced by the ptrace backend — i.e. the v2.6 behaviour —
-/// instead of arming too late.
-const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(4);
+/// (`[Monitor: OK, NyaZygisk ...: NO]`, as reported on slower ROMs). 3s keeps the decision and
+/// `seize_init_for_ptrace()` fallback comfortably inside `wait_for_monitor`'s 5s window, so a slow
+/// bridge is replaced by the ptrace backend — i.e. the v2.6 behaviour — instead of arming too late.
+const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(3);
 const TOKEN_PIDFD_MASK: u64 = 0xffff_ffff_0000_0000;
 
 // Unified Linux UAPI `__NR_pidfd_open = 434` across aarch64, arm, x86_64, x86, and riscv64.
@@ -975,8 +976,16 @@ impl AppMonitor {
             .map_or(0, |t| t.elapsed().as_millis());
         let exited_ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_OK;
         if !exited_ok {
-            let allow_mapped_fallback =
-                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_MAPPED_ONLY;
+            let rollback_failed =
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_ROLLBACK_FAILED;
+            if rollback_failed {
+                log::error!(
+                    "init bridge bootstrap reported TRACE_ROLLBACK_FAILED ({}ms); refusing further --init-agent retries and falling back to ptrace",
+                    elapsed_ms
+                );
+            }
+            let allow_mapped_fallback = rollback_failed
+                || (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_MAPPED_ONLY);
             let reason = format!("bootstrap {} ({}ms)", parse_wait_status(status), elapsed_ms);
             if !self.enter_ptrace_fallback(&reason, true, allow_mapped_fallback) {
                 self.should_exit = true;

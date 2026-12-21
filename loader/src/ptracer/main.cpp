@@ -146,7 +146,8 @@ int handle_trace(int argc, char **argv) {
 
     bool hooked = false;
     bool deferred = false;
-    if (!trace_target(pid, mode, &hooked, require_idle, &deferred)) {
+    bool rollback_failed = false;
+    if (!trace_target(pid, mode, &hooked, require_idle, &deferred, &rollback_failed)) {
         g_traced_pid = 0;
         if (deferred) {
             fprintf(stderr, "recovery deferred for pid %d: target is no longer idle\n", pid);
@@ -160,10 +161,19 @@ int handle_trace(int argc, char **argv) {
         } else if (!require_idle && !is_running_target && cur_tracer == 0) {
             kill(pid, SIGCONT);
         }
+        if (rollback_failed) {
+            return TRACE_ROLLBACK_FAILED;
+        }
         return TRACE_FAILED;
     }
 
     g_traced_pid = 0;
+    if (rollback_failed) {
+        fprintf(stderr,
+                "error: %s pid %d PLT rollback failed; leaving bridge resident in passthrough\n",
+                target, pid);
+        return TRACE_ROLLBACK_FAILED;
+    }
     if (!hooked) {
         fprintf(stderr, "warning: %s pid %d took our library but got no hooks\n", target, pid);
         return TRACE_MAPPED_ONLY;

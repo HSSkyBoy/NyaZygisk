@@ -37,6 +37,6 @@ bool decode_aps2_relocs(const uint8_t *data, size_t size, bool is_rela, RelocCal
 
 bool install_plt_hooks(uintptr_t self_base, size_t self_size, HookSpec *specs, size_t spec_count,
                        InstallSummary *summary_out = nullptr);
-void rollback_plt_hooks();
+[[nodiscard]] bool rollback_plt_hooks();
 
 }  // namespace init_bridge

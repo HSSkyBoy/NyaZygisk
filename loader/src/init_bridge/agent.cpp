@@ -20,7 +20,12 @@
 // is deliberately not hooked in PID 1.
 namespace {
 
+constexpr int kEntryFailed = 0;
+constexpr int kEntryOk = 1;
+constexpr int kEntryRollbackFailed = 2;
+
 int installation = 0;
+int g_notify_enabled = 1;
 
 void *g_orig_execve = nullptr;
 void *g_orig_execv = nullptr;
@@ -55,6 +60,7 @@ void reset_orig_ptrs() {
 }
 
 void notify_exec_if_interesting(const char *file, char *const argv[]) {
+    if (__atomic_load_n(&g_notify_enabled, __ATOMIC_ACQUIRE) == 0) return;
     const int saved_errno = errno;
     if (sb_helper_is_interesting_exec(file, argv)) {
         sb_helper_before_exec(file);
@@ -243,11 +249,16 @@ extern "C" int __cxa_atexit(void (*)(void *), void *, void *) { return 0; }
 
 extern "C" __attribute__((visibility("default"))) int entry(void *start_addr, size_t block_size,
                                                             const char *workdir, int) {
+    if (installation == kEntryRollbackFailed) {
+        return kEntryRollbackFailed;
+    }
     // Always reconfigure first so monitor restarts/rearms pick up updated workdir/init_targets.
     if (!sb_helper_configure(workdir)) {
-        return 0;
+        return kEntryFailed;
     }
-    if (installation == 1) return 1;
+    if (installation == kEntryOk) return kEntryOk;
+
+    __atomic_store_n(&g_notify_enabled, 1, __ATOMIC_RELEASE);
 
     init_bridge::HookSpec specs[] = {
         {"execve", reinterpret_cast<void *>(&sb_execve), &g_orig_execve, 0, 0},
@@ -263,24 +274,23 @@ extern "C" __attribute__((visibility("default"))) int entry(void *start_addr, si
     };
     const size_t spec_count = sizeof(specs) / sizeof(specs[0]);
     init_bridge::InstallSummary summary{};
-    if (!init_bridge::install_plt_hooks(reinterpret_cast<uintptr_t>(start_addr), block_size, specs,
-                                        spec_count, &summary)) {
-        init_bridge::rollback_plt_hooks();
-        reset_orig_ptrs();
-        installation = 0;
-        return 0;
-    }
-
-    const bool patched_ok = summary.libc_found && !summary.slot_table_overflow &&
-                            (summary.main_exe_found ? summary.main_patched_slots > 0
-                                                    : summary.shared_patched_slots > 0);
+    const bool installed = init_bridge::install_plt_hooks(
+        reinterpret_cast<uintptr_t>(start_addr), block_size, specs, spec_count, &summary);
+    const bool patched_ok = installed && summary.libc_found && !summary.slot_table_overflow &&
+                            (summary.main_patched_slots + summary.shared_patched_slots) > 0;
     if (!patched_ok) {
-        init_bridge::rollback_plt_hooks();
+        if (!init_bridge::rollback_plt_hooks()) {
+            // Keep orig function pointers intact so any un-restored GOT slot passes
+            // through safely; disable notifications and instruct tracer not to dlclose.
+            __atomic_store_n(&g_notify_enabled, 0, __ATOMIC_RELEASE);
+            installation = kEntryRollbackFailed;
+            return kEntryRollbackFailed;
+        }
         reset_orig_ptrs();
-        installation = 0;
-        return 0;
+        installation = kEntryFailed;
+        return kEntryFailed;
     }
 
-    installation = 1;
-    return 1;
+    installation = kEntryOk;
+    return kEntryOk;
 }
