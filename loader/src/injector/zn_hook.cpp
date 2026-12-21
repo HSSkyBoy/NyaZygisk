@@ -808,6 +808,14 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
         } else if (lspltPatchRaw(entry.dev, entry.inode, symbol, prev_handler, &lsplt_prev)) {
             chain.backend = PltEngine::kLsplt;
             trimYukiStorageIfIdleLocked();
+        } else {
+            // Original YukiPLT handle was already unhooked; clear dead state so
+            // trimYukiStorageIfIdleLocked() and future teardown do not see a stale handle.
+            chain.yuki_handle.token = 0;
+            chain.backend = PltEngine::kLsplt;
+            trimYukiStorageIfIdleLocked();
+            LOGE("ZN pltHook %s: retarget and rollback both failed; cleared dead YukiPLT handle",
+                 symbol);
         }
         return false;
     }
@@ -841,6 +849,12 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
             chain.bh_stub = reinstalled.bh_stub;
         } else if (lspltPatchRaw(entry.dev, entry.inode, symbol, prev_handler, &lsplt_prev)) {
             chain.backend = PltEngine::kLsplt;
+        } else {
+            // Original ByteHook stub was already unhooked; clear dead state cleanly.
+            chain.bh_stub = nullptr;
+            chain.backend = PltEngine::kLsplt;
+            LOGE("ZN pltHook %s: retarget and rollback both failed; cleared dead ByteHook stub",
+                 symbol);
         }
         return false;
     }
@@ -1102,15 +1116,21 @@ bool inlineUnhook(void* target, void* caller_addr) {
 
     auto it = g_inline_chains.find(key);
     if (it == g_inline_chains.end()) {
-        g_direct_inline_targets.erase(key);
-        return destroyTarget(target);
+        const bool ok = destroyTarget(target);
+        if (ok) {
+            g_direct_inline_targets.erase(key);
+        }
+        return ok;
     }
 
     InlineChain& chain = it->second;
     if (chain.nodes.empty()) {
         void* raw_target = chain.raw_target ? chain.raw_target : target;
-        g_inline_chains.erase(it);
-        return destroyTarget(raw_target);
+        const bool ok = destroyTarget(raw_target);
+        if (ok) {
+            g_inline_chains.erase(it);
+        }
+        return ok;
     }
 
     size_t remove_idx = 0;
@@ -1135,8 +1155,7 @@ bool inlineUnhook(void* target, void* caller_addr) {
         void* raw_target = chain.raw_target;
         StubSlot head_slot = chain.head_slot;
         StubSlot last_next_slot = chain.nodes[0].next_slot;
-        g_inline_chains.erase(it);
-        bool ok = destroyTarget(raw_target);
+        const bool ok = destroyTarget(raw_target);
         if (ok) {
             // Once raw_target's original instructions are back in place, route any
             // late callers holding the stub trampolines straight to raw_target.
@@ -1144,7 +1163,11 @@ bool inlineUnhook(void* target, void* caller_addr) {
             if (last_next_slot) {
                 __atomic_store_n(last_next_slot.data, raw_target, __ATOMIC_RELEASE);
             }
+            g_inline_chains.erase(it);
         } else {
+            // Retain the chain entry (with empty nodes) so hasActiveHooks() remains true
+            // while the detour/stub stays live and a future inlineUnhook() can retry.
+            chain.nodes.clear();
             LOGW("ZN inlineUnhook %p: prologue restore failed; keeping stub bypassed to %p",
                  target, head_slot.data ? *head_slot.data : nullptr);
         }
@@ -1199,14 +1222,19 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
                     __atomic_store_n(chain.head_slot.data, chain.real_orig, __ATOMIC_RELEASE);
                 }
                 const bool was_yuki = (chain.backend == PltEngine::kYukiPlt);
-                bool ok = uninstallPltBackend(key, chain);
+                const bool ok = uninstallPltBackend(key, chain);
+                if (!ok) {
+                    LOGW("ZN pltHook %s: backend uninstall failed; retaining chain tracking",
+                         symbol);
+                    return false;
+                }
                 void* orig = chain.real_orig;
                 g_plt_chains.erase(it);
                 if (was_yuki) {
                     trimYukiStorageIfIdleLocked();
                 }
-                if (ok && original != nullptr) *original = orig;
-                return ok;
+                if (original != nullptr) *original = orig;
+                return true;
             }
 
             if (chain.uses_stub) {
