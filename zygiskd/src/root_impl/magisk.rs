@@ -367,18 +367,19 @@ fn uid_is_manager_with_state(uid: i32, state: &MagiskState) -> bool {
     let Ok(target_uid) = u32::try_from(uid) else {
         return false;
     };
+    let target_app_id = target_uid % PER_USER_RANGE;
 
     // 1. Prefer the `requester` package recorded in `magisk.db` when that package is still installed.
     if let Some(requester) = state.requester_pkg.as_deref() {
         if let Some(mgr_uid) = resolve_installed_pkg_uid(requester, state) {
-            return mgr_uid == target_uid;
+            return (mgr_uid % PER_USER_RANGE) == target_app_id;
         }
     }
 
     // 2. Check the detected variant's default package name when installed.
     if let Some(&variant_pkg) = MAGISK_VARIANT_PKG.get() {
         if let Some(mgr_uid) = resolve_installed_pkg_uid(variant_pkg, state) {
-            return mgr_uid == target_uid;
+            return (mgr_uid % PER_USER_RANGE) == target_app_id;
         }
     }
 
@@ -386,7 +387,7 @@ fn uid_is_manager_with_state(uid: i32, state: &MagiskState) -> bool {
     //    that omit variant keywords from `magisk -v` before `requester` is populated).
     for &pkg in ALL_KNOWN_MANAGER_PKGS {
         if let Some(mgr_uid) = resolve_installed_pkg_uid(pkg, state) {
-            if mgr_uid == target_uid {
+            if (mgr_uid % PER_USER_RANGE) == target_app_id {
                 return true;
             }
         }
@@ -465,8 +466,10 @@ com.peer.one 10220 0 /data/user/0/com.peer.one default none
             ..MagiskState::default()
         };
 
-        // Stale requester falls back to installed com.topjohnwu.magisk in packages.list.
+        // Stale requester falls back to installed com.topjohnwu.magisk in packages.list,
+        // matching across Android multi-user profiles via `uid % 100_000`.
         assert!(uid_is_manager_with_state(10100, &state));
+        assert!(uid_is_manager_with_state(110100, &state));
         assert!(!uid_is_manager_with_state(10210, &state));
 
         // Shared UID 10220 matches denylist via com.peer.one; secondary user 1010210 also matches app_id 10210.

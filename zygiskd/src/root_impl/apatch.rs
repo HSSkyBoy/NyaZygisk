@@ -12,6 +12,7 @@ use std::{
 };
 
 const CONFIG_FILE: &str = "/data/adb/ap/package_config";
+const PER_USER_RANGE: u32 = 100_000;
 
 /// Represents the detected version status of APatch.
 pub enum Version {
@@ -99,10 +100,13 @@ pub fn uid_should_umount(uid: i32) -> bool {
     }
 }
 
-/// Checks if a UID belongs to the APatch manager app.
+/// Checks if a UID belongs to the APatch manager app (multi-user app_id match).
 pub fn uid_is_manager(uid: i32) -> bool {
+    let Ok(target_uid) = u32::try_from(uid) else {
+        return false;
+    };
     if let Ok(s) = rustix::fs::stat("/data/user_de/0/me.bmax.apatch") {
-        return s.st_uid == uid as u32;
+        return (s.st_uid % PER_USER_RANGE) == (target_uid % PER_USER_RANGE);
     }
     false
 }

@@ -20,24 +20,51 @@ use std::ffi::c_char;
 use std::fs;
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::{Once, OnceLock};
+use std::sync::{
+    Once, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+const PER_USER_RANGE: u32 = 100_000;
+
+/// Owned or borrowed KernelSU driver FD; closes on drop only when opened by this process.
+struct DriverFd {
+    fd: RawFd,
+    owned: bool,
+}
+
+impl DriverFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl Drop for DriverFd {
+    fn drop(&mut self) {
+        if self.owned && self.fd >= 0 {
+            // SAFETY: `self.fd` was opened via `SYS_reboot` and is exclusively owned here.
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
 
 // --- KernelSU Communication Method Enum & Cached State ---
 
 /// Represents the detected communication method for the current KernelSU version.
 /// This enum is central to dispatching calls to the correct implementation.
-#[derive(Clone, Copy)]
 enum Method {
-    /// Modern ioctl interface via a dedicated file descriptor. The `RawFd` is cached
-    /// here to be reused for all subsequent communication.
-    Ioctl(RawFd),
+    /// Modern ioctl interface via a dedicated file descriptor. Held in `KSU_RESULT`
+    /// for the process lifetime once detection succeeds.
+    Ioctl(DriverFd),
     /// Legacy prctl interface, used by older KernelSU versions.
     Prctl,
 }
 
 /// Represents the complete, immutable result of the one-time detection process.
 /// Caching this entire struct ensures all necessary information is available atomically.
-#[derive(Clone, Copy)]
 struct DetectionResult {
     /// The communication channel to use (ioctl or prctl).
     method: Method,
@@ -81,8 +108,11 @@ const KSU_INSTALL_MAGIC2: u32 = 0xCAFEBABE;
  * - Value = (2 << 30) | (75 << 8) | 2 = 0x80004B02
  */
 
-// Calculated IOCTL command codes, matching `supercalls.h`'s use of _IOC(..., 0).
-const KSU_IOCTL_GET_INFO: u32 = 0x80004B02;          // nr=2, dir=R
+// Calculated IOCTL command codes.
+// Variant KernelSU kernels (e.g. SukiSU) encode size=16 in `_IOR('K', 2, struct ksu_get_info_cmd_v2)`
+// (`0x80104B02`), while upstream `supercalls.h` uses `_IOC(..., 0)` (`0x80004B02`).
+const KSU_IOCTL_GET_INFO_16: u32 = 0x80104B02;       // nr=2, dir=R, size=16
+const KSU_IOCTL_GET_INFO: u32 = 0x80004B02;          // nr=2, dir=R, size=0
 const KSU_IOCTL_UID_GRANTED_ROOT: u32 = 0xC0004B08;  // nr=8, dir=RW
 const KSU_IOCTL_UID_SHOULD_UMOUNT: u32 = 0xC0004B09; // nr=9, dir=RW
 const KSU_IOCTL_GET_MANAGER_UID: u32 = 0x80004B0A;   // nr=10, dir=R
@@ -98,11 +128,24 @@ const KSU_FEATURE_FLAG_SUPPORTED: u8 = 1 << 0;
 /// Rust structs is identical to their C counterparts in the kernel, preventing data
 /// corruption during FFI calls.
 #[repr(C)]
+struct KsuGetInfoCmd16 {
+    version: u32,
+    flags: u32,
+    features: u32,
+    uapi_version: u32,
+}
+
+#[repr(C)]
 struct KsuGetInfoCmd {
     version: u32,
     flags: u32,
     features: u32,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<KsuGetInfoCmd16>() == 16);
+    assert!(std::mem::size_of::<KsuGetInfoCmd>() == 12);
+};
 
 #[repr(C)]
 struct KsuUidGrantedRootCmd {
@@ -160,6 +203,15 @@ enum KernelSuVariant {
 static LEGACY_VARIANT: OnceLock<KernelSuVariant> = OnceLock::new();
 /// Lazily initialized capability flag for the legacy prctl method. Only used if fallback occurs.
 static LEGACY_SUPPORTS_MANAGER_UID: OnceLock<bool> = OnceLock::new();
+/// Cached negative flag when the kernel driver rejects `KSU_IOCTL_GET_MANAGER_UID` with `ENOTTY`/`EINVAL`.
+static IOCTL_MANAGER_UID_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+fn is_same_app_id(uid: i32, manager_uid: u32) -> bool {
+    if manager_uid == u32::MAX {
+        return false;
+    }
+    u32::try_from(uid).is_ok_and(|u| (u % PER_USER_RANGE) == (manager_uid % PER_USER_RANGE))
+}
 
 /// Represents the detected version status of KernelSU, independent of the communication method.
 #[derive(Clone, Copy)]
@@ -178,50 +230,41 @@ pub fn detect_version() -> Option<Version> {
     let result = KSU_RESULT.get_or_init(|| {
         // --- Stage 1: Attempt to use the modern ioctl interface ---
         // This is the preferred method for modern KernelSU versions.
-        if let Some(fd) = init_driver_fd() {
-            let mut cmd = KsuGetInfoCmd {
-                version: 0,
-                flags: 0,
-                features: 0,
-            };
-            if ksuctl_ioctl(fd, KSU_IOCTL_GET_INFO, &mut cmd).is_ok() {
-                let version_code = cmd.version as i32;
-                if version_code > 0 {
-                    // Success! A valid version was returned via ioctl.
-                    let method = Method::Ioctl(fd);
-                    if MIN_KSU_VERSION <= version_code && Path::new("/data/adb/ksud").exists() {
-                        if version_code > MAX_KSU_VERSION {
-                            warn!("Support for current KernelSU (variant) could be incomplete")
-                        }
-                        // Version is supported and ksud exists. Cache the result and finish.
-                        return Some(DetectionResult {
-                            method,
-                            version: Version::Supported,
-                        });
-                    } else if version_code < MIN_KSU_VERSION {
-                        // Version is too old but detected. Cache the result and finish.
-                        return Some(DetectionResult {
-                            method,
-                            version: Version::TooOld,
-                        });
+        // If probing fails or `ksud` is absent, `driver_fd` drops here and closes any fd
+        // opened via `SYS_reboot`.
+        if let Some(driver_fd) = init_driver_fd() {
+            if let Some(version_code) = query_info_version_ioctl(driver_fd.as_raw_fd()) {
+                if MIN_KSU_VERSION <= version_code && Path::new("/data/adb/ksud").exists() {
+                    if version_code > MAX_KSU_VERSION {
+                        warn!("Support for current KernelSU (variant) could be incomplete")
                     }
-                    // If version is too high or ksud is missing, we fall through, treating it
-                    // as if this method failed to allow the prctl fallback to run.
+                    // Version is supported and ksud exists. Cache the result and finish.
+                    return Some(DetectionResult {
+                        method: Method::Ioctl(driver_fd),
+                        version: Version::Supported,
+                    });
+                } else if version_code < MIN_KSU_VERSION {
+                    // Version is too old but detected. Cache the result and finish.
+                    return Some(DetectionResult {
+                        method: Method::Ioctl(driver_fd),
+                        version: Version::TooOld,
+                    });
                 }
+                // If ksud is missing, `driver_fd` drops cleanly and prctl fallback runs.
             }
         }
 
         // --- Stage 2: Fallback to the legacy prctl interface ---
         // This block only executes if the ioctl method fails to yield a valid result.
-        let mut version_code = 0;
+        let mut version_code = 0i32;
         unsafe {
-            // Safety: This is an FFI call. We provide a valid pointer to a stack variable.
+            // Safety: This is an FFI call. All 5 variadic args are cast to c_ulong.
             libc::prctl(
-                KERNEL_SU_OPTION,
-                CMD_GET_VERSION,
-                &mut version_code as *mut i32,
-                0,
-                0,
+                KERNEL_SU_OPTION as libc::c_int,
+                CMD_GET_VERSION as libc::c_ulong,
+                (&raw mut version_code) as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
             );
         }
 
@@ -260,8 +303,8 @@ pub fn detect_version() -> Option<Version> {
 /// and calls the appropriate low-level implementation.
 pub fn uid_granted_root(uid: i32) -> bool {
     match KSU_RESULT.get().and_then(|opt| opt.as_ref()) {
-        Some(result) => match result.method {
-            Method::Ioctl(fd) => uid_granted_root_ioctl(fd, uid),
+        Some(result) => match &result.method {
+            Method::Ioctl(driver) => uid_granted_root_ioctl(driver.as_raw_fd(), uid),
             Method::Prctl => uid_granted_root_prctl(uid),
         },
         None => false,
@@ -272,8 +315,8 @@ pub fn uid_granted_root(uid: i32) -> bool {
 /// This is a high-level dispatcher function.
 pub fn uid_should_umount(uid: i32) -> bool {
     match KSU_RESULT.get().and_then(|opt| opt.as_ref()) {
-        Some(result) => match result.method {
-            Method::Ioctl(fd) => uid_should_umount_ioctl(fd, uid),
+        Some(result) => match &result.method {
+            Method::Ioctl(driver) => uid_should_umount_ioctl(driver.as_raw_fd(), uid),
             Method::Prctl => uid_should_umount_prctl(uid),
         },
         None => false,
@@ -284,8 +327,8 @@ pub fn uid_should_umount(uid: i32) -> bool {
 /// This is a high-level dispatcher function.
 pub fn uid_is_manager(uid: i32) -> bool {
     match KSU_RESULT.get().and_then(|opt| opt.as_ref()) {
-        Some(result) => match result.method {
-            Method::Ioctl(fd) => uid_is_manager_ioctl(fd, uid),
+        Some(result) => match &result.method {
+            Method::Ioctl(driver) => uid_is_manager_ioctl(driver.as_raw_fd(), uid),
             Method::Prctl => uid_is_manager_prctl(uid),
         },
         None => false,
@@ -319,9 +362,10 @@ pub fn disable_kernel_umount() {
     let Some(result) = KSU_RESULT.get().and_then(|result| result.as_ref()) else {
         return;
     };
-    let Method::Ioctl(fd) = result.method else {
+    let Method::Ioctl(driver) = &result.method else {
         return;
     };
+    let fd = driver.as_raw_fd();
 
     if has_zygote_next() {
         ZYGOTE_NEXT_UMOUNT_LOGGED.call_once(|| {
@@ -362,11 +406,24 @@ fn scan_driver_fd() -> Option<RawFd> {
     None
 }
 
+fn set_fd_cloexec(fd: RawFd) {
+    // SAFETY: `fcntl(F_GETFD/F_SETFD)` on a valid non-negative fd prevents `[ksu_driver]`
+    // inheritance across `fork()+exec` (companions, `nsdaemon`, `uname`).
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
 /// Initializes the driver file descriptor. It first attempts to scan for an
 /// existing one and falls back to the `reboot` syscall "secret knock" if none is found.
-fn init_driver_fd() -> Option<RawFd> {
+/// Ensures `FD_CLOEXEC` is set on both paths so child processes never inherit `[ksu_driver]`.
+fn init_driver_fd() -> Option<DriverFd> {
     if let Some(fd) = scan_driver_fd() {
-        return Some(fd);
+        set_fd_cloexec(fd);
+        return Some(DriverFd { fd, owned: false });
     }
 
     let mut fd: RawFd = -1;
@@ -375,13 +432,47 @@ fn init_driver_fd() -> Option<RawFd> {
         // and a valid pointer to write the resulting file descriptor into.
         libc::syscall(
             libc::SYS_reboot,
-            KSU_INSTALL_MAGIC1,
-            KSU_INSTALL_MAGIC2,
-            0,
-            &mut fd,
+            KSU_INSTALL_MAGIC1 as libc::c_ulong,
+            KSU_INSTALL_MAGIC2 as libc::c_ulong,
+            0 as libc::c_ulong,
+            (&raw mut fd) as libc::c_ulong,
         );
     }
-    if fd >= 0 { Some(fd) } else { None }
+    if fd >= 0 {
+        set_fd_cloexec(fd);
+        Some(DriverFd { fd, owned: true })
+    } else {
+        None
+    }
+}
+
+/// Probes the 16-byte `KSU_IOCTL_GET_INFO_16` (`0x80104B02`) first for variant KSU kernels
+/// (e.g. SukiSU), falling back to standard `KSU_IOCTL_GET_INFO` (`0x80004B02`).
+fn query_info_version_ioctl(fd: RawFd) -> Option<i32> {
+    let mut cmd16 = KsuGetInfoCmd16 {
+        version: 0,
+        flags: 0,
+        features: 0,
+        uapi_version: 0,
+    };
+    if ksuctl_ioctl(fd, KSU_IOCTL_GET_INFO_16, &mut cmd16).is_ok() {
+        let ver = cmd16.version as i32;
+        if ver > 0 {
+            return Some(ver);
+        }
+    }
+    let mut cmd = KsuGetInfoCmd {
+        version: 0,
+        flags: 0,
+        features: 0,
+    };
+    if ksuctl_ioctl(fd, KSU_IOCTL_GET_INFO, &mut cmd).is_ok() {
+        let ver = cmd.version as i32;
+        if ver > 0 {
+            return Some(ver);
+        }
+    }
+    None
 }
 
 /// A safe, generic wrapper around the `ioctl` syscall, matching the style of the
@@ -436,13 +527,21 @@ fn uid_should_umount_ioctl(fd: RawFd, uid: i32) -> bool {
         .unwrap_or(false)
 }
 
-/// `ioctl` implementation for checking if a UID is the manager app.
+/// `ioctl` implementation for checking if a UID is the manager app (multi-user app_id match).
 fn uid_is_manager_ioctl(fd: RawFd, uid: i32) -> bool {
-    let mut cmd = KsuGetManagerUidCmd { uid: 0 };
-    if ksuctl_ioctl(fd, KSU_IOCTL_GET_MANAGER_UID, &mut cmd).is_ok() {
-        return uid as u32 == cmd.uid;
+    if IOCTL_MANAGER_UID_UNSUPPORTED.load(Ordering::Relaxed) {
+        return false;
     }
-    false
+    let mut cmd = KsuGetManagerUidCmd { uid: 0 };
+    match ksuctl_ioctl(fd, KSU_IOCTL_GET_MANAGER_UID, &mut cmd) {
+        Ok(()) => is_same_app_id(uid, cmd.uid),
+        Err(err) => {
+            if matches!(err.raw_os_error(), Some(libc::ENOTTY | libc::EINVAL)) {
+                IOCTL_MANAGER_UID_UNSUPPORTED.store(true, Ordering::Relaxed);
+            }
+            false
+        }
+    }
 }
 
 // --- `prctl` Implementation Details ---
@@ -454,13 +553,13 @@ fn init_legacy_variant_probe() {
     LEGACY_VARIANT.get_or_init(|| {
         let mut mode: [c_char; 16] = [0; 16];
         unsafe {
-            // Safety: FFI call. `mode.as_mut_ptr()` provides a valid buffer.
+            // Safety: FFI call with all 5 variadic args cast to c_ulong.
             libc::prctl(
-                KERNEL_SU_OPTION,
-                CMD_HOOK_MODE,
-                mode.as_mut_ptr() as usize,
-                0,
-                0,
+                KERNEL_SU_OPTION as libc::c_int,
+                CMD_HOOK_MODE as libc::c_ulong,
+                mode.as_mut_ptr() as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
             );
         }
         if mode[0] != 0 {
@@ -473,13 +572,13 @@ fn init_legacy_variant_probe() {
     LEGACY_SUPPORTS_MANAGER_UID.get_or_init(|| {
         let mut result_ok: i32 = 0;
         unsafe {
-            // Safety: FFI call. We provide a valid pointer to check for support.
+            // Safety: FFI call with all 5 variadic args cast to c_ulong.
             libc::prctl(
-                KERNEL_SU_OPTION,
-                CMD_GET_MANAGER_UID,
-                0,
-                0,
-                &mut result_ok as *mut _ as usize,
+                KERNEL_SU_OPTION as libc::c_int,
+                CMD_GET_MANAGER_UID as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                (&raw mut result_ok) as libc::c_ulong,
             );
         }
         // The prctl interface confirms support by writing back the magic number.
@@ -494,13 +593,13 @@ fn ksu_prctl_bool_query(command: usize, uid: i32) -> Option<bool> {
     let mut result_payload: bool = false;
     let mut result_ok: u32 = 0;
     unsafe {
-        // Safety: FFI call. We provide valid pointers for the two output parameters.
+        // Safety: FFI call with all 5 variadic args cast to c_ulong.
         libc::prctl(
-            KERNEL_SU_OPTION,
-            command,
-            uid,
-            &mut result_payload as *mut bool as usize,
-            &mut result_ok as *mut u32 as usize,
+            KERNEL_SU_OPTION as libc::c_int,
+            command as libc::c_ulong,
+            uid as u32 as libc::c_ulong,
+            (&raw mut result_payload) as libc::c_ulong,
+            (&raw mut result_ok) as libc::c_ulong,
         );
     }
     if result_ok == KERNEL_SU_OPTION as u32 {
@@ -529,17 +628,17 @@ fn uid_is_manager_prctl(uid: i32) -> bool {
         let mut manager_uid: u32 = 0;
         let mut result_ok: u32 = 0;
         unsafe {
-            // Safety: FFI call with valid pointers.
+            // Safety: FFI call with all 5 variadic args cast to c_ulong.
             libc::prctl(
-                KERNEL_SU_OPTION,
-                CMD_GET_MANAGER_UID,
-                &mut manager_uid as *mut u32 as usize,
-                0,
-                &mut result_ok as *mut u32 as usize,
+                KERNEL_SU_OPTION as libc::c_int,
+                CMD_GET_MANAGER_UID as libc::c_ulong,
+                (&raw mut manager_uid) as libc::c_ulong,
+                0 as libc::c_ulong,
+                (&raw mut result_ok) as libc::c_ulong,
             );
         }
         if result_ok == KERNEL_SU_OPTION as u32 {
-            return uid as u32 == manager_uid;
+            return is_same_app_id(uid, manager_uid);
         }
     }
 
@@ -551,7 +650,7 @@ fn uid_is_manager_prctl(uid: i32) -> bool {
         None => return false, // Should not happen if detect_version ran.
     };
     if let Ok(s) = rustix::fs::stat(manager_path) {
-        return s.st_uid == uid as u32;
+        return is_same_app_id(uid, s.st_uid);
     }
     false
 }
@@ -575,5 +674,17 @@ mod tests {
         assert!(has_zygote_next_at(&fake_bin));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manager_app_id_matches_across_android_users() {
+        assert!(is_same_app_id(10123, 10123));
+        assert!(is_same_app_id(110123, 10123));
+        assert!(is_same_app_id(1010123, 10123));
+        assert!(is_same_app_id(10123, 110123));
+        assert!(!is_same_app_id(110124, 10123));
+        assert!(!is_same_app_id(-1, 10123));
+        assert!(!is_same_app_id(67295, u32::MAX));
+        assert!(!is_same_app_id(167295, u32::MAX));
     }
 }
