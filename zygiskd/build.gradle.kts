@@ -54,6 +54,8 @@ listOf("Debug", "Release").forEach { variantCap ->
             fun runCargo(cargoArgs: List<String>, extraEnv: Map<String, String> = emptyMap()) {
                 val exec = providers.exec {
                     workingDir = projectDir
+                    environment.remove("RUSTFLAGS")
+                    environment.remove("CARGO_ENCODED_RUSTFLAGS")
                     environment("ANDROID_NDK_HOME", ndkFile.absolutePath)
                     environment("MIN_APATCH_VERSION", minAPatchVersion.toString())
                     environment("MIN_KSU_VERSION", minKsuVersion.toString())
@@ -77,19 +79,35 @@ listOf("Debug", "Release").forEach { variantCap ->
             } else {
                 emptyList()
             }
-            val releaseRustFlags = if (isRelease) {
-                mapOf(
-                    "RUSTFLAGS" to listOf(
-                        "-Zunstable-options",
-                        "-Cpanic=immediate-abort",
-                        "-C force-unwind-tables=no",
-                        "-C link-arg=-Wl,--gc-sections",
-                        "-C link-arg=-Wl,--icf=safe",
-                        "-C link-arg=-Wl,--pack-dyn-relocs=android",
-                    ).joinToString(" "),
-                )
-            } else {
-                emptyMap()
+            val sharedRustFlags = buildList {
+                // Keep both SysV and GNU hash tables for Android 17+ linker compatibility.
+                add("-C link-arg=-Wl,--hash-style=both")
+                if (isRelease) {
+                    add("-Zunstable-options")
+                    add("-Cpanic=immediate-abort")
+                    add("-C force-unwind-tables=no")
+                    add("-C link-arg=-Wl,--gc-sections")
+                    add("-C link-arg=-Wl,--icf=safe")
+                    add("-C link-arg=-Wl,--pack-dyn-relocs=android")
+                } else {
+                    // Cargo.toml keeps [profile.dev] unwinding so host `cargo test` works;
+                    // Android binaries still compile with panic=abort (required for riscv64 build-std).
+                    add("-C panic=abort")
+                }
+            }
+            val targetRustFlags = abiToTriple.values.associate { triple ->
+                val is64Bit = triple != "armv7-linux-androideabi"
+                val flags = buildList {
+                    addAll(sharedRustFlags)
+                    if (is64Bit) {
+                        add("-C link-arg=-Wl,-z,max-page-size=16384")
+                    }
+                    if (triple == "aarch64-linux-android" && isRelease) {
+                        add("-Zbranch-protection=bti,pac-ret")
+                    }
+                }
+                val envKey = "CARGO_TARGET_${triple.uppercase().replace('-', '_')}_RUSTFLAGS"
+                envKey to flags.joinToString(" ")
             }
 
             // cargo-ndk wires the correct NDK linker/ar per ABI; one invocation builds every ABI.
@@ -98,7 +116,7 @@ listOf("Debug", "Release").forEach { variantCap ->
             val cargoArgs = mutableListOf("cargo", "ndk", "--platform", androidMinSdkVersion.toString())
             (abiToTriple.keys - "riscv64").forEach { abi -> cargoArgs += listOf("-t", abi) }
             cargoArgs += listOf("build", "--target-dir", targetDir.absolutePath) + profileArgs + releaseBuildStdArgs
-            runCargo(cargoArgs, releaseRustFlags)
+            runCargo(cargoArgs, targetRustFlags)
 
             // cargo-ndk does not know riscv64, so wire the NDK linker by hand. The target is
             // tier 3 in Rust (no prebuilt std) and the NDK only ships riscv64 sysroots from API 35.
@@ -114,7 +132,7 @@ listOf("Debug", "Release").forEach { variantCap ->
                     "cargo", "build", "--target", abiToTriple.getValue("riscv64"),
                     "--target-dir", targetDir.absolutePath,
                 ) + rvBuildStdArgs + profileArgs,
-                releaseRustFlags + mapOf(
+                targetRustFlags + mapOf(
                     "CARGO_TARGET_RISCV64_LINUX_ANDROID_LINKER" to rvClang,
                     "CC_riscv64_linux_android" to rvClang,
                     "AR_riscv64_linux_android" to File(binDir, "llvm-ar$exeExt").absolutePath,

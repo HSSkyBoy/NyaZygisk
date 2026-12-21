@@ -13,15 +13,30 @@ use std::sync::atomic::AtomicU32;
 // These are set at compile time from environment variables.
 
 /// The minimum compatible version of APatch.
-pub const MIN_APATCH_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MIN_APATCH_VERSION")));
+pub const MIN_APATCH_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_APATCH_VERSION") {
+    Some(v) => v,
+    None => "10762",
+}));
 /// The minimum compatible version of KernelSU.
-pub const MIN_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MIN_KSU_VERSION")));
+pub const MIN_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_KSU_VERSION") {
+    Some(v) => v,
+    None => "10940",
+}));
 /// The maximum compatible version of KernelSU.
-pub const MAX_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MAX_KSU_VERSION")));
+pub const MAX_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MAX_KSU_VERSION") {
+    Some(v) => v,
+    None => "50000",
+}));
 /// The minimum compatible version of Magisk.
-pub const MIN_MAGISK_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MIN_MAGISK_VERSION")));
+pub const MIN_MAGISK_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_MAGISK_VERSION") {
+    Some(v) => v,
+    None => "26402",
+}));
 /// The version of the NeoZygisk daemon itself.
-pub const ZKSU_VERSION: &str = env!("ZKSU_VERSION");
+pub const ZKSU_VERSION: &str = match option_env!("ZKSU_VERSION") {
+    Some(v) => v,
+    None => "v2.7.0-dev",
+};
 
 // --- Configuration Constants ---
 

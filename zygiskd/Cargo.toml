@@ -21,7 +21,6 @@ rustix = { git = "https://github.com/JingMatrix/rustix", rev = "ad62ff04bc7e7623
 
 [profile.dev]
 strip = false
-panic = "abort"
 
 [profile.release]
 strip = false
