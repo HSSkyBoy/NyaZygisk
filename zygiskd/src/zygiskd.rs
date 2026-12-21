@@ -150,6 +150,9 @@ impl AppContext {
         *self.modules.write().unwrap() = Arc::new(modules);
         self.clear_zn_companions();
         self.prune_zn_brokers();
+        if let Some(work_dir) = TMP_PATH.get() {
+            prune_stale_zn_libs_in(Path::new(work_dir), Path::new(constants::PATH_MODULES_DIR));
+        }
         self.reap_companions();
         info!("Module snapshot refreshed: {} module(s) {:?}", count, names);
         Ok(count)
@@ -517,6 +520,7 @@ fn initialize_globals(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
     let _ = DAEMON_LOCK.set(lock_file);
 
     let work_dir = TMP_PATH.get().unwrap();
+    sweep_stale_tmp_artifacts_in(Path::new(work_dir), Path::new(constants::PATH_MODULES_DIR));
     let boot_salt = utils::read_boot_salt(work_dir);
     CONTROLLER_SOCKET
         .set(utils::monitor_socket_name_with_salt(work_dir, &boot_salt))
@@ -717,11 +721,12 @@ fn try_create_memfd(name: &str) -> std::result::Result<(memfd::Memfd, bool), Err
             match memfd::MemfdOptions::default().allow_sealing(false).create(name) {
                 Ok(m) => Ok((m, false)),
                 Err(memfd::Error::Create(e2)) => {
-                    if e2.raw_os_error() == Some(libc::ENOSYS)
+                    if is_memfd_fallback_error(&e2)
                         && !MEMFD_UNSUPPORTED.swap(true, Ordering::Relaxed)
                     {
                         warn!(
-                            "memfd_create unsupported by kernel (ENOSYS); falling back to unlinked files in TMP_PATH"
+                            "memfd_create unsupported by kernel ({}); falling back to unlinked files in TMP_PATH",
+                            e2
                         );
                     }
                     Err(e2)
@@ -730,17 +735,117 @@ fn try_create_memfd(name: &str) -> std::result::Result<(memfd::Memfd, bool), Err
             }
         }
         Err(memfd::Error::Create(e)) => {
-            if e.raw_os_error() == Some(libc::ENOSYS)
-                && !MEMFD_UNSUPPORTED.swap(true, Ordering::Relaxed)
-            {
+            if is_memfd_fallback_error(&e) && !MEMFD_UNSUPPORTED.swap(true, Ordering::Relaxed) {
                 warn!(
-                    "memfd_create unsupported by kernel (ENOSYS); falling back to unlinked files in TMP_PATH"
+                    "memfd_create unsupported by kernel ({}); falling back to unlinked files in TMP_PATH",
+                    e
                 );
             }
             Err(e)
         }
         Err(other) => Err(Error::other(other)),
     }
+}
+
+fn is_stale_tmp_artifact_name(name: &str) -> bool {
+    name == "zn_modules_state.tmp"
+        || name.starts_with("runtime-ext.")
+        || name.starts_with("native-ext.")
+        || name.starts_with("gfxstats-cache.")
+}
+
+fn is_stale_zn_lib_staging_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".new.")
+}
+
+fn staged_zn_lib_filename(so_path: &Path) -> String {
+    let file_name = so_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("module.so");
+    format!("{:016x}_{}", stable_path_hash64(so_path), file_name)
+}
+
+fn collect_active_zn_lib_filenames(modules_dir: &Path) -> std::collections::HashSet<String> {
+    let mut active = std::collections::HashSet::new();
+    for (_name, mod_dir) in crate::zn_config::iter_active_module_dirs(modules_dir) {
+        let zn_file = mod_dir.join("zn_modules.txt");
+        let Ok(content) = fs::read_to_string(&zn_file) else {
+            continue;
+        };
+        let Ok(canonical_mod) = fs::canonicalize(&mod_dir) else {
+            continue;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let line = line.split('#').next().unwrap_or("");
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() < 2 {
+                continue;
+            }
+            let Some(&lib_subpath) = tokens.last() else {
+                continue;
+            };
+            let candidate = if lib_subpath.starts_with('/') {
+                PathBuf::from(lib_subpath)
+            } else {
+                mod_dir.join(lib_subpath)
+            };
+            let Ok(canonical_lib) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if canonical_lib.starts_with(&canonical_mod) && canonical_lib != canonical_mod {
+                active.insert(staged_zn_lib_filename(&canonical_lib));
+            }
+        }
+    }
+    active
+}
+
+fn prune_stale_zn_libs_in(work_dir: &Path, modules_dir: &Path) {
+    let zn_libs_dir = work_dir.join("zn_libs");
+    let Ok(entries) = fs::read_dir(&zn_libs_dir) else {
+        return;
+    };
+    let active_names = modules_dir
+        .exists()
+        .then(|| collect_active_zn_lib_filenames(modules_dir));
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if is_stale_zn_lib_staging_name(name)
+            || active_names
+                .as_ref()
+                .is_some_and(|active| !active.contains(name))
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn sweep_stale_tmp_artifacts_in(work_dir: &Path, modules_dir: &Path) {
+    if let Ok(entries) = fs::read_dir(work_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let os_name = entry.file_name();
+            if let Some(name) = os_name.to_str()
+                && is_stale_tmp_artifact_name(name)
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    prune_stale_zn_libs_in(work_dir, modules_dir);
 }
 
 struct UnlinkOnDrop(PathBuf);
@@ -823,7 +928,10 @@ fn create_library_fd_in(
                     }
                 }
 
-                return Ok(OwnedFd::from(memfd.into_file()));
+                let rw_fd = OwnedFd::from(memfd.into_file());
+                let ro_file = fs::File::open(format!("/proc/self/fd/{}", rw_fd.as_raw_fd()))
+                    .context("Failed to reopen module memfd read-only")?;
+                return Ok(OwnedFd::from(ro_file));
             }
             Err(e) if is_memfd_fallback_error(&e) => {}
             Err(e) => return Err(e.into()),
@@ -1799,17 +1907,12 @@ fn create_staged_library_fd_in(dir: &Path, so_path: &Path) -> Result<OwnedFd> {
     }
     set_system_file_xattr(dir);
 
-    let file_name = so_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("module.so");
-    let path_hash = stable_path_hash64(so_path);
+    let staged_name = staged_zn_lib_filename(so_path);
     let seq = FALLBACK_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dst = dir.join(format!("{:016x}_{}", path_hash, file_name));
+    let dst = dir.join(&staged_name);
     let staging = dir.join(format!(
-        ".{:016x}_{}.new.{}.{}",
-        path_hash,
-        file_name,
+        ".{}.new.{}.{}",
+        staged_name,
         std::process::id(),
         seq
     ));
@@ -2849,6 +2952,94 @@ mod memfd_fallback_tests {
             "staging temp files leaked: {:?}",
             entries
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_artifact_sweep_preserves_protected_files_and_prunes_expired_zn_libs() {
+        // Protected runtime markers and locks must NEVER match stale patterns.
+        for protected in [
+            ".salt",
+            ".bridge_v2",
+            ".injecting",
+            ".abort_msg",
+            ".ul",
+            "daemon64.lock",
+            "daemon32.lock",
+            "init_monitor.lock",
+            "config.prop",
+            "zn_modules_state",
+        ] {
+            assert!(
+                !is_stale_tmp_artifact_name(protected),
+                "protected file `{protected}` must never match stale tmp pattern"
+            );
+            assert!(
+                !is_stale_zn_lib_staging_name(protected),
+                "protected file `{protected}` must never match stale zn_libs staging pattern"
+            );
+        }
+
+        assert!(is_stale_tmp_artifact_name("runtime-ext.123.0"));
+        assert!(is_stale_tmp_artifact_name("native-ext.456.1"));
+        assert!(is_stale_tmp_artifact_name("gfxstats-cache.789.2"));
+        assert!(is_stale_tmp_artifact_name("zn_modules_state.tmp"));
+        assert!(is_stale_zn_lib_staging_name(".0123456789abcdef_foo.so.new.12.0"));
+        assert!(!is_stale_zn_lib_staging_name("0123456789abcdef_foo.so"));
+
+        let base = std::env::temp_dir().join(format!(
+            "nyazygisk_stale_sweep_test_{}",
+            std::process::id()
+        ));
+        let work = base.join("work");
+        let zn_libs = work.join("zn_libs");
+        let mods = base.join("modules");
+        let active_mod = mods.join("mod_live");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&zn_libs).unwrap();
+        fs::create_dir_all(active_mod.join("lib64")).unwrap();
+
+        let active_so = active_mod.join("lib64/live.so");
+        fs::write(&active_so, b"\x7FELF").unwrap();
+        fs::write(
+            active_mod.join("zn_modules.txt"),
+            "name=zygote64 lib64/live.so\n",
+        )
+        .unwrap();
+        let active_staged_name = staged_zn_lib_filename(&fs::canonicalize(&active_so).unwrap());
+
+        for name in [".salt", ".bridge_v2", ".injecting", ".abort_msg", "daemon64.lock"] {
+            fs::write(work.join(name), b"keep").unwrap();
+        }
+        for name in [
+            "runtime-ext.99.0",
+            "native-ext.99.1",
+            "gfxstats-cache.99.2",
+            "zn_modules_state.tmp",
+        ] {
+            fs::write(work.join(name), b"stale").unwrap();
+        }
+        fs::write(zn_libs.join(&active_staged_name), b"live").unwrap();
+        fs::write(zn_libs.join("deadbeef00000000_old.so"), b"expired").unwrap();
+        fs::write(zn_libs.join(".deadbeef00000000_old.so.new.1.0"), b"staging").unwrap();
+
+        sweep_stale_tmp_artifacts_in(&work, &mods);
+
+        for name in [".salt", ".bridge_v2", ".injecting", ".abort_msg", "daemon64.lock"] {
+            assert!(work.join(name).exists(), "`{name}` must be preserved");
+        }
+        for name in [
+            "runtime-ext.99.0",
+            "native-ext.99.1",
+            "gfxstats-cache.99.2",
+            "zn_modules_state.tmp",
+        ] {
+            assert!(!work.join(name).exists(), "`{name}` must be swept");
+        }
+        assert!(zn_libs.join(&active_staged_name).exists());
+        assert!(!zn_libs.join("deadbeef00000000_old.so").exists());
+        assert!(!zn_libs.join(".deadbeef00000000_old.so.new.1.0").exists());
 
         let _ = fs::remove_dir_all(&base);
     }
