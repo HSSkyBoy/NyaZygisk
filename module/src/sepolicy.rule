@@ -12,14 +12,14 @@ allow zygote zygote unix_stream_socket connectto
 # as u:r:system_server:s0 to the same abstract socket.
 allow system_server zygote unix_stream_socket connectto
 
-allow zygote unlabeled file {read open}
+allow zygote unlabeled file { read open getattr }
 allow zygote zygote capability sys_chroot
 
 allow zygote zygote process execmem
 allow zygote tmpfs file { getattr read write map execute }
-allow zygote appdomain_tmpfs file { getattr read write map execute }
-allow zygote magisk memfd_file {getattr read write map execute}
-allow zygote su memfd_file {getattr read write map execute}
+allow zygote magisk memfd_file { getattr read write map execute }
+allow zygote su memfd_file { getattr read write map execute }
+allow zygote ksu memfd_file { getattr read write map execute }
 allow zygote nsfs file { getattr open read }
 
 # A module library reaches a specializing process as a memfd passed over the control
@@ -30,9 +30,10 @@ allow zygote nsfs file { getattr open read }
 # zygote, which specializes system_server itself. A late-injected system_server loads the
 # same libraries in its own context, and without these the kernel drops the descriptors
 # from the control message and server_specialize runs with no modules at all.
-allow system_server tmpfs file {getattr read write map execute}
-allow system_server magisk memfd_file {getattr read write map execute}
-allow system_server su memfd_file {getattr read write map execute}
+allow system_server tmpfs file { getattr read write map execute }
+allow system_server magisk memfd_file { getattr read write map execute }
+allow system_server su memfd_file { getattr read write map execute }
+allow system_server ksu memfd_file { getattr read write map execute }
 
 # Executable stub pages and JIT caches created inside system_server. Some Zygisk modules
 # running in system_server (e.g. HMA-OSS via PanamaPort/AndroidVMTools) allocate hook

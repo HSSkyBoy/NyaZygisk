@@ -47,6 +47,8 @@ function normalizeCallbackResult(errno, stdout, stderr) {
   });
 }
 
+const EXEC_TIMEOUT_MS = 30000;
+
 async function callExec(bridge, command, options = {}) {
   if (typeof bridge.exec !== "function") {
     throw new Error("Bridge does not provide exec()");
@@ -55,11 +57,12 @@ async function callExec(bridge, command, options = {}) {
   return new Promise((resolve, reject) => {
     const callbackName = getUniqueCallbackName("exec");
     let settled = false;
-    let fallbackTimer = null;
+    let timeoutId = null;
 
     const cleanup = () => {
-      if (fallbackTimer) {
-        clearTimeout(fallbackTimer);
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
       }
       delete window[callbackName];
     };
@@ -73,55 +76,54 @@ async function callExec(bridge, command, options = {}) {
       callback();
     };
 
+    const handleDirectReturn = (value) => {
+      if (value && typeof value.then === "function") {
+        value.then(
+          (resolved) => settle(() => resolve(normalizeResult(resolved))),
+          (error) => settle(() => reject(error)),
+        );
+        return true;
+      }
+      if (value !== undefined) {
+        settle(() => resolve(normalizeResult(value)));
+        return true;
+      }
+      return false;
+    };
+
     window[callbackName] = (errno, stdout, stderr) => {
       settle(() => resolve(normalizeCallbackResult(errno, stdout, stderr)));
     };
 
+    timeoutId = setTimeout(() => {
+      settle(() => reject(new Error(`Bridge exec timed out after ${EXEC_TIMEOUT_MS}ms`)));
+    }, EXEC_TIMEOUT_MS);
+
     try {
-      const result = bridge.exec(command, JSON.stringify(options), callbackName);
-      if (result instanceof Promise) {
-        result.then((value) => {
-          settle(() => resolve(normalizeResult(value)));
-        }).catch((error) => {
-          settle(() => reject(error));
-        });
+      // Sync / 1-arg bridges accept only `(command)`; KernelSU / APatch / WebUIX
+      // callback bridges accept `(command, optionsJson, callbackName)`.
+      const result =
+        bridge.exec.length === 1
+          ? bridge.exec(command)
+          : bridge.exec(command, JSON.stringify(options), callbackName);
+      if (handleDirectReturn(result)) {
         return;
       }
-
-      if (result !== undefined) {
-        settle(() => resolve(normalizeResult(result)));
-        return;
-      }
-
-      fallbackTimer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        try {
-          const fallbackResult = bridge.exec(command);
-          if (fallbackResult instanceof Promise) {
-            fallbackResult
-              .then((value) => settle(() => resolve(normalizeResult(value))))
-              .catch((error) => settle(() => reject(error)));
-          } else {
-            settle(() => resolve(normalizeResult(fallbackResult)));
-          }
-        } catch (fallbackError) {
-          settle(() => reject(fallbackError));
-        }
-      }, 1200);
+      // Async callback bridge: wait for `window[callbackName]` up to `EXEC_TIMEOUT_MS`
+      // without ever re-executing the command.
     } catch (error) {
-      cleanup();
-
+      if (bridge.exec.length === 1) {
+        settle(() => reject(error));
+        return;
+      }
+      // Fall back to 1-arg invocation only when the 3-arg call itself threw synchronously.
       try {
-        const result = bridge.exec(command);
-        if (result instanceof Promise) {
-          result.then((value) => resolve(normalizeResult(value))).catch(reject);
-        } else {
-          resolve(normalizeResult(result));
+        const fallbackResult = bridge.exec(command);
+        if (!handleDirectReturn(fallbackResult)) {
+          settle(() => reject(error));
         }
       } catch (fallbackError) {
-        reject(fallbackError);
+        settle(() => reject(fallbackError));
       }
     }
   });
@@ -152,4 +154,5 @@ async function exec(command, options = {}) {
 
 window.NeoZygiskWebUi = {
   exec,
+  getBridge,
 };
