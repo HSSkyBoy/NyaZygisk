@@ -14,11 +14,180 @@ on:
   pull_request:
   merge_group:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  checks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust nightly
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustup override set nightly
+
+      - name: Run zygiskd host unit tests
+        run: |
+          set -euo pipefail
+          cargo +nightly test --manifest-path zygiskd/Cargo.toml
+
+      - name: Run C++23 ASan/UBSan host unit tests
+        run: |
+          set -euo pipefail
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          cat > "$TMP_DIR/host_tests.cpp" << 'EOF'
+          #include <cassert>
+          #include <cstdint>
+          #include <cstring>
+          #include <string>
+          #include <string_view>
+          #include <vector>
+
+          #include "cfi.hpp"
+          #include "init_bridge_protocol.hpp"
+          #include "obfuscated_string.hpp"
+          #include "relocate.hpp"
+
+          int main() {
+              // 1. CFI shadow mark/clear granule accounting & bounds checks
+              std::vector<uint16_t> shadow(32, linker::kCfiInvalidShadow);
+              shadow[1] = 0x1234;  // existing valid CFI entry must not be overwritten or cleared
+              const uintptr_t s_start = reinterpret_cast<uintptr_t>(shadow.data());
+              const uintptr_t s_end = s_start + shadow.size() * sizeof(uint16_t);
+              std::vector<uintptr_t> flipped;
+              const int marked = linker::CfiMarkUncheckedRange(
+                  s_start, s_end, 0, 3 * linker::kCfiGranuleSize, &flipped);
+              assert(marked == 2);
+              assert(flipped.size() == 2 && flipped[0] == 0 && flipped[1] == 2);
+              assert(shadow[0] == linker::kCfiUncheckedShadow);
+              assert(shadow[1] == 0x1234);
+              assert(shadow[2] == linker::kCfiUncheckedShadow);
+              const uintptr_t safe_list[2] = {0, 1};
+              const int cleared = linker::CfiClearUncheckedRange(s_start, s_end, safe_list);
+              assert(cleared == 1);
+              assert(shadow[0] == linker::kCfiInvalidShadow);
+              assert(shadow[1] == 0x1234);
+              assert(shadow[2] == linker::kCfiUncheckedShadow);
+
+              // 2. APS2 packed relocation & RELR decoder sanity + malformed input rejection
+              const uint8_t bad_magic[] = {'B', 'A', 'D', '!'};
+              assert(!linker::ForEachPackedReloc(bad_magic, sizeof(bad_magic), [](auto, auto, auto) {}));
+              const uint8_t truncated_sleb[] = {'A', 'P', 'S', '2', 0x80};
+              assert(!linker::ForEachPackedReloc(truncated_sleb, sizeof(truncated_sleb), [](auto, auto, auto) {}));
+              const uint8_t valid_aps2[] = {'A', 'P', 'S', '2', 1, 0x10, 1, 0, 0x08, 0x08};
+              int aps2_count = 0;
+              assert(linker::ForEachPackedReloc(
+                  valid_aps2, sizeof(valid_aps2),
+                  [&](ElfW(Addr) off, uint64_t info, int64_t addend) {
+                      ++aps2_count;
+                      assert(off == 0x18);
+                      assert(info == 0x08);
+                      assert(addend == 0);
+                  }));
+              assert(aps2_count == 1);
+              const ElfW(Relr) relr_tbl[] = {0x1000, 0b1011};
+              std::vector<uintptr_t> relr_addrs;
+              linker::ForEachRelr(relr_tbl, 2, 0x20000, [&](ElfW(Addr) *addr) {
+                  relr_addrs.push_back(reinterpret_cast<uintptr_t>(addr));
+              });
+              assert(relr_addrs.size() == 3);
+              assert(relr_addrs[0] == 0x21000);
+              assert(relr_addrs[1] == 0x21000 + sizeof(ElfW(Addr)));
+              assert(relr_addrs[2] == 0x21000 + 3 * sizeof(ElfW(Addr)));
+
+              // 3. ObfuscatedString decode + ScopedWipe
+              constexpr ObfuscatedString kTestStr("nyazygisk-test", 0x3d);
+              char buf[kTestStr.size()] = {};
+              {
+                  ScopedWipe wipe(buf);
+                  assert(kTestStr.decode(buf) == "nyazygisk-test");
+              }
+              for (char c : buf) assert(c == 0);
+
+              // 4. Bit-for-bit Rust/C++ FNV-1a domain-separated socket vectors
+              constexpr std::string_view kWork = "/data/system_de/0/.nz";
+              constexpr std::string_view kSalt = "0123456789abcdef0123456789abcdef";
+              assert(init_bridge::fnv1a64_domain("d64a", kWork, kSalt) == 0x199b72ba5b762043ULL);
+              assert(init_bridge::fnv1a64_domain("d64b", kWork, kSalt) == 0xaa9d7005b65cf098ULL);
+              assert(init_bridge::fnv1a64_domain("d32a", kWork, kSalt) == 0xf90f72d06b5e0e2cULL);
+              assert(init_bridge::fnv1a64_domain("d32b", kWork, kSalt) == 0xf7fc6301916437d7ULL);
+              char sock_name[init_bridge::kSocketNameCap] = {};
+              init_bridge::format_abstract_socket_name(kWork, kSalt, sock_name);
+              assert(sock_name[0] == '\0');
+              assert(std::string_view(sock_name + 1, 32) == "5fc64b7f5a92fdac5eb33bb080992757");
+              return 0;
+          }
+          EOF
+          g++ -std=c++23 -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined -Wall -Wextra \
+            -DZYGISK_INJECTOR_NO_LOG \
+            -Iloader/src/include -Iloader/src/linker \
+            loader/src/linker/cfi.cpp loader/src/linker/relocate.cpp "$TMP_DIR/host_tests.cpp" \
+            -o "$TMP_DIR/host_tests"
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "$TMP_DIR/host_tests"
+
+      - name: Lint shell scripts, WebUI JS, sepolicy, LF, and JNI hooks
+        run: |
+          set -euo pipefail
+          for f in module/src/*.sh; do
+            sh -n "$f"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s sh -S error module/src/*.sh
+          fi
+          for f in module/src/webroot/*.js; do
+            node --check "$f"
+          done
+          if grep -nE '[;*]' module/src/sepolicy.rule; then
+            echo "::error::module/src/sepolicy.rule must not contain ';' or '*'"
+            exit 1
+          fi
+          python3 -B -c 'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), filename=p) for p in sys.argv[1:]]' \
+            scripts/audit_release.py loader/src/injector/gen_jni_hooks.py
+          python3 -B loader/src/injector/gen_jni_hooks.py --check
+          python3 -B - << 'EOF'
+          from pathlib import Path
+          import sys
+
+          roots = [
+              Path("zygiskd/src"),
+              Path("loader/src/common"),
+              Path("loader/src/include"),
+              Path("loader/src/init_bridge"),
+              Path("loader/src/injector"),
+              Path("loader/src/linker"),
+              Path("loader/src/ptracer"),
+              Path("module/src"),
+              Path("scripts"),
+              Path(".github/workflows"),
+          ]
+          bad = []
+          for root in roots:
+              if not root.exists():
+                  continue
+              for p in sorted(root.rglob("*")):
+                  if "__pycache__" in p.parts or p.suffix == ".pyc":
+                      continue
+                  if p.is_file() and b"\r" in p.read_bytes():
+                      bad.append(str(p))
+          if bad:
+              print("CRLF detected in:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("Pure LF verified across all first-party source trees.")
+          EOF
+
   build:
     runs-on: ubuntu-latest
 
@@ -31,6 +200,7 @@ jobs:
         with:
           submodules: "recursive"
           fetch-depth: 0 # Needed for versioning from git history
+          persist-credentials: false
 
       - name: Setup Java
         uses: actions/setup-java@v5
@@ -107,6 +277,14 @@ jobs:
           unzip "$RELEASE_ZIP" -d "release-artifact"
           unzip "$DEBUG_ZIP" -d "debug-artifact"
 
+      - name: Audit Release ZIP binaries and hashes
+        if: success()
+        env:
+          RELEASE_ZIP: ${{ steps.prepare_artifacts.outputs.RELEASE_ZIP }}
+        run: |
+          set -euo pipefail
+          python3 scripts/audit_release.py "$RELEASE_ZIP"
+
       - name: Upload Release Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -132,7 +310,10 @@ jobs:
           path: zygiskd/build/symbols/debug/
 
       - name: Publish artifacts to Telegram
-        if: success() && github.event_name != 'pull_request'
+        if: >-
+          success()
+          && github.event_name == 'push'
+          && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -163,7 +344,7 @@ jobs:
           escape_html() {
             sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
           }
-          trim_caption_message() {
+          trim_raw_message() {
             local text="$1"
             local limit="$2"
 
@@ -187,7 +368,6 @@ jobs:
           SAFE_TITLE=$(printf '%s' "$TITLE" | escape_html)
           SAFE_BRANCH=$(printf '%s' "$BRANCH" | escape_html)
           SAFE_PRIMARY_AUTHOR=$(printf '%s' "$PRIMARY_AUTHOR" | escape_html)
-          SAFE_MESSAGE=$(printf '%s' "$COMMIT_MESSAGE" | sed -e 's/\r//g' | escape_html)
 
           NL=$'\n'
           CAPTION_PREFIX="<b>${SAFE_TITLE}</b>${NL}"
@@ -199,12 +379,28 @@ jobs:
           MAX_CAPTION_LENGTH=1024
           MESSAGE_WRAPPER_LENGTH=24
           AVAILABLE_MESSAGE_LENGTH=$((MAX_CAPTION_LENGTH - ${#CAPTION_PREFIX} - ${#CAPTION_SUFFIX} - MESSAGE_WRAPPER_LENGTH))
-          SAFE_MESSAGE=$(trim_caption_message "$SAFE_MESSAGE" "$AVAILABLE_MESSAGE_LENGTH")
+
+          # Truncate raw message BEFORE HTML-escaping so entities (&amp;, &lt;, &gt;) are never split mid-token.
+          RAW_MESSAGE=$(printf '%s' "$COMMIT_MESSAGE" | tr -d '\r')
+          RAW_LIMIT="$AVAILABLE_MESSAGE_LENGTH"
+          SAFE_MESSAGE=""
+          while [ "$RAW_LIMIT" -ge 0 ]; do
+            TRIMMED_RAW=$(trim_raw_message "$RAW_MESSAGE" "$RAW_LIMIT")
+            SAFE_MESSAGE=$(printf '%s' "$TRIMMED_RAW" | escape_html)
+            if [ "${#SAFE_MESSAGE}" -le "$AVAILABLE_MESSAGE_LENGTH" ] || [ "$RAW_LIMIT" -eq 0 ]; then
+              break
+            fi
+            OVERFLOW=$((${#SAFE_MESSAGE} - AVAILABLE_MESSAGE_LENGTH))
+            RAW_LIMIT=$((RAW_LIMIT - OVERFLOW))
+            if [ "$RAW_LIMIT" -lt 0 ]; then
+              RAW_LIMIT=0
+            fi
+          done
           CAPTION="${CAPTION_PREFIX}<blockquote>${SAFE_MESSAGE}</blockquote>${CAPTION_SUFFIX}"
 
           CURL_ARGS=(
             --silent --show-error --fail
-            --request POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument"
+            --request POST
             --form "chat_id=${TG_CHAT_ID}"
             --form "document=@${RELEASE_ZIP}"
             --form "parse_mode=HTML"
@@ -216,5 +412,7 @@ jobs:
           fi
 
           echo "Uploading $(basename "$RELEASE_ZIP") to Telegram..."
-          curl "${CURL_ARGS[@]}" >/dev/null
+          # Pass TG_BOT_TOKEN via curl config stdin rather than CLI argv.
+          printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$TG_BOT_TOKEN" \
+            | curl --config - "${CURL_ARGS[@]}" >/dev/null
           echo "Upload completed."
