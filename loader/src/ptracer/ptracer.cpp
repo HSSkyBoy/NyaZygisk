@@ -11,6 +11,7 @@
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/system_properties.h>
 #include <sys/time.h>
@@ -129,15 +130,100 @@ bool set_thread_sockcreate(const char *ctx) {
     return wrote == static_cast<ssize_t>(len);
 }
 
+bool fill_random_bytes(uint8_t *buf, size_t len) {
+    size_t filled = 0;
+#if defined(SYS_getrandom)
+    while (filled < len) {
+        const long n = syscall(SYS_getrandom, buf + filled, len - filled, 0);
+        if (n > 0) {
+            filled += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == ENOSYS && filled == 0) break;
+        return false;
+    }
+    if (filled == len) return true;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (filled < len) {
+        const ssize_t n = read(fd, buf + filled, len - filled);
+        if (n > 0) {
+            filled += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        close(fd);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+
+class ScopedRemoteFd {
+public:
+    ScopedRemoteFd() = default;
+    ScopedRemoteFd(int pid, user_regs_struct &regs, uintptr_t close_fn, uintptr_t ret_addr, int fd)
+        : pid_(pid), regs_(&regs), close_fn_(close_fn), ret_addr_(ret_addr), fd_(fd) {}
+    ~ScopedRemoteFd() { reset(); }
+
+    ScopedRemoteFd(const ScopedRemoteFd &) = delete;
+    ScopedRemoteFd &operator=(const ScopedRemoteFd &) = delete;
+    ScopedRemoteFd(ScopedRemoteFd &&o) noexcept
+        : pid_(o.pid_),
+          regs_(o.regs_),
+          close_fn_(o.close_fn_),
+          ret_addr_(o.ret_addr_),
+          fd_(std::exchange(o.fd_, -1)) {}
+    ScopedRemoteFd &operator=(ScopedRemoteFd &&o) noexcept {
+        if (this != &o) {
+            reset();
+            pid_ = o.pid_;
+            regs_ = o.regs_;
+            close_fn_ = o.close_fn_;
+            ret_addr_ = o.ret_addr_;
+            fd_ = std::exchange(o.fd_, -1);
+        }
+        return *this;
+    }
+
+    int get() const noexcept { return fd_; }
+    int release() noexcept { return std::exchange(fd_, -1); }
+    void reset(int new_fd = -1) {
+        if (fd_ >= 0 && regs_ != nullptr && close_fn_ != 0) {
+            std::vector<long> cargs{fd_};
+            (void) remote_call(pid_, *regs_, close_fn_, ret_addr_, cargs);
+        }
+        fd_ = new_fd;
+    }
+
+private:
+    int pid_ = -1;
+    user_regs_struct *regs_ = nullptr;
+    uintptr_t close_fn_ = 0;
+    uintptr_t ret_addr_ = 0;
+    int fd_ = -1;
+};
+
 bool create_socketpair_in_ctx(int domain, int type, int sv[2], const std::string &ctx) {
     const bool selinux_on = !ctx.empty() && access("/sys/fs/selinux/enforce", F_OK) == 0;
-    bool set_ctx = selinux_on && set_thread_sockcreate(ctx.c_str());
+    bool set_ctx = false;
+    if (selinux_on) {
+        set_ctx = set_thread_sockcreate(ctx.c_str());
+        if (!set_ctx) {
+            LOGW("ZN_OTHER: failed to set sockcreate to '%s' (errno=%d), falling back to tracer ctx",
+                 ctx.c_str(), errno);
+        }
+    }
     int rc = socketpair(domain, type, 0, sv);
     int saved = errno;
     if (set_ctx) (void) set_thread_sockcreate(nullptr);
     errno = saved;
     if (rc == 0) return true;
     if (set_ctx) {
+        LOGW("ZN_OTHER: socketpair in ctx '%s' failed (errno=%d), falling back to tracer ctx",
+             ctx.c_str(), saved);
         return socketpair(domain, type, 0, sv) == 0;
     }
     return false;
@@ -364,60 +450,81 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     RemoteStackCleaner stack_cleaner{pid, {}};
 
     uintptr_t remote_handle = 0;
-    int remote_boot_fd = -1;
+    ScopedRemoteFd remote_boot_fd;
 
     if (mode == TraceMode::ZN_OTHER) {
         auto socket_fn = find_func_addr(pid, local_map, map, "libc.so", "socket");
+        auto setsockopt_fn = find_func_addr(pid, local_map, map, "libc.so", "setsockopt");
         auto bind_fn = find_func_addr(pid, local_map, map, "libc.so", "bind");
         auto recvmsg_fn = find_func_addr(pid, local_map, map, "libc.so", "recvmsg");
         auto close_fn = find_func_addr(pid, local_map, map, "libc.so", "close");
         auto android_dlopen_ext_fn =
             find_func_addr(pid, local_map, map, "libdl.so", "android_dlopen_ext");
-        if (!socket_fn || !bind_fn || !recvmsg_fn || !close_fn || !android_dlopen_ext_fn) {
+        if (!socket_fn || !setsockopt_fn || !bind_fn || !recvmsg_fn || !close_fn ||
+            !android_dlopen_ext_fn) {
             LOGE("ZN_OTHER: missing required remote syscall/dl symbols");
             return false;
         }
+        const auto close_fn_addr = reinterpret_cast<uintptr_t>(close_fn);
+        const auto ret_addr = reinterpret_cast<uintptr_t>(libc_return_addr);
 
         std::vector<long> args{AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0};
         bool call_ok = false;
-        auto rsock_ret = remote_call(pid, regs, reinterpret_cast<uintptr_t>(socket_fn),
-                                     reinterpret_cast<uintptr_t>(libc_return_addr), args, &call_ok);
+        auto rsock_ret =
+            remote_call(pid, regs, reinterpret_cast<uintptr_t>(socket_fn), ret_addr, args, &call_ok);
         if (!call_ok || static_cast<int>(rsock_ret) < 0) {
             LOGE("ZN_OTHER: remote socket() failed");
             return false;
         }
-        const int rsock = static_cast<int>(rsock_ret);
-        auto close_remote_fd = [&](int rfd) {
-            if (rfd < 0) return;
-            std::vector<long> cargs{rfd};
-            (void) remote_call(pid, regs, reinterpret_cast<uintptr_t>(close_fn),
-                               reinterpret_cast<uintptr_t>(libc_return_addr), cargs);
-        };
+        ScopedRemoteFd rsock(pid, regs, close_fn_addr, ret_addr, static_cast<int>(rsock_ret));
 
-        struct sockaddr_un addr{};
-        addr.sun_family = AF_UNIX;
-        const int nlen = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "z_%d_%d",
-                                  getpid(), pid);
-        const socklen_t addrlen = static_cast<socklen_t>(sizeof(sa_family_t) + 1 + nlen);
-        auto remote_addr = stack_cleaner.push_raw(regs, &addr, sizeof(addr));
-        if (!remote_addr) {
-            close_remote_fd(rsock);
+        const int passcred = 1;
+        auto remote_passcred = stack_cleaner.push_raw(regs, &passcred, sizeof(passcred));
+        if (!remote_passcred) return false;
+        args = {rsock.get(), SOL_SOCKET, SO_PASSCRED, static_cast<long>(remote_passcred),
+                static_cast<long>(sizeof(passcred))};
+        call_ok = false;
+        auto opt_ret = remote_call(pid, regs, reinterpret_cast<uintptr_t>(setsockopt_fn), ret_addr,
+                                   args, &call_ok);
+        if (!call_ok || static_cast<int>(opt_ret) != 0) {
+            LOGE("ZN_OTHER: remote setsockopt(SO_PASSCRED) failed");
             return false;
         }
-        args = {rsock, static_cast<long>(remote_addr), static_cast<long>(addrlen)};
+
+        std::array<uint8_t, 16> rand_bytes{};
+        if (!fill_random_bytes(rand_bytes.data(), rand_bytes.size())) {
+            PLOGE("ZN_OTHER: failed to generate random bootstrap socket name");
+            return false;
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        char sock_name[33] = {};
+        for (size_t i = 0; i < rand_bytes.size(); ++i) {
+            sock_name[i * 2] = kHex[(rand_bytes[i] >> 4) & 0x0Fu];
+            sock_name[i * 2 + 1] = kHex[rand_bytes[i] & 0x0Fu];
+        }
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const int nlen = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%s", sock_name);
+        if (nlen <= 0 || static_cast<size_t>(nlen) >= sizeof(addr.sun_path) - 1) {
+            LOGE("ZN_OTHER: invalid abstract socket name length %d", nlen);
+            return false;
+        }
+        const socklen_t addrlen = static_cast<socklen_t>(sizeof(sa_family_t) + 1 + nlen);
+        auto remote_addr = stack_cleaner.push_raw(regs, &addr, sizeof(addr));
+        if (!remote_addr) return false;
+
+        args = {rsock.get(), static_cast<long>(remote_addr), static_cast<long>(addrlen)};
         call_ok = false;
-        auto bind_ret = remote_call(pid, regs, reinterpret_cast<uintptr_t>(bind_fn),
-                                    reinterpret_cast<uintptr_t>(libc_return_addr), args, &call_ok);
+        auto bind_ret =
+            remote_call(pid, regs, reinterpret_cast<uintptr_t>(bind_fn), ret_addr, args, &call_ok);
         if (!call_ok || static_cast<int>(bind_ret) != 0) {
             LOGE("ZN_OTHER: remote bind() failed");
-            close_remote_fd(rsock);
             return false;
         }
 
         int lsock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         if (lsock < 0) {
             PLOGE("ZN_OTHER: local socket");
-            close_remote_fd(rsock);
             return false;
         }
         uint8_t send_byte = 1;
@@ -448,7 +555,6 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         if (sent != static_cast<ssize_t>(sizeof(send_byte))) {
             errno = send_errno;
             PLOGE("ZN_OTHER: sendmsg SCM_RIGHTS");
-            close_remote_fd(rsock);
             return false;
         }
 
@@ -456,7 +562,9 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         auto remote_dummy = stack_cleaner.push_raw(regs, &dummy_rx, sizeof(dummy_rx));
         struct iovec riov{.iov_base = reinterpret_cast<void *>(remote_dummy), .iov_len = sizeof(dummy_rx)};
         auto remote_iov = stack_cleaner.push_raw(regs, &riov, sizeof(riov));
-        std::array<char, CMSG_SPACE(sizeof(int) * 2)> rctrl{};
+        alignas(struct cmsghdr)
+            std::array<char, CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int) * 2)>
+                rctrl{};
         auto remote_cmsg = stack_cleaner.push_raw(regs, rctrl.data(), rctrl.size());
         struct msghdr rmsg{};
         rmsg.msg_iov = reinterpret_cast<struct iovec *>(remote_iov);
@@ -464,16 +572,13 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         rmsg.msg_control = reinterpret_cast<void *>(remote_cmsg);
         rmsg.msg_controllen = rctrl.size();
         auto remote_rmsg = stack_cleaner.push_raw(regs, &rmsg, sizeof(rmsg));
-        if (!remote_dummy || !remote_iov || !remote_cmsg || !remote_rmsg) {
-            close_remote_fd(rsock);
-            return false;
-        }
+        if (!remote_dummy || !remote_iov || !remote_cmsg || !remote_rmsg) return false;
 
-        args = {rsock, static_cast<long>(remote_rmsg), MSG_CMSG_CLOEXEC};
+        args = {rsock.get(), static_cast<long>(remote_rmsg), MSG_DONTWAIT | MSG_CMSG_CLOEXEC};
         call_ok = false;
-        auto recvd = remote_call(pid, regs, reinterpret_cast<uintptr_t>(recvmsg_fn),
-                                 reinterpret_cast<uintptr_t>(libc_return_addr), args, &call_ok);
-        close_remote_fd(rsock);
+        auto recvd = remote_call(pid, regs, reinterpret_cast<uintptr_t>(recvmsg_fn), ret_addr,
+                                 args, &call_ok);
+        rsock.reset();
         if (!call_ok || static_cast<ssize_t>(recvd) != 1) {
             LOGE("ZN_OTHER: remote recvmsg() failed (ret=%zd)", static_cast<ssize_t>(recvd));
             return false;
@@ -489,33 +594,62 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         out_msg.msg_control = rctrl.data();
         out_msg.msg_controllen =
             std::min(static_cast<size_t>(out_msg.msg_controllen), rctrl.size());
-        auto *rcmsg = CMSG_FIRSTHDR(&out_msg);
-        int passed_fds[2] = {-1, -1};
-        if (!rcmsg || rcmsg->cmsg_level != SOL_SOCKET || rcmsg->cmsg_type != SCM_RIGHTS ||
-            rcmsg->cmsg_len < CMSG_LEN(sizeof(int) * 2)) {
-            LOGE("ZN_OTHER: target failed to receive SCM_RIGHTS descriptors (flags=0x%x)",
+
+        std::vector<int> received_fds;
+        struct ucred peer_cred{};
+        bool has_cred = false;
+        for (auto *cmsg = CMSG_FIRSTHDR(&out_msg); cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&out_msg, cmsg)) {
+            if (cmsg->cmsg_level != SOL_SOCKET) continue;
+            if (cmsg->cmsg_type == SCM_CREDENTIALS &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
+                memcpy(&peer_cred, CMSG_DATA(cmsg), sizeof(peer_cred));
+                has_cred = true;
+            } else if (cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                const size_t data_bytes = cmsg->cmsg_len - CMSG_LEN(0);
+                const size_t fd_count = data_bytes / sizeof(int);
+                const auto *fd_ptr = CMSG_DATA(cmsg);
+                for (size_t i = 0; i < fd_count; ++i) {
+                    int rfd = -1;
+                    memcpy(&rfd, fd_ptr + i * sizeof(int), sizeof(int));
+                    received_fds.push_back(rfd);
+                }
+            }
+        }
+
+        auto close_all_received = [&]() {
+            for (int rfd : received_fds) {
+                ScopedRemoteFd guard(pid, regs, close_fn_addr, ret_addr, rfd);
+            }
+        };
+
+        if ((out_msg.msg_flags & MSG_CTRUNC) != 0) {
+            LOGE("ZN_OTHER: target recvmsg cmsg truncated (flags=0x%x)", out_msg.msg_flags);
+            close_all_received();
+            return false;
+        }
+        if (!has_cred || peer_cred.pid != getpid() || peer_cred.uid != 0) {
+            LOGE("ZN_OTHER: peer credential mismatch (has_cred=%d pid=%d expected=%d uid=%u)",
+                 has_cred ? 1 : 0, peer_cred.pid, getpid(), peer_cred.uid);
+            close_all_received();
+            return false;
+        }
+        if (received_fds.size() != 2 || received_fds[0] < 0 || received_fds[1] < 0) {
+            LOGE("ZN_OTHER: unexpected SCM_RIGHTS fd count=%zu (flags=0x%x)", received_fds.size(),
                  out_msg.msg_flags);
+            close_all_received();
             return false;
         }
-        memcpy(passed_fds, CMSG_DATA(rcmsg), sizeof(passed_fds));
-        const int remote_lib_fd = passed_fds[0];
-        remote_boot_fd = passed_fds[1];
-        if (remote_lib_fd < 0 || remote_boot_fd < 0) {
-            close_remote_fd(remote_lib_fd);
-            close_remote_fd(remote_boot_fd);
-            return false;
-        }
+
+        ScopedRemoteFd remote_lib_fd(pid, regs, close_fn_addr, ret_addr, received_fds[0]);
+        remote_boot_fd = ScopedRemoteFd(pid, regs, close_fn_addr, ret_addr, received_fds[1]);
 
         auto remote_lib_name = stack_cleaner.push(regs, "libzygisk.so");
         android_dlextinfo dlext{};
         dlext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
-        dlext.library_fd = remote_lib_fd;
+        dlext.library_fd = remote_lib_fd.get();
         auto remote_dlext = stack_cleaner.push_raw(regs, &dlext, sizeof(dlext));
-        if (!remote_lib_name || !remote_dlext) {
-            close_remote_fd(remote_lib_fd);
-            close_remote_fd(remote_boot_fd);
-            return false;
-        }
+        if (!remote_lib_name || !remote_dlext) return false;
         // Use a non-executable address inside the target main executable as the
         // return address so bionic resolves the caller to somain's default linker
         // namespace rather than libc.so's com_android_runtime namespace.
@@ -540,10 +674,9 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             LOGE("ZN_OTHER: android_dlopen_ext did not return cleanly in pid %d", pid);
             return false;
         }
-        close_remote_fd(remote_lib_fd);
+        remote_lib_fd.reset();
         if (remote_handle == 0) {
-            close_remote_fd(remote_boot_fd);
-            remote_boot_fd = -1;
+            remote_boot_fd.reset();
         }
     } else {
         auto dlopen_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlopen");
@@ -713,10 +846,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             }
         });
 
+        // Hand ownership of remote_boot_fd to injector entry() before invoking it.
+        const int handed_boot_fd = remote_boot_fd.release();
         args.clear();
         args.push_back(reinterpret_cast<uintptr_t>(start_addr));
         args.push_back(block_size);
-        args.push_back(static_cast<long>(static_cast<uintptr_t>(remote_boot_fd)));
+        args.push_back(static_cast<long>(static_cast<uintptr_t>(handed_boot_fd)));
         args.push_back(mode);
         // Config arrives in the bootstrap header for this mode; keep the 5th slot defined.
         args.push_back(0);
