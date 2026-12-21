@@ -1,17 +1,29 @@
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
 // src/root_impl/apatch.rs
 
 //! Detection and interaction logic for the APatch root solution.
 
 use crate::constants::MIN_APATCH_VERSION;
-use anyhow::{Context, Result};
-use log::debug;
-use std::{
-    fs::File,
-    io::{BufRead, BufReader},
-    process::{Command, Stdio},
-};
+use log::{debug, warn};
+use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+pub const APATCH_CONFIG_DIR: &str = "/data/adb/ap";
+pub const APATCH_CONFIG_FILE_NAME: &str = "package_config";
 
 const CONFIG_FILE: &str = "/data/adb/ap/package_config";
+const APD_FALLBACK_BIN: &str = "/data/adb/apd";
 const PER_USER_RANGE: u32 = 100_000;
 
 /// Represents the detected version status of APatch.
@@ -20,84 +32,182 @@ pub enum Version {
     TooOld,
 }
 
-/// Represents a single entry in the APatch configuration file.
-#[derive(Debug)]
-struct PackageInfo {
-    uid: i32,
-    exclude: bool, // Corresponds to denylist
-    allow: bool,   // Corresponds to root access
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct FileStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedConfig {
+    granted_uids: HashSet<i32>,
+    excluded_uids: HashSet<i32>,
+}
+
+#[derive(Default)]
+struct ApatchState {
+    loaded: bool,
+    stamp: Option<FileStamp>,
+    config: ParsedConfig,
+}
+
+/// True while `inotify` holds an active watch on `/data/adb/ap`.
+static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STATE: Mutex<Option<ApatchState>> = Mutex::new(None);
+
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn query_apd_version(bin: &str) -> Option<i32> {
+    let output = Command::new(bin)
+        .arg("-V")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version_str = String::from_utf8(output.stdout).ok()?;
+    version_str.split_whitespace().nth(1)?.parse::<i32>().ok()
 }
 
 /// Detects if APatch is installed and if its version is supported.
 pub fn detect_version() -> Option<Version> {
-    Command::new("apd")
-        .arg("-V")
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()
-        .and_then(|child| child.wait_with_output().ok())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|version_str| version_str.split_whitespace().nth(1)?.parse::<i32>().ok())
-        .map(|version| {
-            if version >= MIN_APATCH_VERSION {
-                Version::Supported
-            } else {
-                Version::TooOld
-            }
-        })
+    let version = query_apd_version("apd").or_else(|| query_apd_version(APD_FALLBACK_BIN))?;
+    if version >= MIN_APATCH_VERSION {
+        Some(Version::Supported)
+    } else {
+        Some(Version::TooOld)
+    }
 }
 
-/// Parses the APatch package configuration file.
-fn parse_config_file() -> Result<Vec<PackageInfo>> {
-    let file = File::open(CONFIG_FILE).context("Failed to open APatch config file")?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
+/// Parses APatch `package_config` CSV (`pkg,exclude,allow,uid,to_uid,sctx`).
+fn parse_package_config(content: &str) -> ParsedConfig {
+    let mut parsed = ParsedConfig::default();
+    let mut saw_first_data_or_header = false;
 
-    // Skip the header row.
-    reader.read_line(&mut line)?;
-    line.clear();
-
-    let mut result = Vec::new();
-    while reader.read_line(&mut line)? > 0 {
-        let parts: Vec<&str> = line.trim().split(',').collect();
-        if parts.len() >= 6 {
-            if let (Ok(exclude), Ok(allow), Ok(uid)) = (
-                parts[1].parse::<u8>(),
-                parts[2].parse::<u8>(),
-                parts[3].parse::<i32>(),
-            ) {
-                result.push(PackageInfo {
-                    uid,
-                    exclude: exclude == 1,
-                    allow: allow == 1,
-                });
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        if !saw_first_data_or_header {
+            saw_first_data_or_header = true;
+            if parts.first().copied() == Some("pkg")
+                && parts.get(1).copied() == Some("exclude")
+                && parts.get(2).copied() == Some("allow")
+            {
+                continue;
             }
         }
-        line.clear();
+        if parts.len() < 6 {
+            warn!(
+                "APatch package_config: skipping malformed row {} (expected >= 6 columns): {:?}",
+                idx + 1,
+                trimmed
+            );
+            continue;
+        }
+        let exclude = parts.get(1).and_then(|v| v.trim().parse::<u8>().ok());
+        let allow = parts.get(2).and_then(|v| v.trim().parse::<u8>().ok());
+        let uid = parts.get(3).and_then(|v| v.trim().parse::<i32>().ok());
+        match (exclude, allow, uid) {
+            (Some(ex @ (0 | 1)), Some(al @ (0 | 1)), Some(u)) if u >= 0 => {
+                if al == 1 {
+                    parsed.granted_uids.insert(u);
+                }
+                if ex == 1 {
+                    parsed.excluded_uids.insert(u);
+                }
+            }
+            _ => {
+                warn!(
+                    "APatch package_config: skipping malformed row {}: {:?}",
+                    idx + 1,
+                    trimmed
+                );
+            }
+        }
     }
-    Ok(result)
+
+    parsed
+}
+
+fn reload_locked(state: &mut ApatchState, force: bool) -> bool {
+    let stamp = file_stamp(CONFIG_FILE);
+    if !force && state.loaded && state.stamp == stamp {
+        return false;
+    }
+
+    let parsed = match fs::read_to_string(CONFIG_FILE) {
+        Ok(content) => parse_package_config(&content),
+        Err(e) if e.kind() == ErrorKind::NotFound => ParsedConfig::default(),
+        Err(e) => {
+            debug!("Could not read APatch config file: {}", e);
+            return false;
+        }
+    };
+
+    let changed = !state.loaded || state.config != parsed;
+    state.loaded = true;
+    state.stamp = stamp;
+    state.config = parsed;
+    changed
+}
+
+fn with_state<R>(f: impl FnOnce(&mut ApatchState) -> R) -> R {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(ApatchState::default);
+    f(state)
+}
+
+pub(crate) fn init() {
+    with_state(|state| {
+        let _ = reload_locked(state, true);
+    });
+}
+
+pub(crate) fn is_cacheable() -> bool {
+    WATCHER_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_watcher_active(active: bool) {
+    WATCHER_ACTIVE.store(active, Ordering::Release);
+}
+
+pub(crate) fn reload_if_changed() -> bool {
+    with_state(|state| reload_locked(state, false))
+}
+
+pub(crate) fn force_reload() -> bool {
+    with_state(|state| reload_locked(state, true))
 }
 
 /// Checks if a UID is configured to have root access in APatch.
 pub fn uid_granted_root(uid: i32) -> bool {
-    match parse_config_file() {
-        Ok(packages) => packages.iter().any(|pkg| pkg.uid == uid && pkg.allow),
-        Err(e) => {
-            debug!("Could not check APatch root grant status: {}", e);
-            false
+    with_state(|state| {
+        if !state.loaded || !WATCHER_ACTIVE.load(Ordering::Acquire) {
+            let _ = reload_locked(state, false);
         }
-    }
+        state.config.granted_uids.contains(&uid)
+    })
 }
 
 /// Checks if a UID is on the denylist in APatch.
 pub fn uid_should_umount(uid: i32) -> bool {
-    match parse_config_file() {
-        Ok(packages) => packages.iter().any(|pkg| pkg.uid == uid && pkg.exclude),
-        Err(e) => {
-            debug!("Could not check APatch denylist status: {}", e);
-            false
+    with_state(|state| {
+        if !state.loaded || !WATCHER_ACTIVE.load(Ordering::Acquire) {
+            let _ = reload_locked(state, false);
         }
-    }
+        state.config.excluded_uids.contains(&uid)
+    })
 }
 
 /// Checks if a UID belongs to the APatch manager app (multi-user app_id match).
@@ -109,4 +219,35 @@ pub fn uid_is_manager(uid: i32) -> bool {
         return (s.st_uid % PER_USER_RANGE) == (target_uid % PER_USER_RANGE);
     }
     false
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_apatch_package_config_and_skips_malformed_or_comment_rows() {
+        let sample = "\
+# comment line
+
+pkg,exclude,allow,uid,to_uid,sctx
+com.example.root,0,1,10100,0,u:r:magisk:s0
+com.example.excluded,1,0,10101,0,u:r:untrusted_app:s0
+com.example.both,1,1,10102,0,u:r:magisk:s0
+com.example.none,0,0,10103,0,u:r:untrusted_app:s0
+short,0,1
+com.example.bad_flag,2,1,10104,0,u:r:magisk:s0
+com.example.bad_uid,0,1,not_a_uid,0,u:r:magisk:s0
+com.example.neg_uid,0,1,-5,0,u:r:magisk:s0
+";
+        let parsed = parse_package_config(sample);
+        assert_eq!(parsed.granted_uids, HashSet::from([10100, 10102]));
+        assert_eq!(parsed.excluded_uids, HashSet::from([10101, 10102]));
+    }
 }

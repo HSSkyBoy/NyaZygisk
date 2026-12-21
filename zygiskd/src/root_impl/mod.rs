@@ -5,7 +5,7 @@
 //! It supports APatch, KernelSU, and Magisk. The active root solution is detected
 //! once at startup and cached for all subsequent calls.
 
-mod apatch;
+pub(crate) mod apatch;
 mod kernelsu;
 pub(crate) mod magisk;
 
@@ -79,8 +79,10 @@ pub fn setup() {
     ROOT_IMPL
         .set(detected)
         .expect("setup() should only be called once");
-    if detected == RootImpl::Magisk {
-        magisk::init();
+    match detected {
+        RootImpl::APatch => apatch::init(),
+        RootImpl::Magisk => magisk::init(),
+        _ => {}
     }
 }
 
@@ -96,6 +98,8 @@ pub fn get() -> &'static RootImpl {
 /// to persist in shared memory.
 pub fn is_cacheable() -> bool {
     match get() {
+        RootImpl::APatch => apatch::is_cacheable(),
+        RootImpl::KernelSU => false,
         RootImpl::Magisk => magisk::is_cacheable(),
         _ => true,
     }
