@@ -77,6 +77,12 @@ pub const SOCKET_SALT_NAME: &str = ".salt";
 /// Per-boot marker indicating v2.7.1+ `libsys_bridge.so` (32-hex salted event socket)
 /// was installed during the current boot (`<work_dir>/.bridge_v2`).
 pub const BRIDGE_V2_MARKER_NAME: &str = ".bridge_v2";
+/// Persistent bootloop sentinel written right before PID 1 `--init-agent` injection
+/// and removed once the bridge proves live (`<work_dir>/.injecting`).
+pub const INIT_INJECTING_SENTINEL: &str = ".injecting";
+/// Persistent diagnostic note written when a stale `.injecting` sentinel is observed
+/// across a reboot (`<work_dir>/.abort_msg`).
+pub const INIT_ABORT_MSG: &str = ".abort_msg";
 
 /// Exit codes returned by `zygisk-ptrace{64,32} trace ...`.
 pub const TRACE_OK: i32 = 0;

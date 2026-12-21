@@ -15,9 +15,9 @@ pub mod recovery;
 pub mod status;
 
 use crate::constants::{
-    BRIDGE_LIB_NAME, BRIDGE_V2_MARKER_NAME, INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME,
-    MONITOR_SOCKET_NAME, MonitorCommand, PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY,
-    TRACE_OK, ZKSU_VERSION,
+    BRIDGE_LIB_NAME, BRIDGE_V2_MARKER_NAME, INIT_ABORT_MSG, INIT_INJECTING_SENTINEL,
+    INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME, MONITOR_SOCKET_NAME, MonitorCommand,
+    PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY, TRACE_OK, ZKSU_VERSION,
 };
 use crate::ctl;
 use crate::monitor::abi::ZygoteAbiManager;
@@ -155,6 +155,7 @@ struct AppMonitor {
     allow_ptrace_recovery: bool,
     bootstrap_started: Option<Instant>,
     bootstrap_abort_sent: bool,
+    injecting_sentinel_active: bool,
     resumed_orphan_zygote: bool,
     status_tracker: StatusTracker,
     zn_targets: Vec<ZnTargetRule>,
@@ -179,6 +180,41 @@ impl Drop for AppMonitor {
             let _ = epoll::delete(&self.epoll_fd, &pfd);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectingSentinelState {
+    Absent,
+    SameBoot,
+    PreviousBootCrash,
+}
+
+fn classify_injecting_sentinel(
+    sentinel_content: Option<&str>,
+    current_boot_id: &str,
+) -> InjectingSentinelState {
+    let Some(raw) = sentinel_content else {
+        return InjectingSentinelState::Absent;
+    };
+    let recorded = raw.trim();
+    if !recorded.is_empty() && !current_boot_id.is_empty() && recorded == current_boot_id {
+        InjectingSentinelState::SameBoot
+    } else {
+        InjectingSentinelState::PreviousBootCrash
+    }
+}
+
+fn inspect_injecting_sentinel(
+    work_dir: &Path,
+    current_boot_id: &str,
+) -> (InjectingSentinelState, String) {
+    let sentinel_path = work_dir.join(INIT_INJECTING_SENTINEL);
+    if fs::symlink_metadata(&sentinel_path).is_err() {
+        return (InjectingSentinelState::Absent, String::new());
+    }
+    let raw = crate::utils::read_small_file_nofollow(&sentinel_path).unwrap_or_default();
+    let state = classify_injecting_sentinel(Some(&raw), current_boot_id);
+    (state, raw.trim().to_string())
 }
 
 fn acquire_monitor_lock(work_dir: &Path) -> io::Result<OwnedFd> {
@@ -297,6 +333,7 @@ impl AppMonitor {
             allow_ptrace_recovery: false,
             bootstrap_started: None,
             bootstrap_abort_sent: false,
+            injecting_sentinel_active: false,
             resumed_orphan_zygote: false,
             status_tracker,
             zn_targets: Vec::new(),
@@ -454,12 +491,50 @@ impl AppMonitor {
         self.sync_status();
     }
 
+    fn arm_injecting_sentinel(&mut self) {
+        let boot_id = crate::utils::read_current_boot_id();
+        let payload = format!("{boot_id}\n");
+        let sentinel_path = self.work_dir.join(INIT_INJECTING_SENTINEL);
+        if let Err(e) =
+            crate::utils::atomic_write_secure_file(&sentinel_path, payload.as_bytes(), 0o600)
+        {
+            log::warn!(
+                "failed to write init-agent bootloop sentinel {}: {}",
+                sentinel_path.display(),
+                e
+            );
+        } else {
+            self.injecting_sentinel_active = true;
+        }
+    }
+
+    fn clear_injecting_sentinel(&mut self, reason: &str) {
+        if !self.injecting_sentinel_active {
+            return;
+        }
+        self.injecting_sentinel_active = false;
+        let sentinel_path = self.work_dir.join(INIT_INJECTING_SENTINEL);
+        if let Err(e) = crate::utils::remove_file_if_exists_sync(&sentinel_path) {
+            log::warn!(
+                "failed to remove init-agent sentinel {} ({}): {}",
+                sentinel_path.display(),
+                reason,
+                e
+            );
+        } else {
+            log::info!("cleared init-agent bootloop sentinel ({})", reason);
+        }
+    }
+
     fn enter_ptrace_fallback(
         &mut self,
         reason: &str,
         attempted_agent: bool,
         allow_mapped_fallback: bool,
     ) -> bool {
+        // Leaving `--init-agent` mode safely: clear any armed `.injecting` sentinel so a later
+        // normal reboot will not mistake a ptrace-fallback session for an init crash.
+        self.clear_injecting_sentinel("entered ptrace fallback");
         // Closing `init_event_fd` makes any resident `libsys_bridge.so` in PID 1 immediately hit
         // `ECONNREFUSED` on `sendto(MSG_DONTWAIT)` and act as a non-blocking pass-through, so we
         // can safely fall back to `PTRACE_SEIZE` on PID 1 instead of leaving NyaZygisk dead.
@@ -523,6 +598,53 @@ impl AppMonitor {
             return;
         }
 
+        if !bridge_mapped_in_init {
+            let current_boot_id = crate::utils::read_current_boot_id();
+            let (sentinel_state, prev_boot_id) =
+                inspect_injecting_sentinel(&self.work_dir, &current_boot_id);
+            if sentinel_state == InjectingSentinelState::PreviousBootCrash {
+                let recorded_display = if prev_boot_id.is_empty() {
+                    "<empty>"
+                } else {
+                    prev_boot_id.as_str()
+                };
+                let current_display = if current_boot_id.is_empty() {
+                    "<unknown>"
+                } else {
+                    current_boot_id.as_str()
+                };
+                let abort_msg = format!(
+                    "previous init-agent PID 1 injection did not complete before reboot (recorded_boot_id={recorded_display}, current_boot_id={current_display}); falling back to ptrace\n"
+                );
+                let abort_path = self.work_dir.join(INIT_ABORT_MSG);
+                if let Err(e) = crate::utils::atomic_write_secure_file(
+                    &abort_path,
+                    abort_msg.as_bytes(),
+                    0o600,
+                ) {
+                    log::warn!("failed to write {}: {}", abort_path.display(), e);
+                }
+                let sentinel_path = self.work_dir.join(INIT_INJECTING_SENTINEL);
+                if let Err(e) = crate::utils::remove_file_if_exists_sync(&sentinel_path) {
+                    log::warn!("failed to remove stale {}: {}", sentinel_path.display(), e);
+                }
+                log::error!(
+                    "detected stale {} from previous boot ({}); skipping --init-agent and falling back to ptrace",
+                    INIT_INJECTING_SENTINEL,
+                    recorded_display
+                );
+                if self.enter_ptrace_fallback(
+                    "previous init-agent boot failure detected",
+                    false,
+                    false,
+                ) {
+                    self.event_loop();
+                }
+                self.ensure_exit_status_recorded();
+                return;
+            }
+        }
+
         let work_dir_str = self.work_dir.to_string_lossy();
         let use_legacy_bridge = bridge_mapped_in_init
             && !crate::utils::has_current_boot_bridge_v2_marker(&self.work_dir);
@@ -567,6 +689,7 @@ impl AppMonitor {
             }
         }
 
+        self.arm_injecting_sentinel();
         match spawn_tracer_process(self.abi.tracer_path(), 1, Some("--init-agent"), false) {
             Ok(child_pid) => {
                 self.bootstrap_started = Some(Instant::now());
@@ -840,11 +963,18 @@ impl AppMonitor {
             log::warn!("failed to write {}: {}", BRIDGE_V2_MARKER_NAME, e);
         }
         if !self.publish_ready() {
+            self.clear_injecting_sentinel("bootstrap succeeded; control socket unavailable");
             self.mark_stopped_on_failure("control socket unavailable");
             self.should_exit = true;
             return;
         }
         let existing_zygotes = self.abi.live_zygote_pids();
+        if !existing_zygotes.is_empty() {
+            // On late-load/hotinstall where Zygote is already running, PID 1 may never emit a
+            // BeforeExec event before the next normal reboot, so clear the sentinel once PID 1
+            // bootstrap has cleanly completed. Cold boot keeps it armed until the first event.
+            self.clear_injecting_sentinel("bootstrap succeeded with existing zygote");
+        }
         let (preexisting_zygotes, spawned_during_bootstrap) = classify_bootstrap_zygotes(
             &existing_zygotes,
             process_start_ticks(std::process::id() as i32),
@@ -1030,6 +1160,7 @@ impl AppMonitor {
         let tracing_state = self.tracing_state;
         let ptrace_bus = &mut self.ptrace_bus;
         let mut reaped_during_wait = Vec::new();
+        let mut saw_verified_init_event = false;
 
         let result = {
             let mut poll_step = || {
@@ -1045,6 +1176,7 @@ impl AppMonitor {
                                 path,
                                 peer,
                             })) => {
+                                saw_verified_init_event = true;
                                 if tracing_state == MonitorTracingState::Tracing {
                                     let attached = ptrace_bus.adopt_exec_child(pid, tracing_state);
                                     log::info!(
@@ -1059,6 +1191,7 @@ impl AppMonitor {
                                 }
                             }
                             Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, .. })) => {
+                                saw_verified_init_event = true;
                                 reaped_during_wait.push(pid);
                             }
                         }
@@ -1067,6 +1200,9 @@ impl AppMonitor {
             };
             self.abi.rearm(true, &mut temp_aux, &mut poll_step)
         };
+        if saw_verified_init_event {
+            self.clear_injecting_sentinel("verified init_bridge event received");
+        }
         self.ptrace_bus.aux_injectors.extend(temp_aux);
         for reaped_pid in reaped_during_wait {
             let _ = self.abi.notify_reaped(reaped_pid);
@@ -1094,6 +1230,7 @@ impl AppMonitor {
                 Ok(RecvPoll::Empty) => break,
                 Ok(RecvPoll::Ignored) => continue,
                 Ok(RecvPoll::Event(VerifiedInitEvent::BeforeExec { pid, path, peer })) => {
+                    self.clear_injecting_sentinel("verified init_bridge event received");
                     if self.tracing_state == MonitorTracingState::Tracing {
                         let attached = self.ptrace_bus.adopt_exec_child(pid, self.tracing_state);
                         log::info!(
@@ -1108,6 +1245,7 @@ impl AppMonitor {
                     }
                 }
                 Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, status })) => {
+                    self.clear_injecting_sentinel("verified init_bridge event received");
                     self.on_zygote_exited(pid);
                     log::trace!("init bridge reaped pid {} status {}", pid, status);
                 }
@@ -1156,6 +1294,9 @@ impl AppMonitor {
         log::info!("prepare for exit ...");
         self.recovery.cancel();
         self.allow_ptrace_recovery = false;
+        if self.backend != MonitorBackendKind::Bootstrapping {
+            self.clear_injecting_sentinel("clean monitor exit");
+        }
         // Remove a stale file socket left by pre-abstract releases.
         let _ = fs::remove_file(self.work_dir.join(MONITOR_SOCKET_NAME));
         self.tracing_state = MonitorTracingState::Exiting;
@@ -1194,6 +1335,7 @@ impl AppMonitor {
         let tracing_state = self.tracing_state;
         let ptrace_bus = &mut self.ptrace_bus;
         let mut reaped_during_wait = Vec::new();
+        let mut saw_verified_init_event = false;
 
         let result = {
             let mut poll_step = || {
@@ -1209,6 +1351,7 @@ impl AppMonitor {
                                 path,
                                 peer,
                             })) => {
+                                saw_verified_init_event = true;
                                 if tracing_state == MonitorTracingState::Tracing {
                                     let attached = ptrace_bus.adopt_exec_child(pid, tracing_state);
                                     log::info!(
@@ -1223,6 +1366,7 @@ impl AppMonitor {
                                 }
                             }
                             Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, .. })) => {
+                                saw_verified_init_event = true;
                                 reaped_during_wait.push(pid);
                             }
                         }
@@ -1231,6 +1375,9 @@ impl AppMonitor {
             };
             self.abi.rearm(false, &mut temp_aux, &mut poll_step)
         };
+        if saw_verified_init_event {
+            self.clear_injecting_sentinel("verified init_bridge event received");
+        }
         self.ptrace_bus.aux_injectors.extend(temp_aux);
         for reaped_pid in reaped_during_wait {
             let _ = self.abi.notify_reaped(reaped_pid);
@@ -1506,5 +1653,68 @@ mod tests {
         let cred = got_cred.expect("SO_PASSCRED must attach SCM_CREDENTIALS");
         assert_eq!(cred.pid.as_raw_nonzero().get(), std::process::id() as i32);
         assert_eq!(cred.uid.as_raw(), unsafe { libc::geteuid() });
+    }
+
+    #[test]
+    fn injecting_sentinel_distinguishes_same_boot_from_previous_boot_crash() {
+        let cur = "11111111-2222-3333-4444-555555555555";
+        let old = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        assert_eq!(
+            classify_injecting_sentinel(None, cur),
+            InjectingSentinelState::Absent
+        );
+        assert_eq!(
+            classify_injecting_sentinel(Some(&format!("{cur}\n")), cur),
+            InjectingSentinelState::SameBoot
+        );
+        assert_eq!(
+            classify_injecting_sentinel(Some(&format!("{old}\n")), cur),
+            InjectingSentinelState::PreviousBootCrash
+        );
+        // Truncated/empty sentinel or unknown current boot_id fails safe to PreviousBootCrash.
+        assert_eq!(
+            classify_injecting_sentinel(Some(""), cur),
+            InjectingSentinelState::PreviousBootCrash
+        );
+        assert_eq!(
+            classify_injecting_sentinel(Some(&format!("{cur}\n")), ""),
+            InjectingSentinelState::PreviousBootCrash
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "nyazygisk_injecting_sentinel_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::Absent, String::new())
+        );
+
+        let sentinel = dir.join(INIT_INJECTING_SENTINEL);
+        crate::utils::atomic_write_secure_file(&sentinel, format!("{cur}\n").as_bytes(), 0o600)
+            .unwrap();
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::SameBoot, cur.to_string())
+        );
+
+        crate::utils::atomic_write_secure_file(&sentinel, format!("{old}\n").as_bytes(), 0o600)
+            .unwrap();
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::PreviousBootCrash, old.to_string())
+        );
+
+        crate::utils::remove_file_if_exists_sync(&sentinel).unwrap();
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::Absent, String::new())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

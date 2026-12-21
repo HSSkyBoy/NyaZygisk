@@ -324,7 +324,19 @@ fn lchown_root(path: &Path) {
     }
 }
 
-fn atomic_write_secure_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+fn sync_parent_dir(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(dir) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY)
+        .open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+pub(crate) fn atomic_write_secure_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
@@ -369,6 +381,7 @@ fn atomic_write_secure_file(path: &Path, data: &[u8], mode: u32) -> std::io::Res
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(data)?;
         file.flush()?;
+        file.sync_all()?;
         Ok(())
     })();
     drop(file);
@@ -382,10 +395,22 @@ fn atomic_write_secure_file(path: &Path, data: &[u8], mode: u32) -> std::io::Res
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
+    sync_parent_dir(path);
     Ok(())
 }
 
-fn read_small_file_nofollow(path: &Path) -> Option<String> {
+pub(crate) fn remove_file_if_exists_sync(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn read_small_file_nofollow(path: &Path) -> Option<String> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .read(true)
