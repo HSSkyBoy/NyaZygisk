@@ -499,7 +499,13 @@ pub fn spawn_daemon_process(daemon_path: &Path, work_dir: &Path) -> io::Result<i
     unsafe {
         cmd.pre_exec(move || {
             clear_sigmask_in_child();
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            );
             if libc::getppid() != monitor_pid {
                 libc::_exit(1);
             }

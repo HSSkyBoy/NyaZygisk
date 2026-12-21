@@ -1128,7 +1128,14 @@ fn spawn_nsdaemon(self_exe: &Path, seed: NsSeed<'_>) -> Result<SpawnedDaemon> {
         0 => {
             // --- Child Process (async-signal-safe syscalls only) ---
             unsafe {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
                     libc::_exit(5);
                 }
                 if libc::getppid() != parent_pid {

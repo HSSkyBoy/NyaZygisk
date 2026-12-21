@@ -18,7 +18,7 @@ use std::ffi::CString;
 use std::ffi::c_char;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fs,
@@ -61,20 +61,70 @@ macro_rules! debug_select {
 
 // --- SELinux and Android Property Utilities ---
 
+fn write_sockcreate_to(primary: &Path, fallback: &Path, context: &str) -> std::io::Result<()> {
+    // Clearing `/proc/*/attr/sockcreate` requires a non-zero-length write (`"\n"`): `fs::write(p, "")`
+    // issues zero `write(2)` syscalls on procfs and silently leaves the previous label sticky!
+    let payload: &[u8] = if context.is_empty() {
+        b"\n"
+    } else {
+        context.as_bytes()
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(primary)
+        .or_else(|_| fs::OpenOptions::new().write(true).open(fallback))?;
+    file.write_all(payload)
+}
+
+fn thread_sockcreate_paths() -> (PathBuf, PathBuf) {
+    let tid = rustix_thread::gettid().as_raw_nonzero();
+    (
+        PathBuf::from("/proc/thread-self/attr/sockcreate"),
+        PathBuf::from(format!("/proc/self/task/{tid}/attr/sockcreate")),
+    )
+}
+
 /// Sets the SELinux context for socket creation for the current thread.
+/// Passing `""` writes `b"\n"` so the kernel actually clears `sockcreate_sid`.
 pub fn set_socket_create_context(context: &str) -> Result<()> {
-    // Try the modern path first.
-    let path = "/proc/thread-self/attr/sockcreate";
-    if fs::write(path, context).is_ok() {
-        return Ok(());
-    }
-    // Fallback for older kernels.
-    let fallback_path = format!(
-        "/proc/self/task/{}/attr/sockcreate",
-        rustix_thread::gettid().as_raw_nonzero()
-    );
-    fs::write(fallback_path, context)?;
+    let (primary, fallback) = thread_sockcreate_paths();
+    write_sockcreate_to(&primary, &fallback, context)?;
     Ok(())
+}
+
+/// RAII guard that resets `/proc/thread-self/attr/sockcreate` on every exit path (including `?`).
+struct SockcreateResetGuard {
+    primary: PathBuf,
+    fallback: PathBuf,
+    armed: bool,
+}
+
+impl SockcreateResetGuard {
+    fn try_set_to(primary: PathBuf, fallback: PathBuf, context: &str) -> Option<Self> {
+        if context.is_empty() {
+            return None;
+        }
+        write_sockcreate_to(&primary, &fallback, context).ok()?;
+        Some(Self {
+            primary,
+            fallback,
+            armed: true,
+        })
+    }
+
+    fn try_set(context: &str) -> Option<Self> {
+        let (primary, fallback) = thread_sockcreate_paths();
+        Self::try_set_to(primary, fallback, context)
+    }
+}
+
+impl Drop for SockcreateResetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = write_sockcreate_to(&self.primary, &self.fallback, "");
+        }
+    }
 }
 
 /// Gets the current SELinux context of the process.
@@ -603,7 +653,10 @@ pub fn unix_listener_abstract(name: &str) -> Result<UnixListener> {
 
 /// Sends a datagram packet to an abstract Unix socket by name (without the leading NUL).
 pub fn unix_datagram_sendto(name: &str, buf: &[u8]) -> Result<()> {
-    let _ = set_socket_create_context(&get_current_attr().unwrap_or_default());
+    let _sockcreate_guard = get_current_attr()
+        .ok()
+        .filter(|attr| !attr.is_empty())
+        .and_then(|attr| SockcreateResetGuard::try_set(&attr));
     let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
     let socket = socket_with(
         AddressFamily::UNIX,
@@ -612,9 +665,7 @@ pub fn unix_datagram_sendto(name: &str, buf: &[u8]) -> Result<()> {
         None,
     )?;
     connect(&socket, &addr)?;
-    let res = sendto(socket, buf, SendFlags::empty(), &addr);
-    let _ = set_socket_create_context("");
-    res?;
+    sendto(socket, buf, SendFlags::empty(), &addr)?;
     Ok(())
 }
 
@@ -639,10 +690,22 @@ pub fn hide_cmdline() {
     else {
         return;
     };
-    // SAFETY: plain prctl(2) calls with integer arguments; failures are harmless.
+    // SAFETY: plain prctl(2) calls with all 5 c_ulong arguments; failures are harmless.
     unsafe {
-        let _ = libc::prctl(PR_SET_MM, PR_SET_MM_ARG_START, arg_end, 0, 0);
-        let _ = libc::prctl(PR_SET_MM, PR_SET_MM_ARG_END, arg_end, 0, 0);
+        let _ = libc::prctl(
+            PR_SET_MM,
+            PR_SET_MM_ARG_START,
+            arg_end,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+        let _ = libc::prctl(
+            PR_SET_MM,
+            PR_SET_MM_ARG_END,
+            arg_end,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
     }
 }
 
@@ -986,6 +1049,40 @@ mod tests {
         write_bridge_v2_marker_for_boot(&dir, "boot-b").unwrap();
         assert!(has_bridge_v2_marker_for_boot(&dir, "boot-b"));
         assert!(!has_bridge_v2_marker_for_boot(&dir, "boot-c"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sockcreate_clear_writes_newline_and_guard_resets_on_early_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyazygisk_utils_sockcreate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing_primary = dir.join("missing_thread_self");
+        let fallback_attr = dir.join("sockcreate");
+        fs::write(&fallback_attr, b"u:r:zygote:s0").unwrap();
+
+        // Direct empty context write must actually emit `b"\n"` (not a 0-byte no-op).
+        write_sockcreate_to(&missing_primary, &fallback_attr, "").unwrap();
+        assert_eq!(fs::read(&fallback_attr).unwrap()[0], b'\n');
+
+        // Guard sets context and resets it via `b"\n"` even on early `?` error exit.
+        let early_err = (|| -> Result<()> {
+            let _guard = SockcreateResetGuard::try_set_to(
+                missing_primary.clone(),
+                fallback_attr.clone(),
+                "u:r:su:s0",
+            )
+            .expect("guard should arm");
+            assert_eq!(&fs::read(&fallback_attr).unwrap()[..9], b"u:r:su:s0");
+            anyhow::bail!("simulated early send error");
+        })();
+        assert!(early_err.is_err());
+        assert_eq!(fs::read(&fallback_attr).unwrap()[0], b'\n');
 
         let _ = fs::remove_dir_all(&dir);
     }

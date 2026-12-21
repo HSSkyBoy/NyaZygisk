@@ -38,12 +38,13 @@ use crate::monitor::recovery::{
 use crate::monitor::status::{MonitorBackendKind, MonitorTracingState, StatusTracker};
 use crate::utils::atomic_write_file;
 use crate::zn_config::{self, ZnTargetRule};
+use rustix::cmsg_space;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::fd::{AsFd, FromRawFd, OwnedFd};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, SocketAddrUnix,
-    SocketFlags, SocketType, bind, recvmsg, sendto, socket_with,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags,
+    SocketAddrUnix, SocketFlags, SocketType, bind, recvmsg, sendto, socket_with, sockopt,
 };
 use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
@@ -80,6 +81,7 @@ const SYS_PIDFD_OPEN: libc::c_long = 434;
 
 const MAX_CTL_PAYLOAD_LEN: usize = 65536;
 const CTL_HEADER_LEN: usize = 8;
+const MAX_CTL_DATAGRAMS_PER_TICK: usize = 64;
 
 fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: `pidfd_open(pid, 0)` returns a new CLOEXEC fd (Linux 5.3+) or `-1` with errno.
@@ -219,6 +221,8 @@ fn bind_control_socket(work_dir: &Path, boot_salt: &str) -> io::Result<OwnedFd> 
         None,
     )
     .map_err(io::Error::from)?;
+    // Authenticate every control datagram via kernel SCM_CREDENTIALS (root uid == 0 only).
+    sockopt::set_socket_passcred(&sock, true).map_err(io::Error::from)?;
     bind(&sock, &addr).map_err(io::Error::from)?;
     Ok(sock)
 }
@@ -1237,23 +1241,36 @@ impl AppMonitor {
     }
 
     fn drain_control_socket(&mut self) {
-        loop {
+        let mut cmsg_buf = [MaybeUninit::uninit(); cmsg_space!(ScmCredentials(1))];
+        for _ in 0..MAX_CTL_DATAGRAMS_PER_TICK {
             let recv_outcome = {
                 let Some(ref sock) = self.ctl_sock_fd else {
                     break;
                 };
                 let mut iov = [IoSliceMut::new(&mut self.ctl_buf)];
-                let mut anc = RecvAncillaryBuffer::default();
-                recvmsg(
+                let mut anc = RecvAncillaryBuffer::new(&mut cmsg_buf);
+                match recvmsg(
                     sock,
                     &mut iov,
                     &mut anc,
                     RecvFlags::DONTWAIT | RecvFlags::TRUNC,
-                )
+                ) {
+                    Ok(m) => {
+                        let mut cred_opt = None;
+                        for item in anc.drain() {
+                            if let RecvAncillaryMessage::ScmCredentials(cred) = item {
+                                cred_opt = Some(cred);
+                                break;
+                            }
+                        }
+                        Ok((m, cred_opt))
+                    }
+                    Err(err) => Err(err),
+                }
             };
 
-            let msg = match recv_outcome {
-                Ok(m) => m,
+            let (msg, cred_opt) = match recv_outcome {
+                Ok(pair) => pair,
                 Err(err) if err == rustix::io::Errno::INTR => continue,
                 Err(err) if err == rustix::io::Errno::AGAIN => break,
                 Err(err) => {
@@ -1262,11 +1279,27 @@ impl AppMonitor {
                 }
             };
 
-            if msg.flags.contains(ReturnFlags::TRUNC) || msg.bytes < 4 {
+            if msg.flags.contains(ReturnFlags::TRUNC)
+                || msg.flags.contains(ReturnFlags::CTRUNC)
+                || msg.bytes < 4
+            {
                 log::error!(
                     "SocketHandler: invalid or truncated datagram (bytes={}, flags={:?})",
                     msg.bytes,
                     msg.flags
+                );
+                continue;
+            }
+
+            let Some(cred) = cred_opt else {
+                log::warn!("SocketHandler: rejected control datagram without SCM_CREDENTIALS");
+                continue;
+            };
+            if cred.uid.as_raw() != 0 {
+                log::warn!(
+                    "SocketHandler: rejected control datagram from non-root uid {} (pid {})",
+                    cred.uid.as_raw(),
+                    cred.pid.as_raw_nonzero().get()
                 );
                 continue;
             }
@@ -1426,5 +1459,41 @@ mod tests {
 
         let _ = epoll::delete(&ep, &pfd);
         let _ = child.wait();
+    }
+
+    #[test]
+    fn control_socket_receives_scm_credentials_via_passcred() {
+        let work_dir = PathBuf::from(format!("/tmp/nya_ctl_cred_test_{}", std::process::id()));
+        let salt = "0123456789abcdef0123456789abcdef";
+        let rx = bind_control_socket(&work_dir, salt).unwrap();
+
+        let name = crate::utils::monitor_socket_name_with_salt(&work_dir.to_string_lossy(), salt);
+        let dst = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
+        let tx = socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let payload = (MonitorCommand::Start as i32).to_ne_bytes();
+        sendto(&tx, &payload, SendFlags::empty(), &dst).unwrap();
+
+        let mut buf = [0u8; 16];
+        let mut iov = [IoSliceMut::new(&mut buf)];
+        let mut cmsg_buf = [MaybeUninit::uninit(); cmsg_space!(ScmCredentials(1))];
+        let mut anc = RecvAncillaryBuffer::new(&mut cmsg_buf);
+        let msg = recvmsg(&rx, &mut iov, &mut anc, RecvFlags::DONTWAIT | RecvFlags::TRUNC).unwrap();
+        assert_eq!(msg.bytes, 4);
+        let mut got_cred = None;
+        for item in anc.drain() {
+            if let RecvAncillaryMessage::ScmCredentials(cred) = item {
+                got_cred = Some(cred);
+                break;
+            }
+        }
+        let cred = got_cred.expect("SO_PASSCRED must attach SCM_CREDENTIALS");
+        assert_eq!(cred.pid.as_raw_nonzero().get(), std::process::id() as i32);
+        assert_eq!(cred.uid.as_raw(), unsafe { libc::geteuid() });
     }
 }
