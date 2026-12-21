@@ -1,3 +1,10 @@
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
 // src/exclude.rs
 
 //! Per-app module exclusion list, managed from the WebUI.
@@ -13,6 +20,7 @@
 use log::{debug, warn};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -26,12 +34,14 @@ const PER_USER_RANGE: u32 = 100_000;
 const AID_APP_START: u32 = 10_000;
 const AID_APP_END: u32 = 19_999;
 
+type FileStamp = (Option<SystemTime>, u64);
+
 struct State {
     config_path: String,
     packages_list_path: String,
     loaded: bool,
-    config_mtime: Option<SystemTime>,
-    list_mtime: Option<SystemTime>,
+    config_stamp: Option<FileStamp>,
+    list_stamp: Option<FileStamp>,
     unmount: bool,
     packages: HashSet<String>,
     /// App ids (uid % PER_USER_RANGE) whose every package is in the exclusion list.
@@ -44,8 +54,8 @@ impl Default for State {
             config_path: format!("{}/{}", crate::constants::DEFAULT_WORK_DIR, CONFIG_FILE_NAME),
             packages_list_path: PACKAGES_LIST_PATH.to_owned(),
             loaded: false,
-            config_mtime: None,
-            list_mtime: None,
+            config_stamp: None,
+            list_stamp: None,
             unmount: true,
             packages: HashSet::new(),
             app_ids: HashSet::new(),
@@ -58,8 +68,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `/data/system`, allowing `lookup()` to skip per-query `stat()` syscalls.
 static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn mtime(path: &str) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|m| m.modified()).ok()
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
 }
 
 fn parse_config(text: &str) -> (HashSet<String>, bool) {
@@ -115,33 +126,59 @@ fn parse_packages_list(text: &str, packages: &HashSet<String>) -> HashSet<u32> {
         .collect()
 }
 
-fn resolve_app_ids(packages: &HashSet<String>, packages_list_path: &str) -> HashSet<u32> {
+/// Resolves excluded app IDs from `packages.list`.
+/// Returns `None` on transient non-`NotFound` read errors so the caller preserves cached `app_ids`.
+fn resolve_app_ids(packages: &HashSet<String>, packages_list_path: &str) -> Option<HashSet<u32>> {
     if packages.is_empty() {
-        return HashSet::new();
+        return Some(HashSet::new());
     }
     match fs::read_to_string(packages_list_path) {
-        Ok(text) => parse_packages_list(&text, packages),
+        Ok(text) => Some(parse_packages_list(&text, packages)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(HashSet::new()),
         Err(e) => {
-            warn!("exclude: cannot read {}: {}", packages_list_path, e);
-            HashSet::new()
+            warn!(
+                "exclude: cannot read {}: {}; preserving cached app ids",
+                packages_list_path, e
+            );
+            None
         }
     }
 }
 
 fn reload_unconditional(state: &mut State) -> bool {
-    let config_mtime = mtime(&state.config_path);
-    let list_mtime = mtime(&state.packages_list_path);
-    let (packages, unmount) = match fs::read_to_string(&state.config_path) {
-        Ok(text) => parse_config(&text),
-        Err(_) => (HashSet::new(), true),
+    let config_stamp = file_stamp(&state.config_path);
+    let list_stamp = file_stamp(&state.packages_list_path);
+
+    let (packages, unmount, config_read_ok) = match fs::read_to_string(&state.config_path) {
+        Ok(text) => {
+            let (pkgs, um) = parse_config(&text);
+            (pkgs, um, true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (HashSet::new(), true, true),
+        Err(e) => {
+            warn!(
+                "exclude: cannot read {}: {}; preserving cached config",
+                state.config_path, e
+            );
+            (state.packages.clone(), state.unmount, false)
+        }
     };
-    let app_ids = resolve_app_ids(&packages, &state.packages_list_path);
+
+    let (app_ids, list_read_ok) = match resolve_app_ids(&packages, &state.packages_list_path) {
+        Some(ids) => (ids, true),
+        None => (state.app_ids.clone(), false),
+    };
+
     let effective_changed = !state.loaded || state.app_ids != app_ids || state.unmount != unmount;
     state.app_ids = app_ids;
     state.packages = packages;
     state.unmount = unmount;
-    state.config_mtime = config_mtime;
-    state.list_mtime = list_mtime;
+    if config_read_ok {
+        state.config_stamp = config_stamp;
+    }
+    if list_read_ok {
+        state.list_stamp = list_stamp;
+    }
     state.loaded = true;
     debug!(
         "exclude: {} package(s), {} app id(s), unmount={} (changed={})",
@@ -153,13 +190,19 @@ fn reload_unconditional(state: &mut State) -> bool {
     effective_changed
 }
 
-fn reload_if_mtime_changed(state: &mut State) -> bool {
-    let config_mtime = mtime(&state.config_path);
-    let list_mtime = mtime(&state.packages_list_path);
-    if state.loaded && state.config_mtime == config_mtime && state.list_mtime == list_mtime {
+fn reload_if_stamp_changed(state: &mut State) -> bool {
+    let config_stamp = file_stamp(&state.config_path);
+    let list_stamp = file_stamp(&state.packages_list_path);
+    if state.loaded && state.config_stamp == config_stamp && state.list_stamp == list_stamp {
         return false;
     }
     reload_unconditional(state)
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(State::default);
+    f(state)
 }
 
 /// Initializes the exclusion list path from the daemon's work directory and loads once.
@@ -170,10 +213,10 @@ pub fn init(work_dir: &str) {
     } else {
         trimmed
     };
-    let mut guard = STATE.lock().unwrap();
-    let state = guard.get_or_insert_with(State::default);
-    state.config_path = format!("{}/{}", base, CONFIG_FILE_NAME);
-    reload_unconditional(state);
+    with_state(|state| {
+        state.config_path = format!("{}/{}", base, CONFIG_FILE_NAME);
+        let _ = reload_unconditional(state);
+    });
 }
 
 /// Records whether `inotify` watches are currently active on both directories.
@@ -185,14 +228,12 @@ pub fn set_watcher_active(active: bool) {
 /// sub-tick timestamp updates are never skipped). Returns `true` when the effective
 /// excluded app-id set or unmount flag changed.
 pub fn force_reload() -> bool {
-    let mut guard = STATE.lock().unwrap();
-    reload_unconditional(guard.get_or_insert_with(State::default))
+    with_state(reload_unconditional)
 }
 
-/// Fallback mtime check used only when `inotify` is unavailable or re-arming a watch.
+/// Fallback stamp check used only when `inotify` is unavailable or re-arming a watch.
 pub fn reload_if_changed() -> bool {
-    let mut guard = STATE.lock().unwrap();
-    reload_if_mtime_changed(guard.get_or_insert_with(State::default))
+    with_state(reload_if_stamp_changed)
 }
 
 /// Returns `Some(unmount)` when `uid` belongs to an excluded user app.
@@ -201,26 +242,33 @@ pub fn lookup(uid: u32) -> Option<bool> {
     if !(AID_APP_START..=AID_APP_END).contains(&app_id) {
         return None;
     }
-    let mut guard = STATE.lock().unwrap();
-    let state = guard.get_or_insert_with(State::default);
-    if WATCHER_ACTIVE.load(Ordering::Acquire) {
-        if !state.loaded {
-            reload_unconditional(state);
+    with_state(|state| {
+        if WATCHER_ACTIVE.load(Ordering::Acquire) {
+            if !state.loaded {
+                let _ = reload_unconditional(state);
+            }
+        } else {
+            let _ = reload_if_stamp_changed(state);
         }
-    } else {
-        reload_if_mtime_changed(state);
-    }
-    state.app_ids.contains(&app_id).then_some(state.unmount)
+        state.app_ids.contains(&app_id).then_some(state.unmount)
+    })
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_config_and_shared_uid_rules() {
-        let (pkgs, unmount) =
-            parse_config("anonymous_memory=1\nexclude_apps= com.foo.a , com.bar.b ,,\nexclude_unmount=0\n");
+        let (pkgs, unmount) = parse_config(
+            "anonymous_memory=1\nexclude_apps= com.foo.a , com.bar.b ,,\nexclude_unmount=0\n",
+        );
         assert!(!unmount);
         assert_eq!(pkgs.len(), 2);
         assert!(pkgs.contains("com.foo.a"));
@@ -236,5 +284,69 @@ android.system 1000 0 /data/system platform:privapp none
         // 10123's sole package is excluded; 10200 shares UID with an unexcluded peer.
         assert!(app_ids.contains(&10123));
         assert!(!app_ids.contains(&10200));
+    }
+
+    #[test]
+    fn stamp_detects_len_change_and_preserves_cache_on_non_not_found_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyazygisk_exclude_stamp_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = dir.join("config.prop");
+        let list = dir.join("packages.list");
+        let unreadable_dir = dir.join("is_a_directory");
+        fs::create_dir_all(&unreadable_dir).unwrap();
+
+        fs::write(&cfg, "exclude_apps=com.foo.a\nexclude_unmount=0\n").unwrap();
+        fs::write(
+            &list,
+            "com.foo.a 10123 0 /data/user/0/com.foo.a default none\n\
+             com.foo.b 10124 0 /data/user/0/com.foo.b default none\n",
+        )
+        .unwrap();
+
+        let mut state = State {
+            config_path: cfg.to_string_lossy().into_owned(),
+            packages_list_path: list.to_string_lossy().into_owned(),
+            ..State::default()
+        };
+
+        assert!(reload_unconditional(&mut state));
+        assert_eq!(state.app_ids, HashSet::from([10123]));
+        assert!(!state.unmount);
+
+        // Unchanged stamp is a no-op.
+        assert!(!reload_if_stamp_changed(&mut state));
+
+        // Same-tick edit with different length is detected by `(mtime, len)`.
+        fs::write(&cfg, "exclude_apps=com.foo.a,com.foo.b\nexclude_unmount=0\n").unwrap();
+        assert!(reload_if_stamp_changed(&mut state));
+        assert_eq!(state.app_ids, HashSet::from([10123, 10124]));
+
+        // Transient non-NotFound error on config.prop (EISDIR) preserves cached state.
+        state.config_path = unreadable_dir.to_string_lossy().into_owned();
+        assert!(!reload_unconditional(&mut state));
+        assert_eq!(state.packages.len(), 2);
+        assert_eq!(state.app_ids, HashSet::from([10123, 10124]));
+        assert!(!state.unmount);
+
+        // Transient non-NotFound error on packages.list (EISDIR) preserves cached app_ids.
+        state.config_path = cfg.to_string_lossy().into_owned();
+        state.packages_list_path = unreadable_dir.to_string_lossy().into_owned();
+        assert!(!reload_unconditional(&mut state));
+        assert_eq!(state.app_ids, HashSet::from([10123, 10124]));
+
+        // Genuine NotFound on config.prop clears cached exclusions and resets unmount=true.
+        state.config_path = dir.join("missing.prop").to_string_lossy().into_owned();
+        state.packages_list_path = list.to_string_lossy().into_owned();
+        assert!(reload_unconditional(&mut state));
+        assert!(state.packages.is_empty());
+        assert!(state.app_ids.is_empty());
+        assert!(state.unmount);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
