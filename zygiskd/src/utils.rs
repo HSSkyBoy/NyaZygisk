@@ -847,6 +847,80 @@ pub fn recv_fd_cloexec(sockfd: RawFd) -> std::io::Result<OwnedFd> {
     })
 }
 
+/// Sets `FD_CLOEXEC` on an inherited file descriptor (e.g. a control socket whose
+/// close-on-exec flag was cleared in `pre_exec` before `exec`).
+pub fn set_fd_cloexec(fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fcntl(F_GETFD / F_SETFD)` on a valid descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+fn set_socket_sndtimeo(fd: RawFd, timeout: std::time::Duration) -> std::io::Result<()> {
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: `tv` is a valid `libc::timeval` passed by pointer with its exact byte length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const tv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Sends a single byte over a connected socket with `MSG_NOSIGNAL` under a temporary
+/// `SO_SNDTIMEO` deadline, restoring `SO_SNDTIMEO` to `0` (blocking) before returning.
+pub fn send_byte_with_timeout(
+    fd: RawFd,
+    byte: u8,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    let _ = set_socket_sndtimeo(fd, timeout);
+    let send_res = loop {
+        // SAFETY: `byte` is a valid 1-byte buffer; `MSG_NOSIGNAL` prevents `SIGPIPE`.
+        let n = unsafe {
+            libc::send(
+                fd,
+                (&raw const byte).cast::<libc::c_void>(),
+                1,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if n == 1 {
+            break Ok(());
+        }
+        if n == 0 {
+            break Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "peer closed socket while sending ack byte",
+            ));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break Err(err);
+    };
+    let _ = set_socket_sndtimeo(fd, std::time::Duration::ZERO);
+    send_res
+}
+
 // --- FFI for Android System APIs ---
 #[cfg(target_os = "android")]
 unsafe extern "C" {

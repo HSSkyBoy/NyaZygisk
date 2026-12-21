@@ -5,19 +5,25 @@
 //! the standard zygisk_companion_entry(int) ABI.
 
 use crate::dl;
-use crate::utils::{UnixStreamExt, is_socket_alive};
-use anyhow::{Context, Result};
-use log::{debug, error, info, trace};
-use passfd::FdPassingExt;
+use crate::utils::{
+    UnixStreamExt, is_socket_alive, recv_fd_cloexec, send_byte_with_timeout, set_fd_cloexec,
+};
+use anyhow::{Context, Result, bail};
+use log::{debug, error, info, trace, warn};
 use std::ffi::{CString, c_int};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::thread;
+use std::time::Duration;
+
+const COMPANION_THREAD_STACK_SIZE: usize = 512 * 1024;
+const COMPANION_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const ZN_MIN_COMPANION_API_VERSION: c_int = 3;
+const ZN_MAX_COMPANION_API_VERSION: c_int = 4;
 
 /// Must exactly match `struct ZygiskNextCompanionModule` in zygisk_next_api.h.
 #[repr(C)]
 struct ZnCompanionModule {
-    #[allow(dead_code)]
     target_api_version: c_int,
     on_companion_loaded: Option<unsafe extern "C" fn()>,
     on_module_connected: Option<unsafe extern "C" fn(fd: c_int)>,
@@ -33,6 +39,7 @@ pub fn entry(lib_path: &str, fd: i32) {
 }
 
 fn run_zn_companion(lib_path: &str, fd: i32) -> Result<()> {
+    set_fd_cloexec(fd);
     let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
 
     let module = match load_zn_companion(lib_path) {
@@ -69,47 +76,39 @@ fn run_zn_companion(lib_path: &str, fd: i32) -> Result<()> {
             break;
         }
 
-        let client_fd = stream.recv_fd().context("Failed to receive client FD")?;
+        let client_fd =
+            recv_fd_cloexec(stream.as_raw_fd()).context("Failed to receive client FD")?;
         trace!(
             "New ZN companion request for `{}` on fd={}",
-            lib_path, client_fd
+            lib_path,
+            client_fd.as_raw_fd()
         );
 
-        let ack: u8 = 1;
-        let written = unsafe {
-            libc::write(
-                client_fd,
-                &ack as *const u8 as *const libc::c_void,
-                1,
-            )
-        };
-        if written != 1 {
-            error!(
-                "Failed to write ack to ZN companion client for `{}`: fd={}",
-                lib_path, client_fd
+        if let Err(e) = send_byte_with_timeout(client_fd.as_raw_fd(), 1, COMPANION_ACK_TIMEOUT) {
+            warn!(
+                "Failed to write ack to ZN companion client for `{}` (fd={}): {}",
+                lib_path,
+                client_fd.as_raw_fd(),
+                e
             );
-            unsafe { libc::close(client_fd) };
             continue;
         }
 
         let on_connected = module.on_module_connected;
-        if let Err(e) = thread::Builder::new().spawn(move || {
-            if let Some(cb) = on_connected {
+        if let Err(e) = thread::Builder::new()
+            .stack_size(COMPANION_THREAD_STACK_SIZE)
+            .spawn(move || {
                 // onModuleConnected owns and must close this fd itself (per ZN API contract).
+                let raw_fd = client_fd.into_raw_fd();
                 unsafe {
-                    cb(client_fd);
+                    on_connected(raw_fd);
                 }
-            } else {
-                unsafe {
-                    libc::close(client_fd);
-                }
-            }
-        }) {
+            })
+        {
             error!(
                 "Failed to spawn ZN companion handler thread for `{}`: {}",
                 lib_path, e
             );
-            unsafe { libc::close(client_fd) };
         }
     }
 
@@ -130,9 +129,23 @@ fn load_zn_companion(lib_path: &str) -> Result<Option<ZnCompanionModuleRef>> {
             return Ok(None);
         }
         let module = &*(sym_ptr as *const ZnCompanionModule);
+        if module.target_api_version < ZN_MIN_COMPANION_API_VERSION
+            || module.target_api_version > ZN_MAX_COMPANION_API_VERSION
+        {
+            bail!(
+                "ZN companion `{}` target_api_version={} is outside supported range {}..={}",
+                lib_path,
+                module.target_api_version,
+                ZN_MIN_COMPANION_API_VERSION,
+                ZN_MAX_COMPANION_API_VERSION
+            );
+        }
+        let Some(on_module_connected) = module.on_module_connected else {
+            bail!("ZN companion `{}` has null on_module_connected", lib_path);
+        };
         Ok(Some(ZnCompanionModuleRef {
             on_companion_loaded: module.on_companion_loaded,
-            on_module_connected: module.on_module_connected,
+            on_module_connected,
         }))
     }
 }
@@ -141,5 +154,5 @@ fn load_zn_companion(lib_path: &str) -> Result<Option<ZnCompanionModuleRef>> {
 /// without holding a raw pointer across threads.
 struct ZnCompanionModuleRef {
     on_companion_loaded: Option<unsafe extern "C" fn()>,
-    on_module_connected: Option<unsafe extern "C" fn(fd: c_int)>,
+    on_module_connected: unsafe extern "C" fn(fd: c_int),
 }

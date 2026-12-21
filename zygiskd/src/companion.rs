@@ -8,16 +8,20 @@
 //! via Unix sockets.
 
 use crate::dl;
-use std::ffi::CString;
-use crate::utils::{UnixStreamExt, is_socket_alive};
+use crate::utils::{
+    UnixStreamExt, is_socket_alive, recv_fd_cloexec, send_byte_with_timeout, set_fd_cloexec,
+};
 use anyhow::{Context, Result};
 use log::{debug, error, info, trace};
-use passfd::FdPassingExt;
 use rustix::fs::fstat;
-use std::ffi::c_void;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::ffi::{CString, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::thread;
+use std::time::Duration;
+
+const COMPANION_THREAD_STACK_SIZE: usize = 512 * 1024;
+const COMPANION_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The function signature for a module's companion entry point.
 type ZygiskCompanionEntryFn = unsafe extern "C" fn(i32);
@@ -35,11 +39,13 @@ pub fn entry(fd: i32) {
 
 /// Core logic for the companion process.
 fn run_companion(fd: i32) -> Result<()> {
+    set_fd_cloexec(fd);
     let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
 
     // 1. Receive module name and library FD from the main daemon.
     let name = stream.read_string().context("Failed to read module name")?;
-    let library_fd = stream.recv_fd().context("Failed to receive library FD")?;
+    let library_fd =
+        recv_fd_cloexec(stream.as_raw_fd()).context("Failed to receive library FD")?;
 
     // 2. Dynamically load the module library and find its companion entry point.
     let entry_fn = match load_module_entry(library_fd) {
@@ -75,17 +81,21 @@ fn run_companion(fd: i32) -> Result<()> {
             break;
         }
 
-        // Receive a client socket FD from the daemon.
-        let client_fd = stream.recv_fd().context("Failed to receive client FD")?;
+        // Receive a client socket FD from the daemon with atomic `FD_CLOEXEC`.
+        let client_fd =
+            recv_fd_cloexec(stream.as_raw_fd()).context("Failed to receive client FD")?;
         trace!(
             "New companion request for module `{}` on fd=`{}`",
-            name, client_fd
+            name,
+            client_fd.as_raw_fd()
         );
 
-        // Let the client know we've received the request; a disconnected client must not
-        // bring down the companion process for all other apps.
-        let mut client_stream = unsafe { UnixStream::from_raw_fd(client_fd) };
-        if let Err(e) = client_stream.write_u8(1) {
+        // Let the client know we've received the request; a stalled/disconnected client must not
+        // hang or bring down the companion process for all other apps.
+        let client_stream = UnixStream::from(client_fd);
+        if let Err(e) =
+            send_byte_with_timeout(client_stream.as_raw_fd(), 1, COMPANION_ACK_TIMEOUT)
+        {
             log::warn!(
                 "Failed to write ack to companion client for `{}`: {}",
                 name, e
@@ -93,10 +103,13 @@ fn run_companion(fd: i32) -> Result<()> {
             continue;
         }
 
-        // Spawn a new thread to handle this client without panicking on EAGAIN/OOM.
-        if let Err(e) = thread::Builder::new().spawn(move || {
-            handle_client(client_stream, entry_fn);
-        }) {
+        // Spawn a new unnamed thread with bounded stack to handle this client.
+        if let Err(e) = thread::Builder::new()
+            .stack_size(COMPANION_THREAD_STACK_SIZE)
+            .spawn(move || {
+                handle_client(client_stream, entry_fn);
+            })
+        {
             error!("Failed to spawn companion handler thread for `{}`: {}", name, e);
         }
     }
@@ -145,9 +158,8 @@ fn handle_client(stream: UnixStream, entry: ZygiskCompanionEntryFn) {
 /// # Safety
 /// This function calls `dlopen` and `dlsym`, which are unsafe FFI functions.
 /// The provided `fd` must be a valid, open file descriptor to a shared library.
-fn load_module_entry(fd: RawFd) -> Result<Option<ZygiskCompanionEntryFn>> {
-    let _owned_fd = unsafe { OwnedFd::from_raw_fd(fd) }; // Ensure FD is closed on scope exit.
-    let path = format!("/proc/self/fd/{}", fd);
+fn load_module_entry(owned_fd: OwnedFd) -> Result<Option<ZygiskCompanionEntryFn>> {
+    let path = format!("/proc/self/fd/{}", owned_fd.as_raw_fd());
 
     unsafe {
         let handle = dl::dlopen(&path, libc::RTLD_NOW)?;

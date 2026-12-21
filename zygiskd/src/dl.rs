@@ -76,19 +76,26 @@ type AndroidCreateNamespaceFn = unsafe extern "C" fn(
 /// specified library into that namespace. This is crucial for isolating modules.
 pub fn dlopen(path: &str, flags: i32) -> Result<*mut c_void> {
     let filename = CString::new(path)?;
-    let dir_str = std::path::Path::new(path)
-        .parent()
-        .and_then(|p| p.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/");
-    let dir_cstr = CString::new(dir_str)?;
+    let dir_cstr = if path.starts_with("/proc/self/fd/") {
+        None
+    } else {
+        let dir_str = std::path::Path::new(path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/");
+        Some(CString::new(dir_str)?)
+    };
+    let ld_library_path = dir_cstr
+        .as_ref()
+        .map_or(std::ptr::null(), |s| s.as_ptr());
 
     let mut info = AndroidDlextinfo {
         flags: 0,
         reserved_addr: std::ptr::null_mut(),
         reserved_size: 0,
-        relro_fd: 0,
-        library_fd: 0,
+        relro_fd: -1,
+        library_fd: -1,
         library_fd_offset: 0,
         library_namespace: std::ptr::null_mut(),
     };
@@ -107,7 +114,7 @@ pub fn dlopen(path: &str, flags: i32) -> Result<*mut c_void> {
         let ns = unsafe {
             android_create_namespace(
                 filename.as_ptr(),
-                dir_cstr.as_ptr(),
+                ld_library_path,
                 std::ptr::null(), // default_library_path
                 ANDROID_NAMESPACE_TYPE_SHARED,
                 std::ptr::null(),     // permitted_when_isolated_path
