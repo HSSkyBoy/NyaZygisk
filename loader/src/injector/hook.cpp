@@ -1,14 +1,19 @@
+#include <android/api-level.h>
 #include <cstring>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #include <unwind.h>
 #include <array>
 #include <atomic>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <lsplt.hpp>
@@ -575,6 +580,13 @@ static bool ensure_jni_hook_initialized(JNIEnv *env) {
     return true;
 }
 
+bool is_samsung_b_zygote() noexcept {
+    if (android_get_device_api_level() > 36) return false;
+    char manufacturer[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.product.manufacturer", manufacturer) <= 0) return false;
+    return strcasecmp(manufacturer, "samsung") == 0;
+}
+
 static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods methods) {
     if (env == nullptr || clz == nullptr || methods.empty()) return;
     if (!ensure_jni_hook_initialized(env)) {
@@ -593,10 +605,33 @@ static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods metho
         return;
     }
 
+    struct PendingHook {
+        size_t idx;
+        void *original_fn;
+    };
     vector<JNINativeMethod> hooks;
-    for (auto &native_method : methods) {
+    vector<PendingHook> pending;
+    vector<std::pair<std::string_view, std::string_view>> matched_keys;
+    for (size_t i = 0; i < methods.size(); ++i) {
+        auto &native_method = methods[i];
         // It's useful to allow nullptr function pointer for restoring hook
-        if (!native_method.fnPtr) continue;
+        if (!native_method.fnPtr || !native_method.name || !native_method.signature) continue;
+
+        const std::string_view m_name{native_method.name};
+        const std::string_view m_sig{native_method.signature};
+        bool duplicate = false;
+        for (const auto &[seen_name, seen_sig] : matched_keys) {
+            if (seen_name == m_name && seen_sig == m_sig) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            LOGW("skipping duplicate JNI hook entry %s!%s%s", clz, native_method.name,
+                 native_method.signature);
+            native_method.fnPtr = nullptr;
+            continue;
+        }
 
         auto method_id = env->GetMethodID(clazz, native_method.name, native_method.signature);
         bool is_static = false;
@@ -618,18 +653,37 @@ static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods metho
         }
         auto modifier = util::jni::CallIntMethod(env, method, g_member_getModifiers);
         if ((modifier & g_modifier_native) == 0) {
+            env->DeleteLocalRef(method);
             native_method.fnPtr = nullptr;
             continue;
         }
         auto artMethod = util::art::ArtMethod::FromReflectedMethod(env, method);
-        hooks.push_back(native_method);
+        env->DeleteLocalRef(method);
+        if (artMethod == nullptr) {
+            native_method.fnPtr = nullptr;
+            continue;
+        }
         auto original_method = artMethod->GetData();
+        hooks.push_back(native_method);
+        pending.push_back(PendingHook{i, original_method});
+        matched_keys.emplace_back(m_name, m_sig);
         LOGV("replaced %s!%s @%p", clz, native_method.name, original_method);
-        native_method.fnPtr = original_method;
     }
 
     if (!hooks.empty()) {
-        env->RegisterNatives(clazz, hooks.data(), hooks.size());
+        const jint rc = env->RegisterNatives(clazz, hooks.data(), static_cast<jint>(hooks.size()));
+        const bool has_exc = env->ExceptionCheck();
+        if (rc != JNI_OK || has_exc) {
+            if (has_exc) env->ExceptionClear();
+            LOGE("RegisterNatives failed for %s (rc=%d, exc=%d)", clz, rc, has_exc ? 1 : 0);
+            for (const auto &p : pending) {
+                methods[p.idx].fnPtr = nullptr;
+            }
+        } else {
+            for (const auto &p : pending) {
+                methods[p.idx].fnPtr = p.original_fn;
+            }
+        }
     }
     env->DeleteLocalRef(clazz);
 }
@@ -674,8 +728,10 @@ void HookContext::hook_zygote_jni() {
     // resolves per device. If none of a method's variants resolves (e.g. a new OS
     // changed its native signature), that entrypoint is left unhooked and injection
     // silently breaks for the affected process class. Fail loudly instead.
+    const int api_level = android_get_device_api_level();
     for (const char *name :
          {"nativeForkAndSpecialize", "nativeSpecializeAppProcess", "nativeForkSystemServer"}) {
+        if (api_level < 29 && strcmp(name, "nativeSpecializeAppProcess") == 0) continue;
         bool hooked = false;
         for (const auto &method : zygote_methods) {
             if (method.fnPtr != nullptr && strcmp(method.name, name) == 0) {

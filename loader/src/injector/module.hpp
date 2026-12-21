@@ -327,6 +327,7 @@ struct ZygiskContext {
 };
 
 std::vector<lsplt::MapInfo> scan_map_infos();
+bool is_samsung_b_zygote() noexcept;
 
 #undef DCL_PRE_POST
 
