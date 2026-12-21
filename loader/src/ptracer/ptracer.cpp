@@ -4,6 +4,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <link.h>
+#include <linux/elf.h>
 #include <signal.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
@@ -955,7 +956,19 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
 
     bool ok = execute_remote_injection(pid, regs, lib_path, mode, hooked);
 
-    backup.REG_IP = (long) entry_addr;
+#if defined(__arm__)
+    // Clear Thumb bit 0 from PC and synchronize CPSR T-bit before resuming.
+    constexpr unsigned long kCpsrTMask = 1lu << 5;
+    if ((entry_addr & 1u) != 0) {
+        backup.REG_IP = static_cast<long>(entry_addr & ~uintptr_t{1});
+        backup.uregs[16] |= kCpsrTMask;
+    } else {
+        backup.REG_IP = static_cast<long>(entry_addr);
+        backup.uregs[16] &= ~kCpsrTMask;
+    }
+#else
+    backup.REG_IP = static_cast<long>(entry_addr);
+#endif
     LOGI("restoring registers before resuming normal execution");
     if (!set_regs(pid, backup)) {
         LOGE("failed to restore original registers for PID %d", pid);
@@ -964,6 +977,29 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
 
     return ok;
 }
+
+#if defined(__arm__) || defined(__aarch64__)
+static void cancel_syscall_restart(int pid) {
+#if defined(__arm__)
+#ifndef PTRACE_SET_SYSCALL
+#define PTRACE_SET_SYSCALL 23
+#endif
+    if (ptrace(PTRACE_SET_SYSCALL, pid, nullptr, reinterpret_cast<void *>(static_cast<intptr_t>(-1))) !=
+        0) {
+        PLOGE("ptrace(PTRACE_SET_SYSCALL, -1) for PID %d", pid);
+    }
+#elif defined(__aarch64__)
+#ifndef NT_ARM_SYSTEM_CALL
+#define NT_ARM_SYSTEM_CALL 0x404
+#endif
+    int sysno = -1;
+    struct iovec iov{&sysno, sizeof(sysno)};
+    if (ptrace(PTRACE_SETREGSET, pid, reinterpret_cast<void *>(NT_ARM_SYSTEM_CALL), &iov) != 0) {
+        PLOGE("ptrace(PTRACE_SETREGSET, NT_ARM_SYSTEM_CALL) for PID %d", pid);
+    }
+#endif
+}
+#endif
 
 bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
     LOGI("starting late library injection for PID: %d, library: %s", pid, lib_path);
@@ -976,6 +1012,12 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 
     memcpy(&backup, &regs, sizeof(regs));
 
+    // Before mutating target registers or signal mask, honor any pending cooperative abort.
+    if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
+        LOGW("abort requested before mutating PID %d", pid);
+        return false;
+    }
+
 #if defined(__x86_64__)
     regs.orig_rax = -1;
     regs.rax = 0;
@@ -983,19 +1025,14 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
     regs.orig_eax = -1;
     regs.eax = 0;
 #elif defined(__arm__)
-    regs.uregs[17] = -1;  // orig_r0
+    cancel_syscall_restart(pid);
     regs.uregs[0] = 0;
 #elif defined(__aarch64__)
+    cancel_syscall_restart(pid);
     regs.regs[0] = 0;  // Clear x0 to prevent -ERESTARTSYS match in kernel
 #elif defined(__riscv) && __riscv_xlen == 64
     regs.a0 = 0;
 #endif
-
-    // Before mutating target registers or signal mask, honor any pending cooperative abort.
-    if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
-        LOGW("abort requested before mutating PID %d", pid);
-        return false;
-    }
 
     struct RemoteMutationGuard {
         RemoteMutationGuard() { set_remote_mutation_active(true); }
@@ -1043,8 +1080,8 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
         backup.orig_rax = -1;
 #elif defined(__i386__)
         backup.orig_eax = -1;
-#elif defined(__arm__)
-        backup.uregs[17] = -1;
+#elif defined(__arm__) || defined(__aarch64__)
+        cancel_syscall_restart(pid);
 #endif
     }
 
@@ -1073,45 +1110,6 @@ static bool wait_for_process(int pid, int *status, bool honor_abort = false) {
         return false;
     }
     return true;
-}
-
-[[maybe_unused]] static std::string copy_to_temp(const std::string &src_path) {
-    char tmp_path[] = "/data/local/tmp/zygisk_XXXXXX.so";
-    int fd_out = mkstemps(tmp_path, 3);
-    if (fd_out < 0) {
-        PLOGE("failed to create temporary file in /data/local/tmp");
-        return "";
-    }
-
-    int fd_in = open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_in < 0) {
-        PLOGE("failed to open source library: %s", src_path.c_str());
-        close(fd_out);
-        unlink(tmp_path);
-        return "";
-    }
-
-    char buf[4096];
-    ssize_t bytes_read;
-    while ((bytes_read = read(fd_in, buf, sizeof(buf))) > 0) {
-        if (write(fd_out, buf, bytes_read) != bytes_read) {
-            PLOGE("failed to write to temporary library");
-            close(fd_in);
-            close(fd_out);
-            unlink(tmp_path);
-            return "";
-        }
-    }
-
-    close(fd_in);
-    close(fd_out);
-
-    if (chmod(tmp_path, 0755) != 0) {
-        PLOGE("failed to chmod temporary library %s", tmp_path);
-    }
-
-    LOGV("created temporary library copy at: %s", tmp_path);
-    return std::string(tmp_path);
 }
 
 static bool perform_injection(int pid, TraceMode mode, bool *hooked) {

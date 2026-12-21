@@ -110,7 +110,11 @@ struct StubSlot {
 
 class StubPool {
 public:
+#if defined(__arm__)
+    static constexpr size_t kSlotSize = 20;
+#else
     static constexpr size_t kSlotSize = 16;
+#endif
 
     static StubSlot alloc(void* initial_target) {
         std::lock_guard<std::mutex> lk(mutex_);
@@ -177,12 +181,15 @@ private:
         (void)code_addr;
         // ARM-mode interworking stub: reaches any 32-bit data_addr regardless of page size
         // and branches cleanly to both ARM (bit0=0) and Thumb (bit0=1) targets.
-        const uint32_t insns[4] = {
-            0xe59fc004u,                          // ldr ip, [pc, #4]  (loads data_addr at +12)
+        // dmb ish orders the caller's GOT load before loading *data_addr on ARMv7 SMP.
+        const uint32_t insns[5] = {
+            0xe59fc008u,                          // ldr ip, [pc, #8]  (loads data_addr at +16)
+            0xf57ff05bu,                          // dmb ish
             0xe59cc000u,                          // ldr ip, [ip, #0]  (loads *data_addr)
             0xe12fff1cu,                          // bx  ip
             static_cast<uint32_t>(data_addr),     // .word data_addr
         };
+        static_assert(sizeof(insns) == kSlotSize);
         memcpy(code, insns, sizeof(insns));
         return true;
 #elif defined(__x86_64__)
@@ -217,11 +224,12 @@ private:
         const int32_t lo12 = static_cast<int32_t>(delta - hi20);
         const uint32_t insns[4] = {
             static_cast<uint32_t>(hi20) | (6u << 7) | 0x17u,                        // auipc t1, hi20
+            0x0220000fu,                                                            // fence r, r
             ((static_cast<uint32_t>(lo12) & 0xfffu) << 20) | (6u << 15) | (3u << 12) |
                 (6u << 7) | 0x03u,                                                  // ld t1, lo12(t1)
             (6u << 15) | 0x67u,                                                     // jr t1
-            0x00000013u,                                                            // nop
         };
+        static_assert(sizeof(insns) == kSlotSize);
         memcpy(code, insns, sizeof(insns));
         return true;
 #else
@@ -401,6 +409,7 @@ struct UnhookCowDiscardCtx {
 thread_local UnhookCowDiscardCtx g_unhook_cow_ctx{};
 thread_local bool g_dobby_patch_ok = true;
 thread_local bool g_skip_dobby_patch = false;
+#endif
 
 // True when [patch_start_page, patch_end_page) belongs exclusively to a clean,
 // file-backed, non-writable MAP_PRIVATE code VMA (such as libc.so / libselinux.so)
@@ -439,7 +448,6 @@ bool canDiscardCodeCowPagesLocked(uintptr_t patch_start_page, uintptr_t patch_en
     }
     return true;
 }
-#endif
 
 }  // namespace
 
@@ -1067,7 +1075,28 @@ bool inlineUnhook(void* target, void* caller_addr) {
         g_unhook_cow_ctx = {};
         return rc_ok && g_dobby_patch_ok;
 #else
-        return DobbyDestroy(raw_target) == RT_SUCCESS;
+        const bool ok = DobbyDestroy(raw_target) == RT_SUCCESS;
+        if (ok && raw_target != nullptr) {
+            constexpr size_t kMaxRv64PrologueBytes = 32;
+            const long raw_pg = sysconf(_SC_PAGESIZE);
+            const size_t pg = raw_pg > 0 ? static_cast<size_t>(raw_pg) : 4096;
+            const uintptr_t start_addr = reinterpret_cast<uintptr_t>(raw_target);
+            const uintptr_t patch_start_page = start_addr & ~(pg - 1);
+            const uintptr_t patch_end_page =
+                ((start_addr + kMaxRv64PrologueBytes - 1) & ~(pg - 1)) + pg;
+            if (canDiscardCodeCowPagesLocked(patch_start_page, patch_end_page, key)) {
+                if (madvise(reinterpret_cast<void*>(patch_start_page),
+                            patch_end_page - patch_start_page, MADV_DONTNEED) == 0) {
+                    __builtin___clear_cache(
+                        reinterpret_cast<char*>(start_addr),
+                        reinterpret_cast<char*>(start_addr + kMaxRv64PrologueBytes));
+                    LOGV("ZN inlineUnhook: discarded COW pages [%p, %p) via MADV_DONTNEED",
+                         reinterpret_cast<void*>(patch_start_page),
+                         reinterpret_cast<void*>(patch_end_page));
+                }
+            }
+        }
+        return ok;
 #endif
     };
 

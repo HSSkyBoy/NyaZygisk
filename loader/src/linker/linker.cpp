@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -48,25 +49,52 @@ int ToProt(ElfW(Word) p_flags) {
 // Call a GNU ifunc resolver matching Bionic's per-architecture ABI.
 ElfW(Addr) CallIfuncResolver(uintptr_t resolver_addr) {
 #if defined(__aarch64__)
+    // Match Bionic/glibc 40-byte __ifunc_arg_t (adds _hwcap3/_hwcap4 since Android 15+).
     struct Aarch64IfuncArg {
         unsigned long size;
         unsigned long hwcap;
         unsigned long hwcap2;
+        unsigned long hwcap3;
+        unsigned long hwcap4;
     };
+    static_assert(sizeof(Aarch64IfuncArg) == 40);
     constexpr unsigned long kIfuncArgHwcap = (1ULL << 62);
-    unsigned long hwcap = getauxval(AT_HWCAP);
-    unsigned long hwcap2 = getauxval(AT_HWCAP2);
-    Aarch64IfuncArg arg{sizeof(Aarch64IfuncArg), hwcap, hwcap2};
+    static std::atomic<bool> hwcap_cached{false};
+    static std::atomic<unsigned long> cached_hwcap{0};
+    static std::atomic<unsigned long> cached_hwcap2{0};
+    if (!hwcap_cached.load(std::memory_order_acquire)) {
+        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
+        cached_hwcap2.store(getauxval(AT_HWCAP2), std::memory_order_relaxed);
+        hwcap_cached.store(true, std::memory_order_release);
+    }
+    const unsigned long hwcap = cached_hwcap.load(std::memory_order_relaxed);
+    const unsigned long hwcap2 = cached_hwcap2.load(std::memory_order_relaxed);
+    const Aarch64IfuncArg arg{sizeof(Aarch64IfuncArg), hwcap, hwcap2, 0, 0};
     using ResolverFn = ElfW(Addr) (*)(uint64_t, const Aarch64IfuncArg *);
     return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap | kIfuncArgHwcap, &arg);
 #elif defined(__arm__)
-    unsigned long hwcap = getauxval(AT_HWCAP);
+    static std::atomic<bool> hwcap_cached{false};
+    static std::atomic<unsigned long> cached_hwcap{0};
+    if (!hwcap_cached.load(std::memory_order_acquire)) {
+        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
+        hwcap_cached.store(true, std::memory_order_release);
+    }
+    const unsigned long hwcap = cached_hwcap.load(std::memory_order_relaxed);
     using ResolverFn = ElfW(Addr) (*)(unsigned long);
     return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap);
 #elif defined(__riscv)
-    unsigned long hwcap = getauxval(AT_HWCAP);
+    static std::atomic<bool> hwcap_cached{false};
+    static std::atomic<unsigned long> cached_hwcap{0};
+    static std::atomic<void *> cached_hwprobe{nullptr};
+    if (!hwcap_cached.load(std::memory_order_acquire)) {
+        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
+        cached_hwprobe.store(dlsym(RTLD_DEFAULT, "__riscv_hwprobe"), std::memory_order_relaxed);
+        hwcap_cached.store(true, std::memory_order_release);
+    }
+    const unsigned long hwcap = cached_hwcap.load(std::memory_order_relaxed);
+    void *hwprobe = cached_hwprobe.load(std::memory_order_relaxed);
     using ResolverFn = ElfW(Addr) (*)(uint64_t, void *, void *);
-    return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap, nullptr, nullptr);
+    return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap, hwprobe, nullptr);
 #else
     return reinterpret_cast<ElfW(Addr) (*)()>(resolver_addr)();
 #endif
@@ -623,7 +651,10 @@ bool Image::Relocate(LoadError *err) {
             return;
         }
 
-        if (!has_explicit_addend && type != RELOC_JUMP_SLOT) {
+        // On REL targets (ARM32/i386), JUMP_SLOT and GLOB_DAT resolve to S only (no
+        // implicit addend in *where), whereas ABS/RELATIVE/IRELATIVE carry an in-place
+        // addend. RELA targets (ARM64/x86_64/RISC-V) always supply an explicit r_addend.
+        if (!has_explicit_addend && type != RELOC_JUMP_SLOT && type != RELOC_GLOB_DAT) {
             addend = static_cast<int64_t>(static_cast<intptr_t>(*where));
         }
 

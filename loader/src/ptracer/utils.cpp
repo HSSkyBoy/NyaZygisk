@@ -49,7 +49,7 @@
 std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
     std::vector<MapInfo> info;
     std::string file_name = "/proc/" + pid + "/maps";
-    auto maps = std::unique_ptr<FILE, decltype(&fclose)>{fopen(file_name.c_str(), "r"), &fclose};
+    auto maps = std::unique_ptr<FILE, decltype(&fclose)>{fopen(file_name.c_str(), "re"), &fclose};
 
     if (!maps) {
         PLOGE("fopen %s", file_name.c_str());
