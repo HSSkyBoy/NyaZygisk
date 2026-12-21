@@ -24,8 +24,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <csignal>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1054,7 +1056,8 @@ uintptr_t push_string(int pid, struct user_regs_struct &regs, const char *str) {
  * them apart passes `ok`.
  */
 uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_addr,
-                      uintptr_t return_addr, std::vector<long> &args, bool *ok) {
+                      uintptr_t return_addr, std::vector<long> &args, bool *ok,
+                      std::chrono::milliseconds timeout, bool honor_abort) {
     if (ok) *ok = false;
     align_stack(regs);
     LOGV("calling remote function 0x%" PRIxPTR " with %zu args, return to 0x%" PRIxPTR, func_addr,
@@ -1189,7 +1192,20 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
         return 0;
     }
     int status = 0;
-    if (!wait_for_trace(pid, &status, __WALL)) {
+    if (!wait_for_trace(pid, &status, __WALL, timeout, honor_abort)) {
+        if (timeout.count() > 0 || honor_abort) {
+            // Re-stop the tracee cleanly after a timeout/abort so the caller can restore
+            // backup registers and detach without leaving the tracee executing our frame.
+            if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == 0) {
+                int stop_status = 0;
+                (void) wait_for_trace(pid, &stop_status, __WALL, std::chrono::milliseconds{250},
+                                      false);
+            } else if ((errno == EIO || errno == EINVAL) && kill(pid, SIGSTOP) == 0) {
+                int stop_status = 0;
+                (void) wait_for_trace(pid, &stop_status, __WALL, std::chrono::milliseconds{250},
+                                      false);
+            }
+        }
         return 0;
     }
 
@@ -1265,14 +1281,45 @@ static bool tracee_skip_syscall(int pid) {
  * Returns false instead of calling exit(1) so callers can restore tracee state,
  * detach cleanly, and avoid leaving Zygote frozen in SIGSTOP on error.
  */
-bool wait_for_trace(int pid, int *status, int flags) {
+bool wait_for_trace(int pid, int *status, int flags, std::chrono::milliseconds timeout,
+                    bool honor_abort) {
+    const bool has_timeout = timeout.count() > 0;
+    const bool bounded = has_timeout || honor_abort;
+    const auto deadline =
+        has_timeout ? (std::chrono::steady_clock::now() + timeout) : std::chrono::steady_clock::time_point{};
+    long sleep_ms = 1;
+
     while (true) {
-        if (waitpid(pid, status, flags) == -1) {
+        if (honor_abort && is_ptrace_abort_requested()) {
+            LOGW("wait_for_trace(%d): abort requested", pid);
+            return false;
+        }
+
+        const pid_t w = waitpid(pid, status, bounded ? (flags | WNOHANG) : flags);
+        if (w == -1) {
             if (errno == EINTR) {
                 continue;  // Interrupted by a signal, just retry.
             }
             PLOGE("waitpid(%d)", pid);
             return false;
+        }
+        if (w == 0) {
+            long wait_ms = sleep_ms;
+            if (has_timeout) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    LOGW("wait_for_trace(%d): timed out after %lldms", pid,
+                         static_cast<long long>(timeout.count()));
+                    return false;
+                }
+                const auto rem_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (rem_ms > 0 && rem_ms < wait_ms) wait_ms = static_cast<long>(rem_ms);
+            }
+            struct timespec ts{.tv_sec = 0, .tv_nsec = wait_ms * 1000000L};
+            nanosleep(&ts, nullptr);
+            sleep_ms = std::min<long>(sleep_ms * 2, 5);
+            continue;
         }
 
         // Check if the stop was caused by a PTRACE_EVENT_SECCOMP.
@@ -1286,6 +1333,7 @@ bool wait_for_trace(int pid, int *status, int flags) {
                 PLOGE("ptrace(PTRACE_CONT) after seccomp event on pid %d", pid);
                 return false;
             }
+            sleep_ms = 1;
             continue;  // Continue waiting for the next *real* stop event.
         }
 

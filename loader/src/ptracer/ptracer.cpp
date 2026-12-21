@@ -20,11 +20,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -232,11 +235,25 @@ bool create_socketpair_in_ctx(int domain, int type, int sv[2], const std::string
 class ScopedThreadQuiesce {
 public:
     explicit ScopedThreadQuiesce(pid_t leader) : leader_(leader) {
+        constexpr auto kPerThreadTimeout = std::chrono::milliseconds{150};
+        constexpr auto kTotalTimeout = std::chrono::milliseconds{500};
+        const auto total_deadline = std::chrono::steady_clock::now() + kTotalTimeout;
+
         const std::string task_dir = "/proc/" + std::to_string(leader) + "/task";
         DIR *dir = opendir(task_dir.c_str());
-        if (!dir) return;
+        if (!dir) {
+            ok_ = false;
+            return;
+        }
         struct dirent *de = nullptr;
         while ((de = readdir(dir)) != nullptr) {
+            if (is_ptrace_abort_requested() ||
+                std::chrono::steady_clock::now() >= total_deadline) {
+                LOGW("ScopedThreadQuiesce: total budget exhausted or abort requested for pid %d",
+                     leader_);
+                ok_ = false;
+                break;
+            }
             if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
             char *end = nullptr;
             long val = strtol(de->d_name, &end, 10);
@@ -248,12 +265,39 @@ public:
                 ptrace(PTRACE_DETACH, tid, 0, 0);
                 continue;
             }
+
+            const auto thread_deadline =
+                std::min(std::chrono::steady_clock::now() + kPerThreadTimeout, total_deadline);
             bool stopped = false;
+            bool timed_out_or_aborted = false;
             int st = 0;
+            long sleep_ms = 1;
             for (;;) {
-                if (waitpid(tid, &st, __WALL) == -1) {
+                if (is_ptrace_abort_requested() ||
+                    std::chrono::steady_clock::now() >= thread_deadline) {
+                    timed_out_or_aborted = true;
+                    break;
+                }
+                const pid_t w = waitpid(tid, &st, __WALL | WNOHANG);
+                if (w == -1) {
                     if (errno == EINTR) continue;
                     break;
+                }
+                if (w == 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= thread_deadline) {
+                        timed_out_or_aborted = true;
+                        break;
+                    }
+                    long wait_ms = sleep_ms;
+                    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            thread_deadline - now)
+                                            .count();
+                    if (rem_ms > 0 && rem_ms < wait_ms) wait_ms = static_cast<long>(rem_ms);
+                    struct timespec ts{.tv_sec = 0, .tv_nsec = wait_ms * 1000000L};
+                    nanosleep(&ts, nullptr);
+                    sleep_ms = std::min<long>(sleep_ms * 2, 5);
+                    continue;
                 }
                 if (WIFEXITED(st) || WIFSIGNALED(st)) break;
                 if (WIFSTOPPED(st)) {
@@ -264,29 +308,46 @@ public:
                     int sig = (st >> 16) == 0 ? WSTOPSIG(st) : 0;
                     if (sig == SIGSTOP || sig == SIGTRAP) sig = 0;
                     if (ptrace(PTRACE_CONT, tid, 0, sig) != 0) break;
+                    sleep_ms = 1;
                 }
             }
             if (stopped) {
                 paused_.push_back(tid);
             } else {
                 ptrace(PTRACE_DETACH, tid, 0, 0);
+                if (timed_out_or_aborted) {
+                    LOGW("ScopedThreadQuiesce: tid %d of pid %d did not quiesce in time "
+                         "(abort=%d)",
+                         tid, leader_, is_ptrace_abort_requested() ? 1 : 0);
+                    ok_ = false;
+                    break;
+                }
             }
         }
         closedir(dir);
-    }
-
-    ~ScopedThreadQuiesce() {
-        for (pid_t tid : paused_) {
-            ptrace(PTRACE_DETACH, tid, 0, 0);
+        if (!ok_) {
+            detach_all();
         }
     }
+
+    ~ScopedThreadQuiesce() { detach_all(); }
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
 
     ScopedThreadQuiesce(const ScopedThreadQuiesce &) = delete;
     ScopedThreadQuiesce &operator=(const ScopedThreadQuiesce &) = delete;
 
 private:
+    void detach_all() noexcept {
+        for (pid_t tid : paused_) {
+            ptrace(PTRACE_DETACH, tid, 0, 0);
+        }
+        paused_.clear();
+    }
+
     pid_t leader_;
     std::vector<pid_t> paused_;
+    bool ok_ = true;
 };
 
 }  // namespace
@@ -451,6 +512,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
     uintptr_t remote_handle = 0;
     ScopedRemoteFd remote_boot_fd;
+    const auto init_call_timeout =
+        (mode == TraceMode::INIT_AGENT) ? std::chrono::milliseconds{1500}
+                                        : std::chrono::milliseconds{0};
+    const bool init_honor_abort = (mode == TraceMode::INIT_AGENT);
 
     if (mode == TraceMode::ZN_OTHER) {
         auto socket_fn = find_func_addr(pid, local_map, map, "libc.so", "socket");
@@ -697,7 +762,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                 remote_handle =
                     remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlopen_addr),
                                 reinterpret_cast<uintptr_t>(libc_return_addr), noload_args,
-                                &noload_ok);
+                                &noload_ok, init_call_timeout, init_honor_abort);
                 if (!noload_ok) {
                     LOGE("remote call to dlopen(RTLD_NOLOAD) did not return cleanly in pid %d",
                          pid);
@@ -713,7 +778,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             bool dlopen_ok = false;
             remote_handle =
                 remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlopen_addr),
-                            reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlopen_ok);
+                            reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlopen_ok,
+                            init_call_timeout, init_honor_abort);
             if (!dlopen_ok) {
                 LOGE("remote call to dlopen did not return cleanly in pid %d", pid);
                 return false;
@@ -736,7 +802,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         bool dlerror_ok = false;
         auto dlerror_str_addr =
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlerror_addr),
-                        reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlerror_ok);
+                        reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlerror_ok,
+                        init_call_timeout, init_honor_abort);
 
         if (!dlerror_ok || dlerror_str_addr == 0) {
             LOGE("remote call to dlerror returned null");
@@ -773,7 +840,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     bool dlsym_ok = false;
     auto injector_entry =
         remote_call(pid, regs, (uintptr_t) dlsym_addr, (uintptr_t) libc_return_addr, args,
-                    &dlsym_ok);
+                    &dlsym_ok, init_call_timeout, init_honor_abort);
 
     if (!dlsym_ok || injector_entry == 0) {
         LOGE("dlsym failed to find the 'entry' symbol in the injected library");
@@ -916,9 +983,14 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     bool entry_returned = false;
     if (mode == TraceMode::INIT_AGENT) {
         ScopedThreadQuiesce quiesce(pid);
+        if (!quiesce.ok()) {
+            LOGW("INIT_AGENT: thread quiesce failed or timed out for pid %d; skipping entry call",
+                 pid);
+            return false;
+        }
         reported =
             remote_call(pid, regs, injector_entry, (uintptr_t) libc_return_addr, args,
-                        &entry_returned);
+                        &entry_returned, init_call_timeout, init_honor_abort);
     } else {
         reported =
             remote_call(pid, regs, injector_entry, (uintptr_t) libc_return_addr, args,
@@ -934,7 +1006,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         if (auto dlclose_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlclose")) {
             args = {static_cast<long>(remote_handle)};
             (void) remote_call(pid, regs, reinterpret_cast<uintptr_t>(dlclose_addr),
-                               reinterpret_cast<uintptr_t>(libc_return_addr), args);
+                               reinterpret_cast<uintptr_t>(libc_return_addr), args, nullptr,
+                               init_call_timeout, init_honor_abort);
         }
         if (hooked != nullptr) *hooked = false;
         return true;
