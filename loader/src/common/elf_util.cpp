@@ -473,8 +473,10 @@ uintptr_t findLibraryBaseInMaps(const std::vector<MapEntry>& maps, const char* n
         // and would otherwise be picked up as the load base when it sorts
         // below the real mapping.
         if (whole_size != 0) {
+            const long raw_pg = sysconf(_SC_PAGESIZE);
+            const uintptr_t pg = raw_pg > 0 ? static_cast<uintptr_t>(raw_pg) : 4096u;
             const uintptr_t span = m.end - m.start;
-            if (span >= whole_size && span - whole_size < 4096) continue;
+            if (span >= whole_size && span - whole_size < pg) continue;
         }
 
         // For an ET_DYN image every map entry's file offset is relative to the

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <android/log.h>
 #include <errno.h>
 
 #if defined(ZYGISK_INJECTOR_NO_LOG) || defined(LOG_DISABLED)
@@ -21,6 +20,8 @@
 #define LOGF(fmt, ...) NYAZYGISK_NOOP_LOG(fmt __VA_OPT__(, ) __VA_ARGS__)
 #define PLOGE(fmt, ...) NYAZYGISK_NOOP_LOG(fmt __VA_OPT__(, ) __VA_ARGS__)
 #else
+#include <android/log.h>
+#include <string.h>
 #ifndef LOG_TAG
 #if defined(__LP64__)
 #define LOG_TAG "zygisk-core64"

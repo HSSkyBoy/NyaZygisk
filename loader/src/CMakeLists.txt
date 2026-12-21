@@ -5,7 +5,14 @@ set(CMAKE_CXX_STANDARD 23)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_definitions(-DZKSU_VERSION=\"${ZKSU_VERSION}\")
+# Scope volatile build/config macros strictly to the translation units that
+# reference them so ccache stays warm across commits and work-dir overrides.
+set_source_files_properties(injector/entry.cpp ptracer/main.cpp
+    PROPERTIES COMPILE_DEFINITIONS "ZKSU_VERSION=\"${ZKSU_VERSION}\""
+)
+if(WORK_DIRECTORY)
+    set_property(SOURCE ptracer/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS "WORK_DIRECTORY=${WORK_DIRECTORY}")
+endif()
 
 add_subdirectory(external)
 
@@ -38,7 +45,7 @@ target_compile_options(zygisk PRIVATE -Wno-invalid-offsetof -Wno-unused-private-
 target_compile_definitions(zygisk PRIVATE $<$<NOT:$<CONFIG:Debug>>:ZYGISK_INJECTOR_NO_LOG>)
 target_include_directories(zygisk PRIVATE include external/lzma linker)
 target_link_libraries(zygisk log common_injector modlinker lsplt_static lzma)
-target_link_options(zygisk PRIVATE "-Wl,--as-needed" "-Wl,-soname,libandroid_compat.so")
+target_link_options(zygisk PRIVATE "-Wl,--as-needed" "-Wl,--hash-style=both" "-Wl,-soname,libandroid_compat.so")
 if(NOT ANDROID_ABI STREQUAL "riscv64")
     target_include_directories(zygisk PRIVATE external/dobby/include external/bhook/bytehook/src/main/cpp/include)
     target_link_libraries(zygisk dobby bytehook_static yukiplt_static)
@@ -73,5 +80,7 @@ target_include_directories(sys_bridge PRIVATE include)
 target_compile_options(sys_bridge PRIVATE -fno-lto -fvisibility=hidden -fvisibility-inlines-hidden -fno-exceptions -fno-rtti)
 target_link_options(sys_bridge PRIVATE -fno-lto -nostdlib++ "-Wl,--as-needed" "-Wl,--hash-style=both" ${NYA_16K_LINK_OPTIONS})
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    target_compile_options(sys_bridge PRIVATE -mbranch-protection=standard)
+    foreach(_bt_target common common_injector modlinker zygisk libzygisk_ptrace.so sys_bridge)
+        target_compile_options(${_bt_target} PRIVATE -mbranch-protection=standard)
+    endforeach()
 endif()

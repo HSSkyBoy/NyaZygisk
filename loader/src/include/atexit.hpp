@@ -12,6 +12,7 @@
 #include <sys/prctl.h>
 #include <sys/user.h>
 
+#include <atomic>
 #include <memory>
 #include <sstream>
 
@@ -22,17 +23,24 @@ namespace Atexit {
 // (bits/page_size.h keeps the macro for __NDK_MAJOR__ <= 27), so trusting the macro would give us
 // a different view of the array's pages than libc has on a 16 KiB-page device.
 inline size_t page_size() {
-    static const size_t page_size = getauxval(AT_PAGESZ);
-    return page_size;
+    static std::atomic<size_t> cached{0};
+    size_t ps = cached.load(std::memory_order_relaxed);
+    if (ps != 0) return ps;
+    const unsigned long aux = getauxval(AT_PAGESZ);
+    ps = (aux > 0 && (aux & (aux - 1)) == 0) ? static_cast<size_t>(aux) : 4096u;
+    cached.store(ps, std::memory_order_relaxed);
+    return ps;
 }
 
 // The maximum page size supported on any Android device. As
 // of API level 35, this is limited by ART.
 constexpr size_t max_android_page_size() {
-#if defined(PAGE_SIZE)
+#if defined(__LP64__)
+    return 16384;
+#elif defined(PAGE_SIZE)
     return PAGE_SIZE;
 #else
-    return 16384;
+    return 4096;
 #endif
 }
 
