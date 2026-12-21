@@ -654,12 +654,10 @@ static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods metho
         }
         auto modifier = util::jni::CallIntMethod(env, method, g_member_getModifiers);
         if ((modifier & g_modifier_native) == 0) {
-            env->DeleteLocalRef(method);
             native_method.fnPtr = nullptr;
             continue;
         }
         auto artMethod = util::art::ArtMethod::FromReflectedMethod(env, method);
-        env->DeleteLocalRef(method);
         if (artMethod == nullptr) {
             native_method.fnPtr = nullptr;
             continue;
