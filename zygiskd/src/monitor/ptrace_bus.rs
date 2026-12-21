@@ -143,6 +143,8 @@ pub fn seize_init_for_ptrace() -> bool {
 
 const AUX_CIRCUIT_WINDOW: Duration = Duration::from_secs(30);
 const AUX_CIRCUIT_MAX_EVENTS: usize = 10;
+const HALT_STOP_TIMEOUT: Duration = Duration::from_millis(500);
+const HALT_STOP_POLL_STEP: Duration = Duration::from_millis(2);
 
 #[derive(Default)]
 struct AuxCircuitBreaker {
@@ -233,7 +235,11 @@ impl PtraceBus {
         self.candidates.insert(pid);
         self.deadlines
             .insert(pid, Instant::now() + Duration::from_secs(2));
-        if get_clean_program(pid) != get_clean_program(1)
+        let child_prog = get_clean_program(pid);
+        let init_prog = get_clean_program(1);
+        if !child_prog.is_empty()
+            && !init_prog.is_empty()
+            && child_prog != init_prog
             && sys_ptrace(PTRACE_INTERRUPT, pid, 0, 0).is_ok()
         {
             self.detaching.insert(pid);
@@ -655,9 +661,25 @@ impl PtraceBus {
         let _ = sys_ptrace(PTRACE_CONT, pid, 0, 0);
 
         let mut halt_status: libc::c_int = 0;
+        let mut halted = false;
+        let mut exited = false;
+        let halt_deadline = Instant::now() + HALT_STOP_TIMEOUT;
         loop {
-            // SAFETY: Synchronous wait on the specific tracee `pid` for the `SIGSTOP` we just sent.
-            let waited = unsafe { libc::waitpid(pid, &mut halt_status, libc::__WALL) };
+            // SAFETY: Non-blocking bounded wait on the specific tracee `pid` for the `SIGSTOP` we sent.
+            let waited =
+                unsafe { libc::waitpid(pid, &mut halt_status, libc::__WALL | libc::WNOHANG) };
+            if waited == 0 {
+                if Instant::now() >= halt_deadline {
+                    log::error!(
+                        "target {} did not enter SIGSTOP within {}ms; aborting halt to avoid blocking monitor",
+                        pid,
+                        HALT_STOP_TIMEOUT.as_millis()
+                    );
+                    break;
+                }
+                thread::sleep(HALT_STOP_POLL_STEP);
+                continue;
+            }
             if waited == -1 {
                 if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
@@ -665,9 +687,11 @@ impl PtraceBus {
                 break;
             }
             if stopped_with(halt_status, libc::SIGSTOP, 0) {
+                halted = true;
                 break;
             }
             if libc::WIFEXITED(halt_status) || libc::WIFSIGNALED(halt_status) {
+                exited = true;
                 break;
             }
             if libc::WIFSTOPPED(halt_status) {
@@ -690,13 +714,25 @@ impl PtraceBus {
             break;
         }
 
-        if stopped_with(halt_status, libc::SIGSTOP, 0) {
+        if halted {
             log::trace!(
                 "target {} halted, detaching monitor to allow injector seize",
                 pid
             );
             if let Err(e) = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGSTOP as usize) {
-                log::error!("detach target {}: {}", pid, e);
+                log::error!(
+                    "detach target {} with SIGSTOP failed: {}; skipping injector spawn",
+                    pid,
+                    e
+                );
+                // SAFETY: Best-effort resume so a still-stopped target does not hang boot.
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+                if is_zygote {
+                    effects.schedule_recovery = true;
+                }
+                return false;
             }
 
             if is_hyos_spawner || is_zn_other {
@@ -736,7 +772,13 @@ impl PtraceBus {
                 pid,
                 parse_wait_status(halt_status)
             );
-            let _ = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGCONT as usize);
+            if !exited {
+                let _ = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGCONT as usize);
+                // SAFETY: Ensure target is resumed if SIGSTOP arrived after deadline.
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+            }
             if is_zygote {
                 effects.schedule_recovery = true;
             }

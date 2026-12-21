@@ -238,15 +238,19 @@ impl MissedZygoteWatch {
     }
 }
 
-/// Splits the Zygotes that are already running when the init bridge becomes ready.
+/// Splits the Zygotes that are already running when the init bridge finishes bootstrapping
+/// into `(preexisting, spawned_during_bootstrap)` for diagnostics and initial recovery.
 ///
-/// A Zygote whose kernel start time is newer than this monitor's own start time appeared while
-/// NyaZygisk was already running, so `libsys_bridge.so` was supposed to report its `exec` and did
-/// not: it is a missed spawn, and the watch must keep the ptrace fallback available for it.
-/// Older Zygotes were running before the monitor existed (hot install, late load, soft reboot) and
-/// can only ever be reached by a live attach.
+/// - `preexisting`: Zygotes whose start ticks are `<=` the monitor's start ticks (or unknown),
+///   meaning they were already running before this monitor existed (hot install, late load,
+///   soft reboot).
+/// - `spawned_during_bootstrap`: Zygotes whose start ticks are strictly newer (`>`) than the
+///   monitor's start ticks, meaning `init` spawned them while `--init-agent` was still arming
+///   `libsys_bridge.so`.
 ///
-/// Returns `(preexisting, missed)`.
+/// Both sets are passed together to `MissedZygoteWatch::record_bootstrap_existing()` so a
+/// bootstrap race retries via bounded `--recover` live-attach while keeping the init bridge
+/// active; only a *subsequent* unreported Zygote spawned after bootstrap escalates to ptrace.
 pub fn classify_bootstrap_zygotes<F>(
     zygotes: &BTreeSet<i32>,
     monitor_start: Option<u64>,
@@ -256,18 +260,18 @@ where
     F: Fn(i32) -> Option<u64>,
 {
     let mut preexisting = BTreeSet::new();
-    let mut missed = BTreeSet::new();
+    let mut spawned_during_bootstrap = BTreeSet::new();
     for pid in zygotes.iter().copied() {
         match (monitor_start, start_of(pid)) {
             (Some(monitor), Some(zygote)) if zygote > monitor => {
-                missed.insert(pid);
+                spawned_during_bootstrap.insert(pid);
             }
             _ => {
                 preexisting.insert(pid);
             }
         }
     }
-    (preexisting, missed)
+    (preexisting, spawned_during_bootstrap)
 }
 
 #[cfg(test)]
@@ -476,27 +480,34 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_zygotes_newer_than_the_monitor_are_missed_spawns() {
+    fn bootstrap_zygotes_classify_preexisting_vs_spawned_during_bootstrap() {
         let zygotes = BTreeSet::from([900, 950]);
-        // Monitor started at tick 800: 900 was spawned afterwards (missed), 950 too.
-        let (preexisting, missed) =
+        // Monitor started at tick 800: 900 and 950 were spawned while bootstrap was running.
+        let (preexisting, during_bootstrap) =
             classify_bootstrap_zygotes(&zygotes, Some(800), |_| Some(900));
         assert!(preexisting.is_empty());
-        assert_eq!(missed, BTreeSet::from([900, 950]));
+        assert_eq!(during_bootstrap, BTreeSet::from([900, 950]));
 
-        // Zygote older than the monitor (hot install / late load) must stay "preexisting".
-        let (preexisting, missed) =
+        // Equal start tick (<= monitor) and older Zygotes stay classified as "preexisting".
+        let (preexisting, during_bootstrap) =
+            classify_bootstrap_zygotes(&zygotes, Some(900), |_| Some(900));
+        assert_eq!(preexisting, zygotes);
+        assert!(during_bootstrap.is_empty());
+
+        let (preexisting, during_bootstrap) =
             classify_bootstrap_zygotes(&zygotes, Some(1000), |_| Some(900));
         assert_eq!(preexisting, zygotes);
-        assert!(missed.is_empty());
+        assert!(during_bootstrap.is_empty());
 
-        // Unknown start times can never be proven to be a missed spawn.
-        let (preexisting, missed) = classify_bootstrap_zygotes(&zygotes, Some(1000), |_| None);
+        // Unknown start times default conservatively to "preexisting".
+        let (preexisting, during_bootstrap) =
+            classify_bootstrap_zygotes(&zygotes, Some(1000), |_| None);
         assert_eq!(preexisting, zygotes);
-        assert!(missed.is_empty());
-        let (preexisting, missed) = classify_bootstrap_zygotes(&zygotes, None, |_| Some(5));
+        assert!(during_bootstrap.is_empty());
+        let (preexisting, during_bootstrap) =
+            classify_bootstrap_zygotes(&zygotes, None, |_| Some(5));
         assert_eq!(preexisting, zygotes);
-        assert!(missed.is_empty());
+        assert!(during_bootstrap.is_empty());
     }
 
     #[test]
