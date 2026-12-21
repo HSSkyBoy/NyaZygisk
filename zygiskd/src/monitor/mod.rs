@@ -82,6 +82,7 @@ const SYS_PIDFD_OPEN: libc::c_long = 434;
 const MAX_CTL_PAYLOAD_LEN: usize = 65536;
 const CTL_HEADER_LEN: usize = 8;
 const MAX_CTL_DATAGRAMS_PER_TICK: usize = 64;
+const MAX_INIT_EVENTS_PER_TICK: usize = 64;
 
 fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: `pidfd_open(pid, 0)` returns a new CLOEXEC fd (Linux 5.3+) or `-1` with errno.
@@ -156,6 +157,7 @@ struct AppMonitor {
     bootstrap_started: Option<Instant>,
     bootstrap_abort_sent: bool,
     injecting_sentinel_active: bool,
+    init_reconfig_injector: Option<i32>,
     resumed_orphan_zygote: bool,
     status_tracker: StatusTracker,
     zn_targets: Vec<ZnTargetRule>,
@@ -334,6 +336,7 @@ impl AppMonitor {
             bootstrap_started: None,
             bootstrap_abort_sent: false,
             injecting_sentinel_active: false,
+            init_reconfig_injector: None,
             resumed_orphan_zygote: false,
             status_tracker,
             zn_targets: Vec::new(),
@@ -798,6 +801,10 @@ impl AppMonitor {
             log::error!("read signalfd: {}", e);
             return;
         }
+        self.drain_waited_children();
+    }
+
+    fn drain_waited_children(&mut self) {
         loop {
             let mut status: libc::c_int = 0;
             // SAFETY: Single-threaded monitor central child/tracee reaper.
@@ -822,6 +829,23 @@ impl AppMonitor {
     }
 
     fn reap_finished_injectors(&mut self) {
+        if let Some(reconfig_pid) = self.init_reconfig_injector {
+            let mut status: libc::c_int = 0;
+            let done = loop {
+                // SAFETY: Non-blocking reap check on tracked PID 1 reconfigure child.
+                let r = unsafe {
+                    libc::waitpid(reconfig_pid, &raw mut status, libc::WNOHANG | libc::__WALL)
+                };
+                if r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break r;
+            };
+            if done == reconfig_pid {
+                self.handle_waited_pid(reconfig_pid, status);
+            }
+        }
+
         let tracked_zygote: Vec<i32> = self.ptrace_bus.zygote_injectors.keys().copied().collect();
         for injector in tracked_zygote {
             let mut status: libc::c_int = 0;
@@ -853,11 +877,22 @@ impl AppMonitor {
     }
 
     fn handle_waited_pid(&mut self, pid: i32, status: i32) {
-        // Role 1: Bootstrap & Zygote/Aux injector children.
+        // Role 1: Bootstrap, PID 1 reconfigure, and Zygote/Aux injector children.
         if self.ptrace_bus.init_injector == Some(pid) {
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 self.ptrace_bus.init_injector = None;
                 self.finish_bootstrap(status);
+            }
+            return;
+        }
+        if self.init_reconfig_injector == Some(pid) {
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.init_reconfig_injector = None;
+                log::info!(
+                    "init bridge reconfigure injector {} finished ({})",
+                    pid,
+                    parse_wait_status(status)
+                );
             }
             return;
         }
@@ -1082,7 +1117,7 @@ impl AppMonitor {
             return;
         }
         self.reap_finished_injectors();
-        if self.abi.has_pending_injections() {
+        if self.abi.has_pending_injections() || self.init_reconfig_injector.is_some() {
             return;
         }
         let live_zygotes = self.abi.live_zygote_pids();
@@ -1157,17 +1192,24 @@ impl AppMonitor {
             .init_event_fd
             .as_ref()
             .map(rustix::fd::AsRawFd::as_raw_fd);
+        let sig_fd_raw = rustix::fd::AsRawFd::as_raw_fd(&self.signal_fd);
         let tracing_state = self.tracing_state;
         let ptrace_bus = &mut self.ptrace_bus;
         let mut reaped_during_wait = Vec::new();
         let mut saw_verified_init_event = false;
+        let mut saw_sigchld = false;
 
         let result = {
             let mut poll_step = || {
+                // SAFETY: `sig_fd_raw` belongs to `self.signal_fd`, which lives across `rearm`.
+                let sig_borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(sig_fd_raw) };
+                if matches!(drain_signalfd(sig_borrowed), Ok(true)) {
+                    saw_sigchld = true;
+                }
                 if let Some(raw_fd) = init_ev_fd_raw {
                     // SAFETY: `raw_fd` belongs to `self.init_event_fd`, which lives across `rearm`.
                     let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(raw_fd) };
-                    loop {
+                    for _ in 0..MAX_INIT_EVENTS_PER_TICK {
                         match recv_verified_event(borrowed, get_ppid) {
                             Ok(RecvPoll::Empty) | Err(_) => break,
                             Ok(RecvPoll::Ignored) => continue,
@@ -1203,9 +1245,12 @@ impl AppMonitor {
         if saw_verified_init_event {
             self.clear_injecting_sentinel("verified init_bridge event received");
         }
-        self.ptrace_bus.aux_injectors.extend(temp_aux);
+        let _ = self.track_timed_out_rearm_injectors(temp_aux);
         for reaped_pid in reaped_during_wait {
             let _ = self.abi.notify_reaped(reaped_pid);
+        }
+        if saw_sigchld {
+            self.drain_waited_children();
         }
 
         self.sync_status();
@@ -1220,8 +1265,36 @@ impl AppMonitor {
         }
     }
 
+    fn track_timed_out_rearm_injectors(&mut self, timed_out: BTreeSet<i32>) -> bool {
+        if timed_out.is_empty() {
+            return false;
+        }
+        let live_zygotes = self.abi.live_zygote_pids();
+        let mut tracked_zygote_injector = false;
+        for child_pid in timed_out {
+            if let Some(&target_zpid) = live_zygotes
+                .iter()
+                .find(|&&zpid| get_tracer_pid(zpid) == child_pid)
+            {
+                log::warn!(
+                    "rearm: keeping timed-out zygote injector {} (target pid {}) tracked in zygote_injectors",
+                    child_pid,
+                    target_zpid
+                );
+                self.ptrace_bus
+                    .zygote_injectors
+                    .insert(child_pid, target_zpid);
+                self.abi.begin_injection(target_zpid);
+                tracked_zygote_injector = true;
+            } else {
+                self.ptrace_bus.aux_injectors.insert(child_pid);
+            }
+        }
+        tracked_zygote_injector
+    }
+
     fn drain_init_events(&mut self) {
-        loop {
+        for _ in 0..MAX_INIT_EVENTS_PER_TICK {
             let Some(ref ev_sock) = self.init_event_fd else {
                 break;
             };
@@ -1308,41 +1381,56 @@ impl AppMonitor {
     fn request_rearm(&mut self) -> RearmResult {
         log::info!("rearm requested");
 
+        self.reap_finished_injectors();
+        if let Some(reconfig_pid) = self.init_reconfig_injector {
+            log::info!(
+                "rearm deferred while PID 1 reconfigure injector {} is still running",
+                reconfig_pid
+            );
+            return RearmResult::Deferred;
+        }
+
         let targets_changed = self.sync_zn_targets();
         if targets_changed
             && self.backend == MonitorBackendKind::Agent
             && self.ptrace_bus.init_injector.is_none()
+            && self.init_reconfig_injector.is_none()
             && get_tracer_pid(1) <= 0
             && has_library_mapped(1, BRIDGE_LIB_NAME)
             && let Ok(child_pid) =
                 spawn_tracer_process(self.abi.tracer_path(), 1, Some("--init-agent"), true)
         {
-            self.ptrace_bus.aux_injectors.insert(child_pid);
+            self.init_reconfig_injector = Some(child_pid);
         }
 
         if self.tracing_state != MonitorTracingState::Tracing {
             self.request_start();
         }
 
-        self.reap_finished_injectors();
-
-        // Drain init events during bounded attach waits using full `adopt_exec_child` + `notify_reaped`.
+        // Drain init events and signalfd during bounded attach waits.
         let mut temp_aux = BTreeSet::new();
         let init_ev_fd_raw = self
             .init_event_fd
             .as_ref()
             .map(rustix::fd::AsRawFd::as_raw_fd);
+        let sig_fd_raw = rustix::fd::AsRawFd::as_raw_fd(&self.signal_fd);
         let tracing_state = self.tracing_state;
         let ptrace_bus = &mut self.ptrace_bus;
         let mut reaped_during_wait = Vec::new();
         let mut saw_verified_init_event = false;
+        let mut saw_sigchld = false;
 
         let result = {
             let mut poll_step = || {
+                // SAFETY: `sig_fd_raw` belongs to `self.signal_fd`, which lives across `rearm`.
+                let sig_borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(sig_fd_raw) };
+                if matches!(drain_signalfd(sig_borrowed), Ok(true)) {
+                    saw_sigchld = true;
+                }
                 if let Some(raw_fd) = init_ev_fd_raw {
                     // SAFETY: `raw_fd` belongs to `self.init_event_fd`, which lives across `rearm`.
                     let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(raw_fd) };
-                    loop {
+                    for _ in 0..MAX_INIT_EVENTS_PER_TICK {
                         match recv_verified_event(borrowed, get_ppid) {
                             Ok(RecvPoll::Empty) | Err(_) => break,
                             Ok(RecvPoll::Ignored) => continue,
@@ -1378,12 +1466,22 @@ impl AppMonitor {
         if saw_verified_init_event {
             self.clear_injecting_sentinel("verified init_bridge event received");
         }
-        self.ptrace_bus.aux_injectors.extend(temp_aux);
+        let timed_out_zygote_injector = self.track_timed_out_rearm_injectors(temp_aux);
         for reaped_pid in reaped_during_wait {
             let _ = self.abi.notify_reaped(reaped_pid);
         }
+        if saw_sigchld {
+            self.drain_waited_children();
+        }
 
         if result == RearmResult::Failed {
+            if timed_out_zygote_injector {
+                log::warn!(
+                    "rearm: zygote injector still in flight after attach timeout; keeping monitor active"
+                );
+                self.sync_status();
+                return RearmResult::Injecting;
+            }
             self.request_stop("rearm failed");
             return result;
         }

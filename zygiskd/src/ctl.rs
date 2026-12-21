@@ -22,7 +22,7 @@ use std::time::Duration;
 
 const CTL_RETRIES: u32 = 10;
 const CTL_RETRY_DELAY: Duration = Duration::from_millis(200);
-const REARM_REPLY_TIMEOUT_MS: i32 = 3000;
+const REARM_REPLY_TIMEOUT_MS: i32 = 8000;
 const WAIT_MONITOR_RETRIES: u32 = 250;
 const WAIT_MONITOR_STEP: Duration = Duration::from_millis(20);
 
