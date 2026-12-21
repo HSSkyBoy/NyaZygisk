@@ -63,6 +63,8 @@ struct Module {
     companion: Mutex<Option<UnixStream>>,
 }
 
+const MAX_ZN_BROKERS: usize = 64;
+
 /// The shared context for the daemon, containing all loaded modules and a mount namespace manager
 struct AppContext {
     /// The live module snapshot, replaced wholesale by `RefreshModules`.
@@ -74,10 +76,14 @@ struct AppContext {
     modules: RwLock<Arc<Vec<Module>>>,
     mount_manager: Arc<MountNamespaceManager>,
     zn_companions: Mutex<HashMap<PathBuf, Arc<Mutex<Option<UnixStream>>>>>,
+    /// Monotonic generation bumped whenever `zn_companions` is cleared so concurrent
+    /// `dispatch_zn_companion_fd` spawns never populate a detached slot.
+    zn_companions_gen: AtomicU64,
     /// Write ends of cancellation pipes for active `hyos_spawner` SOCK_DGRAM companion
-    /// broker threads, keyed by canonical module path. Replacing an entry drops the old
-    /// pipe write end, waking the old thread's `poll()` so it exits cleanly.
-    zn_brokers: Mutex<HashMap<PathBuf, OwnedFd>>,
+    /// broker threads, keyed by `(canonical_lib, broker_id)`. Dropping an entry closes its
+    /// pipe write end, waking the broker thread's `poll()` so it exits cleanly.
+    zn_brokers: Mutex<HashMap<(PathBuf, u64), OwnedFd>>,
+    next_zn_broker_id: AtomicU64,
     zn_states: Mutex<HashMap<PathBuf, (u32, u32)>>,
     /// Companions spawned and not yet waited for. A companion is a child of a daemon
     /// that never exits, so one that exits stays a zombie until `reap_companions` runs.
@@ -110,6 +116,19 @@ impl AppContext {
             });
     }
 
+    fn clear_zn_companions(&self) {
+        let mut table = self.zn_companions.lock().unwrap();
+        self.zn_companions_gen.fetch_add(1, Ordering::AcqRel);
+        table.clear();
+    }
+
+    fn prune_zn_brokers(&self) {
+        self.zn_brokers
+            .lock()
+            .unwrap()
+            .retain(|(path, _), _| is_allowed_zn_companion(path));
+    }
+
     /// Rescans the module directory and publishes the result.
     ///
     /// The new snapshot is built completely before anything is published, so a scan that
@@ -129,7 +148,8 @@ impl AppContext {
         // which closes its library memfds and its companion sockets. A companion whose
         // socket is closed has no remaining caller, so it exits on its own.
         *self.modules.write().unwrap() = Arc::new(modules);
-        self.zn_companions.lock().unwrap().clear();
+        self.clear_zn_companions();
+        self.prune_zn_brokers();
         self.reap_companions();
         info!("Module snapshot refreshed: {} module(s) {:?}", count, names);
         Ok(count)
@@ -224,7 +244,9 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
         modules: RwLock::new(Arc::new(modules)),
         mount_manager,
         zn_companions: Mutex::new(HashMap::new()),
+        zn_companions_gen: AtomicU64::new(0),
         zn_brokers: Mutex::new(HashMap::new()),
+        next_zn_broker_id: AtomicU64::new(1),
         zn_states: Mutex::new(HashMap::new()),
         pending_companions: Mutex::new(Vec::new()),
     });
@@ -344,7 +366,8 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             for module in context.modules().iter() {
                 module.companion.lock().unwrap().take();
             }
-            context.zn_companions.lock().unwrap().clear();
+            context.clear_zn_companions();
+            context.prune_zn_brokers();
             context.zn_states.lock().unwrap().clear();
             write_zn_state_file(&HashMap::new());
             // This is the only refresh a zygote restart gets, so a module installed while
@@ -877,24 +900,43 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
         });
     }
 
-    let child = command.spawn().context("Failed to spawn companion")?;
-    context.pending_companions.lock().unwrap().push(child);
+    let mut child = command.spawn().context("Failed to spawn companion")?;
     // The companion owns its copy now. Keeping ours would deny the read below the EOF it
     // needs when a companion dies before answering.
     drop(companion_sock);
 
-    daemon_sock.write_string(name)?;
-    daemon_sock.send_fd(lib_fd)?;
+    let handshake_res = (|| -> Result<u8> {
+        daemon_sock.write_string(name)?;
+        daemon_sock.send_fd(lib_fd)?;
+        daemon_sock.read_u8()
+    })();
 
     // Wait for the companion's response to know if it loaded the module successfully.
-    match daemon_sock.read_u8()? {
-        0 => Ok(None), // Module has no companion entry point or failed to load.
-        1 => {
+    match handshake_res {
+        Ok(0) => {
+            drop(daemon_sock);
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(None) // Module has no companion entry point or failed to load.
+        }
+        Ok(1) => {
             let _ = daemon_sock.set_read_timeout(None);
-            let _ = daemon_sock.set_write_timeout(None);
+            // Keep write timeout active so a stalled companion cannot block send_fd() forever.
+            context.pending_companions.lock().unwrap().push(child);
             Ok(Some(daemon_sock))
         }
-        _ => bail!("Invalid response from companion setup"),
+        Ok(_) => {
+            drop(daemon_sock);
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Invalid response from companion setup")
+        }
+        Err(e) => {
+            drop(daemon_sock);
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
     }
 }
 
@@ -1212,6 +1254,9 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
                 "Failed to send companion socket FD for module `{}`: {}",
                 module.name, e
             );
+            companion.take();
+            context.reap_companions();
+            let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
             // Inform client of failure.
             stream.write_u8(0)?;
         }
@@ -1230,21 +1275,57 @@ fn is_allowed_zn_companion(canonical_lib: &Path) -> bool {
     )
 }
 
+fn is_unix_stream_socket(fd: RawFd) -> bool {
+    let mut sock_type: libc::c_int = 0;
+    let mut sock_type_len = size_of::<libc::c_int>() as libc::socklen_t;
+    let type_ok = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut sock_type).cast::<libc::c_void>(),
+            &raw mut sock_type_len,
+        )
+    };
+    if type_ok != 0 || sock_type != libc::SOCK_STREAM {
+        return false;
+    }
+    let mut sock_domain: libc::c_int = 0;
+    let mut sock_domain_len = size_of::<libc::c_int>() as libc::socklen_t;
+    let domain_ok = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&raw mut sock_domain).cast::<libc::c_void>(),
+            &raw mut sock_domain_len,
+        )
+    };
+    domain_ok == 0 && sock_domain == libc::AF_UNIX
+}
+
 /// Forwards `client_fd` to the ZN companion process for `canonical_lib`, spawning (or
 /// respawning) the companion on demand. Returns `true` if the FD was handed to the
 /// companion (which is then responsible for writing the 1-byte readiness ack), or `false`
 /// if forwarding failed and the caller should fail the client connection.
 fn dispatch_zn_companion_fd(context: &AppContext, canonical_lib: &Path, client_fd: RawFd) -> bool {
-    // Acquire only a per-module mutex so spawning one ZN companion does not block others.
-    let slot = {
+    // Acquire only a per-module mutex so spawning one ZN companion does not block others,
+    // and track generation across `clear_zn_companions()` so detached slots never spawn duplicates.
+    let (gen_before, slot) = {
         let mut table = context.zn_companions.lock().unwrap();
-        Arc::clone(
+        let generation = context.zn_companions_gen.load(Ordering::Acquire);
+        let slot = Arc::clone(
             table
                 .entry(canonical_lib.to_path_buf())
                 .or_insert_with(|| Arc::new(Mutex::new(None))),
-        )
+        );
+        (generation, slot)
     };
     let mut companion = slot.lock().unwrap();
+    if context.zn_companions_gen.load(Ordering::Acquire) != gen_before {
+        companion.take();
+        return false;
+    }
 
     if let Some(sock) = companion.as_ref() {
         if !utils::is_socket_alive(sock) {
@@ -1260,6 +1341,13 @@ fn dispatch_zn_companion_fd(context: &AppContext, canonical_lib: &Path, client_f
         context.reap_companions();
         match spawn_zn_companion(context, canonical_lib) {
             Ok(Some(sock)) => {
+                if context.zn_companions_gen.load(Ordering::Acquire) != gen_before {
+                    // `zn_companions` was cleared while spawning; drop so this superseded
+                    // companion exits cleanly instead of lingering in a detached slot.
+                    drop(sock);
+                    context.reap_companions();
+                    return false;
+                }
                 trace!(
                     "Spawned new ZN companion for `{}`.",
                     canonical_lib.display()
@@ -1293,6 +1381,7 @@ fn dispatch_zn_companion_fd(context: &AppContext, canonical_lib: &Path, client_f
                 );
                 // Drop the broken companion socket so the next request can respawn cleanly.
                 companion.take();
+                context.reap_companions();
             }
         }
     }
@@ -1316,10 +1405,22 @@ fn handle_request_zn_companion_socket(stream: &mut UnixStream, context: &AppCont
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
     if !dispatch_zn_companion_fd(context, &canonical_lib, stream.as_raw_fd()) {
+        let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
         stream.write_u8(0)?;
     }
     // If dispatch succeeded, the companion itself writes the 1-byte readiness ack.
     Ok(())
+}
+
+struct ZnBrokerGuard {
+    context: Arc<AppContext>,
+    key: (PathBuf, u64),
+}
+
+impl Drop for ZnBrokerGuard {
+    fn drop(&mut self) {
+        self.context.zn_brokers.lock().unwrap().remove(&self.key);
+    }
 }
 
 fn handle_register_zn_companion_broker(
@@ -1377,27 +1478,40 @@ fn handle_register_zn_companion_broker(
     let cancel_read = unsafe { std::os::fd::FromRawFd::from_raw_fd(pipe_fds[0]) };
     let cancel_write = unsafe { std::os::fd::FromRawFd::from_raw_fd(pipe_fds[1]) };
 
+    let broker_id = context.next_zn_broker_id.fetch_add(1, Ordering::Relaxed);
+    let broker_key = (canonical_lib.clone(), broker_id);
+    {
+        let mut brokers = context.zn_brokers.lock().unwrap();
+        brokers.retain(|(path, _), _| is_allowed_zn_companion(path));
+        if brokers.len() >= MAX_ZN_BROKERS {
+            warn!(
+                "RegisterZnCompanionBroker: broker cap ({}) reached; rejecting `{}`",
+                MAX_ZN_BROKERS,
+                canonical_lib.display()
+            );
+            stream.write_u8(0)?;
+            return Ok(());
+        }
+        brokers.insert(broker_key.clone(), cancel_write);
+    }
+
     let broker_ctx = Arc::clone(context);
     let broker_lib = canonical_lib.clone();
     match thread::Builder::new()
+        .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
-            run_zn_companion_broker(broker_fd, cancel_read, broker_lib, broker_ctx);
+            run_zn_companion_broker(broker_fd, cancel_read, broker_lib, broker_id, broker_ctx);
         }) {
         Ok(_) => {
-            // Replacing any previous cancel_write drops its FD, waking any superseded
-            // broker thread (e.g. after a hyos_spawner restart) so it exits cleanly.
-            context
-                .zn_brokers
-                .lock()
-                .unwrap()
-                .insert(canonical_lib.clone(), cancel_write);
             info!(
-                "Registered ZN companion broker for `{}`",
+                "Registered ZN companion broker #{} for `{}`",
+                broker_id,
                 canonical_lib.display()
             );
             stream.write_u8(1)?;
         }
         Err(e) => {
+            context.zn_brokers.lock().unwrap().remove(&broker_key);
             warn!(
                 "Failed to spawn ZN companion broker thread for `{}`: {}",
                 canonical_lib.display(),
@@ -1413,8 +1527,14 @@ fn run_zn_companion_broker(
     broker_fd: OwnedFd,
     cancel_read: OwnedFd,
     canonical_lib: PathBuf,
+    broker_id: u64,
     context: Arc<AppContext>,
 ) {
+    let _broker_guard = ZnBrokerGuard {
+        context: Arc::clone(&context),
+        key: (canonical_lib.clone(), broker_id),
+    };
+
     let mut pfds = [
         libc::pollfd {
             fd: broker_fd.as_raw_fd(),
@@ -1447,15 +1567,19 @@ fn run_zn_companion_broker(
 
         if pfds[1].revents != 0 {
             debug!(
-                "ZN companion broker for `{}` superseded, exiting.",
+                "ZN companion broker #{} for `{}` cancelled, exiting.",
+                broker_id,
                 canonical_lib.display()
             );
             break;
         }
 
-        if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            warn!(
-                "ZN companion broker socket error for `{}` (revents={:#x})",
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0
+            && (pfds[0].revents & libc::POLLIN) == 0
+        {
+            debug!(
+                "ZN companion broker #{} socket closed/errored for `{}` (revents={:#x}), exiting.",
+                broker_id,
                 canonical_lib.display(),
                 pfds[0].revents
             );
@@ -1465,6 +1589,31 @@ fn run_zn_companion_broker(
         if (pfds[0].revents & libc::POLLIN) != 0 {
             match utils::recv_fd_cloexec(broker_fd.as_raw_fd()) {
                 Ok(client_fd) => {
+                    if !is_unix_stream_socket(client_fd.as_raw_fd()) {
+                        warn!(
+                            "ZN companion broker #{} for `{}` rejected non-AF_UNIX/SOCK_STREAM fd",
+                            broker_id,
+                            canonical_lib.display()
+                        );
+                        continue;
+                    }
+                    if !is_allowed_zn_companion(&canonical_lib) {
+                        warn!(
+                            "ZN companion broker #{} for `{}` is no longer allowed; closing",
+                            broker_id,
+                            canonical_lib.display()
+                        );
+                        let fail_ack: u8 = 0;
+                        unsafe {
+                            libc::send(
+                                client_fd.as_raw_fd(),
+                                &fail_ack as *const u8 as *const libc::c_void,
+                                1,
+                                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                            );
+                        }
+                        break;
+                    }
                     if !dispatch_zn_companion_fd(&context, &canonical_lib, client_fd.as_raw_fd()) {
                         let fail_ack: u8 = 0;
                         unsafe {
@@ -1514,18 +1663,34 @@ fn spawn_zn_companion(context: &AppContext, lib_path: &Path) -> Result<Option<Un
         });
     }
 
-    let child = command.spawn().context("Failed to spawn ZN companion")?;
-    context.pending_companions.lock().unwrap().push(child);
+    let mut child = command.spawn().context("Failed to spawn ZN companion")?;
     drop(companion_sock);
 
-    match daemon_sock.read_u8()? {
-        0 => Ok(None),
-        1 => {
+    match daemon_sock.read_u8() {
+        Ok(0) => {
+            drop(daemon_sock);
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(None)
+        }
+        Ok(1) => {
             let _ = daemon_sock.set_read_timeout(None);
-            let _ = daemon_sock.set_write_timeout(None);
+            // Keep write timeout active so a stalled companion cannot block send_fd() forever.
+            context.pending_companions.lock().unwrap().push(child);
             Ok(Some(daemon_sock))
         }
-        _ => bail!("Invalid response from ZN companion setup"),
+        Ok(_) => {
+            drop(daemon_sock);
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Invalid response from ZN companion setup")
+        }
+        Err(e) => {
+            drop(daemon_sock);
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
     }
 }
 
