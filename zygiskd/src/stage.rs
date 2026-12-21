@@ -15,14 +15,15 @@ use crate::constants::{
 use crate::ctl;
 use crate::monitor::proc_utils::{
     clear_sigmask_in_child, find_zygotes, get_tracer_pid, has_library_mapped, iter_proc_pids,
-    read_cmdline_opt, resolve_module_dir, resolve_self_exe, strip_deleted_suffix,
+    process_start_ticks, read_cmdline_opt, resolve_module_dir, resolve_self_exe,
+    strip_deleted_suffix,
 };
 use rustix::fd::{AsRawFd, FromRawFd, OwnedFd};
 use rustix::fs::{Access, FlockOperation, Mode, OFlags, access, flock, open};
 use std::env;
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -508,13 +509,50 @@ pub fn is_monitor_argv(argv: &[String]) -> bool {
         && argv.get(3).map(String::as_str) == Some("monitor")
 }
 
-fn is_our_monitor_process(pid: i32, moddir: &Path) -> bool {
+const MAX_MONITOR_LOCK_BYTES: u64 = 128;
+
+fn parse_monitor_lock_identity(content: &str) -> Option<(i32, u64)> {
+    let mut parts = content.split_whitespace();
+    let pid: i32 = parts.next()?.parse().ok()?;
+    let start_ticks: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || pid <= 1 {
+        return None;
+    }
+    Some((pid, start_ticks))
+}
+
+/// Reads `<pid> <start_ticks>` recorded by the active monitor in `init_monitor.lock`.
+fn read_monitor_lock_identity(work_dir: &Path) -> Option<(i32, u64)> {
+    let lock_path = work_dir.join(MONITOR_LOCK_NAME);
+    let fd = open(
+        &lock_path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = fs::File::from(fd);
+    let mut content = String::new();
+    file.take(MAX_MONITOR_LOCK_BYTES)
+        .read_to_string(&mut content)
+        .ok()?;
+    parse_monitor_lock_identity(&content)
+}
+
+fn is_our_binary_pid(pid: i32, moddir: &Path) -> bool {
     let Ok(exe_link) = fs::read_link(format!("/proc/{pid}/exe")) else {
         return false;
     };
     let raw_exe = exe_link.to_string_lossy();
     let clean_exe = strip_deleted_suffix(&raw_exe);
-    if !matches_our_binary_path(clean_exe, moddir) {
+    matches_our_binary_path(clean_exe, moddir)
+}
+
+fn is_our_monitor_by_lock_identity(pid: i32, expected_ticks: u64, moddir: &Path) -> bool {
+    pid > 1 && is_our_binary_pid(pid, moddir) && process_start_ticks(pid) == Some(expected_ticks)
+}
+
+fn is_our_monitor_process(pid: i32, moddir: &Path) -> bool {
+    if !is_our_binary_pid(pid, moddir) {
         return false;
     }
     // Unreadable or empty cmdline is treated conservatively as NOT ours.
@@ -524,12 +562,31 @@ fn is_our_monitor_process(pid: i32, moddir: &Path) -> bool {
     is_monitor_argv(&argv)
 }
 
+fn is_verified_monitor_pid(pid: i32, moddir: &Path, work_dir: &Path) -> bool {
+    if let Some((lock_pid, recorded_ticks)) = read_monitor_lock_identity(work_dir)
+        && lock_pid == pid
+        && is_our_monitor_by_lock_identity(pid, recorded_ticks, moddir)
+    {
+        return true;
+    }
+    is_our_monitor_process(pid, moddir)
+}
+
 /// Finds all live `monitor` processes belonging to `moddir` or `/hot_install_trash/`.
-pub fn find_other_monitors(moddir: &Path) -> Vec<i32> {
+///
+/// Checks `init_monitor.lock` (`<pid> <start_ticks>`) first so `hide_cmdline()` does not blind
+/// monitor discovery, then falls back to scanning `/proc` cmdlines for older monitor binaries.
+pub fn find_other_monitors(moddir: &Path, work_dir: &Path) -> Vec<i32> {
     let self_pid = unsafe { libc::getpid() };
     let mut found = Vec::new();
+    if let Some((lock_pid, recorded_ticks)) = read_monitor_lock_identity(work_dir)
+        && lock_pid != self_pid
+        && is_our_monitor_by_lock_identity(lock_pid, recorded_ticks, moddir)
+    {
+        found.push(lock_pid);
+    }
     for pid in iter_proc_pids() {
-        if pid <= 1 || pid == self_pid {
+        if pid <= 1 || pid == self_pid || found.contains(&pid) {
             continue;
         }
         if is_our_monitor_process(pid, moddir) {
@@ -541,7 +598,7 @@ pub fn find_other_monitors(moddir: &Path) -> Vec<i32> {
 
 /// Sends `raw_sig` to `pid` via `SYS_pidfd_open` + `SYS_pidfd_send_signal` after re-verifying
 /// identity so PID reuse can never kill an unrelated process.
-fn signal_monitor_pid_safely(pid: i32, moddir: &Path, raw_sig: i32) {
+fn signal_monitor_pid_safely(pid: i32, moddir: &Path, work_dir: &Path, raw_sig: i32) {
     if pid <= 1 {
         return;
     }
@@ -550,7 +607,7 @@ fn signal_monitor_pid_safely(pid: i32, moddir: &Path, raw_sig: i32) {
     if raw_fd >= 0 {
         // SAFETY: `raw_fd` is a freshly opened pidfd owned exclusively here.
         let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
-        if is_our_monitor_process(pid, moddir) {
+        if is_verified_monitor_pid(pid, moddir, work_dir) {
             // SAFETY: Valid `pidfd` + null `siginfo_t*` + flags = 0.
             let _ = unsafe {
                 libc::syscall(
@@ -566,7 +623,7 @@ fn signal_monitor_pid_safely(pid: i32, moddir: &Path, raw_sig: i32) {
     }
 
     if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
-        && is_our_monitor_process(pid, moddir)
+        && is_verified_monitor_pid(pid, moddir, work_dir)
     {
         // SAFETY: Fallback for pre-5.3 kernels after re-verifying process identity.
         unsafe {
@@ -591,7 +648,7 @@ fn monitor_lock_is_free(work_dir: &Path) -> bool {
 fn monitor_fully_stopped(moddir: &Path, work_dir: &Path) -> bool {
     !ctl::monitor_is_running(work_dir)
         && monitor_lock_is_free(work_dir)
-        && find_other_monitors(moddir).is_empty()
+        && find_other_monitors(moddir, work_dir).is_empty()
         && get_tracer_pid(1) <= 0
 }
 
@@ -609,14 +666,14 @@ pub fn stop_monitor(moddir: &Path, work_dir: &Path, max_wait_ms: u64) {
         waited = waited.saturating_add(POLL_STEP_MS);
     }
 
-    let remaining = find_other_monitors(moddir);
+    let remaining = find_other_monitors(moddir, work_dir);
     if remaining.is_empty() && monitor_lock_is_free(work_dir) && !ctl::monitor_is_running(work_dir)
     {
         return;
     }
 
     for pid in remaining {
-        signal_monitor_pid_safely(pid, moddir, libc::SIGTERM);
+        signal_monitor_pid_safely(pid, moddir, work_dir, libc::SIGTERM);
     }
 
     let mut term_waited = 0u64;
@@ -628,8 +685,8 @@ pub fn stop_monitor(moddir: &Path, work_dir: &Path, max_wait_ms: u64) {
         term_waited = term_waited.saturating_add(POLL_STEP_MS);
     }
 
-    for pid in find_other_monitors(moddir) {
-        signal_monitor_pid_safely(pid, moddir, libc::SIGKILL);
+    for pid in find_other_monitors(moddir, work_dir) {
+        signal_monitor_pid_safely(pid, moddir, work_dir, libc::SIGKILL);
     }
 
     let mut kill_waited = 0u64;
@@ -831,5 +888,54 @@ mod tests {
             "--spawn"
         ])));
         assert!(!is_monitor_argv(&s(&["zygiskd64", "stage", "hotinstall"])));
+    }
+
+    #[test]
+    fn parse_monitor_lock_identity_validates_format_and_pid() {
+        assert_eq!(parse_monitor_lock_identity("1234 567890"), Some((1234, 567890)));
+        assert_eq!(
+            parse_monitor_lock_identity("1234 567890\n"),
+            Some((1234, 567890))
+        );
+        assert_eq!(parse_monitor_lock_identity("  42   0 \n"), Some((42, 0)));
+        assert_eq!(parse_monitor_lock_identity(""), None);
+        assert_eq!(parse_monitor_lock_identity("   \n"), None);
+        assert_eq!(parse_monitor_lock_identity("-5 100"), None);
+        assert_eq!(parse_monitor_lock_identity("0 100"), None);
+        assert_eq!(parse_monitor_lock_identity("1 100"), None);
+        assert_eq!(parse_monitor_lock_identity("1234"), None);
+        assert_eq!(parse_monitor_lock_identity("abc 100"), None);
+        assert_eq!(parse_monitor_lock_identity("1234 -1"), None);
+        assert_eq!(parse_monitor_lock_identity("1234 567 extra"), None);
+    }
+
+    #[test]
+    fn read_monitor_lock_identity_reads_file_and_rejects_symlink() {
+        let dir = env::temp_dir().join(format!(
+            "nyazygisk_monitor_lock_id_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(read_monitor_lock_identity(&dir), None);
+
+        let lock_path = dir.join(MONITOR_LOCK_NAME);
+        fs::write(&lock_path, "4321 987654321\n").unwrap();
+        assert_eq!(read_monitor_lock_identity(&dir), Some((4321, 987654321)));
+
+        fs::write(&lock_path, "").unwrap();
+        assert_eq!(read_monitor_lock_identity(&dir), None);
+
+        fs::write(&lock_path, "malformed\n").unwrap();
+        assert_eq!(read_monitor_lock_identity(&dir), None);
+
+        let target = dir.join("real_lock");
+        fs::write(&target, "4321 987654321\n").unwrap();
+        fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        assert_eq!(read_monitor_lock_identity(&dir), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

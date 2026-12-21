@@ -52,7 +52,7 @@ use rustix::time::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, IoSliceMut};
+use std::io::{self, IoSliceMut, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -190,7 +190,18 @@ fn acquire_monitor_lock(work_dir: &Path) -> io::Result<OwnedFd> {
     )
     .map_err(io::Error::from)?;
     flock(&fd, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
-    Ok(fd)
+
+    let mut file = fs::File::from(fd);
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    let pid = std::process::id() as i32;
+    if let Some(start_ticks) = process_start_ticks(pid) {
+        writeln!(file, "{pid} {start_ticks}")?;
+        file.flush()?;
+    } else {
+        log::warn!("failed to read process start_ticks for monitor pid {pid}");
+    }
+    Ok(OwnedFd::from(file))
 }
 
 fn create_sweep_timer() -> io::Result<OwnedFd> {
