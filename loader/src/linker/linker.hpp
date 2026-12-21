@@ -2,9 +2,11 @@
 
 #include <link.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,13 @@ public:
         auto a = reinterpret_cast<uintptr_t>(addr);
         return a >= map_start_ && a < map_start_ + map_size_;
     }
+
+    // Per-image __cxa_atexit / __cxa_finalize / __cxa_thread_atexit_impl state.
+    void RegisterAtExit(void (*fn)(void *), void *arg, void *dso);
+    void RunAtExitHandlers(void *dso = nullptr);
+    void IncrementActiveTlsDtors() { active_tls_dtors_.fetch_add(1, std::memory_order_acq_rel); }
+    void DecrementActiveTlsDtors() { active_tls_dtors_.fetch_sub(1, std::memory_order_acq_rel); }
+    size_t ActiveTlsDtors() const { return active_tls_dtors_.load(std::memory_order_acquire); }
 
 private:
     Image() = default;
@@ -162,6 +171,15 @@ private:
     const ElfW(Dyn) *dynamic_ = nullptr;
     bool bind_now_ = false;
     bool cfi_registered_ = false;
+
+    struct AtExitEntry {
+        void (*fn)(void *);
+        void *arg;
+        void *dso;
+    };
+    std::mutex atexit_lock_;
+    std::vector<AtExitEntry> atexit_entries_;
+    std::atomic<size_t> active_tls_dtors_{0};
 };
 
 // Public entry points used by the module loaders (module.cpp / zn_loader.cpp).

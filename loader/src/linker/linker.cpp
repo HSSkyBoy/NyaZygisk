@@ -1234,8 +1234,37 @@ void Image::CallConstructors() {
     }
 }
 
+void Image::RegisterAtExit(void (*fn)(void *), void *arg, void *dso) {
+    if (fn == nullptr) return;
+    std::lock_guard<std::mutex> lk(atexit_lock_);
+    atexit_entries_.push_back(AtExitEntry{fn, arg, dso});
+}
+
+void Image::RunAtExitHandlers(void *dso) {
+    for (;;) {
+        AtExitEntry entry{nullptr, nullptr, nullptr};
+        {
+            std::lock_guard<std::mutex> lk(atexit_lock_);
+            auto it = atexit_entries_.end();
+            while (it != atexit_entries_.begin()) {
+                --it;
+                if (dso == nullptr || it->dso == dso) {
+                    entry = *it;
+                    atexit_entries_.erase(it);
+                    break;
+                }
+            }
+        }
+        if (entry.fn == nullptr) break;
+        entry.fn(entry.arg);
+    }
+}
+
 void Image::CallDestructors() {
     if (!constructors_called_) return;
+    // Run per-image __cxa_atexit handlers in LIFO order (unlocked) before
+    // .fini_array and .fini, matching Bionic's dlclose() teardown order.
+    RunAtExitHandlers(nullptr);
     for (size_t i = fini_array_count_; i > 0; i--) {
         auto fn = reinterpret_cast<void (*)()>(fini_array_[i - 1]);
         if (fn != nullptr && fn != reinterpret_cast<void (*)()>(-1)) fn();
@@ -1378,15 +1407,20 @@ bool TryDlclose(void *handle, bool *found) {
         std::lock_guard<std::mutex> lk(reg.lock);
         for (auto it = reg.images.begin(); it != reg.images.end(); ++it) {
             if (it->get() == handle) {
+                if (found != nullptr) *found = true;
+                const size_t pending_tls = (*it)->ActiveTlsDtors();
+                if (pending_tls > 0) {
+                    LOGW("linker: refusing dlclose(%s) with %zu active thread-local dtors",
+                         (*it)->name().c_str(), pending_tls);
+                    return false;
+                }
                 dying = std::move(*it);
                 reg.images.erase(it);
                 break;
             }
         }
     }
-    if (!dying) return false;
-    if (found != nullptr) *found = true;
-    return true;
+    return dying != nullptr;
 }
 
 void *Dlsym(void *handle, const char *name) {

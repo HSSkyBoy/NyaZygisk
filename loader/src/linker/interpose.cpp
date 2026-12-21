@@ -3,7 +3,10 @@
 #include <dlfcn.h>
 #include <link.h>
 
+#include <atomic>
 #include <cstring>
+#include <new>
+#include <utility>
 
 #include "linker.hpp"
 #include "logging.hpp"
@@ -93,6 +96,112 @@ int MyDlclose(void *handle) {
     return dlclose(handle);
 }
 
+// ---- __cxa_atexit / __cxa_finalize / __cxa_thread_atexit_impl --------------
+
+using CxaAtexitFn = int (*)(void (*)(void *), void *, void *);
+using CxaFinalizeFn = void (*)(void *);
+using CxaThreadAtexitImplFn = int (*)(void (*)(void *), void *, void *);
+
+CxaAtexitFn RealCxaAtexit() {
+    static std::atomic<CxaAtexitFn> cached{nullptr};
+    CxaAtexitFn fn = cached.load(std::memory_order_acquire);
+    if (fn != nullptr) return fn;
+    fn = reinterpret_cast<CxaAtexitFn>(dlsym(RTLD_DEFAULT, "__cxa_atexit"));
+    if (fn != nullptr) cached.store(fn, std::memory_order_release);
+    return fn;
+}
+
+CxaFinalizeFn RealCxaFinalize() {
+    static std::atomic<CxaFinalizeFn> cached{nullptr};
+    CxaFinalizeFn fn = cached.load(std::memory_order_acquire);
+    if (fn != nullptr) return fn;
+    fn = reinterpret_cast<CxaFinalizeFn>(dlsym(RTLD_DEFAULT, "__cxa_finalize"));
+    if (fn != nullptr) cached.store(fn, std::memory_order_release);
+    return fn;
+}
+
+CxaThreadAtexitImplFn RealCxaThreadAtexitImpl() {
+    static std::atomic<CxaThreadAtexitImplFn> cached{nullptr};
+    CxaThreadAtexitImplFn fn = cached.load(std::memory_order_acquire);
+    if (fn != nullptr) return fn;
+    fn = reinterpret_cast<CxaThreadAtexitImplFn>(dlsym(RTLD_DEFAULT, "__cxa_thread_atexit_impl"));
+    if (fn != nullptr) cached.store(fn, std::memory_order_release);
+    return fn;
+}
+
+std::shared_ptr<Image> FindOwningImage(void *dso_handle, void *ret_addr) {
+    if (dso_handle != nullptr) {
+        if (auto img = FindImageByAddress(dso_handle)) return img;
+    }
+    if (ret_addr != nullptr) {
+        if (auto img = FindImageByAddress(ret_addr)) return img;
+    }
+    return nullptr;
+}
+
+int MyCxaAtexit(void (*fn)(void *), void *arg, void *dso_handle) {
+    if (auto img = FindOwningImage(dso_handle, __builtin_return_address(0))) {
+        img->RegisterAtExit(fn, arg, dso_handle);
+        return 0;
+    }
+    if (auto real = RealCxaAtexit()) {
+        return real(fn, arg, dso_handle);
+    }
+    return -1;
+}
+
+void MyCxaFinalize(void *dso_handle) {
+    if (dso_handle != nullptr) {
+        if (auto img = FindImageByAddress(dso_handle)) {
+            img->RunAtExitHandlers(dso_handle);
+            return;
+        }
+    }
+    if (auto real = RealCxaFinalize()) {
+        real(dso_handle);
+    }
+}
+
+struct ThreadDtorThunk {
+    std::shared_ptr<Image> image;
+    void (*dtor)(void *);
+    void *obj;
+};
+
+void RunThreadDtorThunk(void *raw) {
+    auto *thunk = static_cast<ThreadDtorThunk *>(raw);
+    if (thunk == nullptr) return;
+    std::shared_ptr<Image> pinned = std::move(thunk->image);
+    void (*dtor)(void *) = thunk->dtor;
+    void *obj = thunk->obj;
+    delete thunk;
+    if (dtor != nullptr) {
+        dtor(obj);
+    }
+    if (pinned != nullptr) {
+        pinned->DecrementActiveTlsDtors();
+    }
+}
+
+int MyCxaThreadAtexitImpl(void (*dtor)(void *), void *obj, void *dso_handle) {
+    auto real = RealCxaThreadAtexitImpl();
+    if (real == nullptr) return -1;
+
+    if (auto img = FindOwningImage(dso_handle, __builtin_return_address(0))) {
+        auto *thunk = new (std::nothrow) ThreadDtorThunk{img, dtor, obj};
+        if (thunk == nullptr) return -1;
+        img->IncrementActiveTlsDtors();
+        // Pass nullptr as dso_handle so Bionic does not associate this entry with a custom image.
+        int rc = real(&RunThreadDtorThunk, thunk, nullptr);
+        if (rc != 0) {
+            img->DecrementActiveTlsDtors();
+            delete thunk;
+        }
+        return rc;
+    }
+    return real(dtor, obj, dso_handle);
+}
+
 #if defined(__arm__)
 // ---- dl_unwind_find_exidx (arm32 only) -------------------------------------
 // The arm EABI unwinder calls this to find a module's .ARM.exidx table.
@@ -125,6 +234,9 @@ const Entry kTable[] = {
     {"dladdr", reinterpret_cast<void *>(&MyDladdr)},
     {"dlsym", reinterpret_cast<void *>(&MyDlsym)},
     {"dlclose", reinterpret_cast<void *>(&MyDlclose)},
+    {"__cxa_atexit", reinterpret_cast<void *>(&MyCxaAtexit)},
+    {"__cxa_finalize", reinterpret_cast<void *>(&MyCxaFinalize)},
+    {"__cxa_thread_atexit_impl", reinterpret_cast<void *>(&MyCxaThreadAtexitImpl)},
 #if defined(__arm__)
     {"dl_unwind_find_exidx", reinterpret_cast<void *>(&MyUnwindFindExidx)},
 #endif
