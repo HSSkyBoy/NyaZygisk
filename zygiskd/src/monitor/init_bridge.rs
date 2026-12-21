@@ -8,19 +8,25 @@
 //! Frozen binary protocol and credential-authenticated abstract socket receiver for `libsys_bridge.so`.
 //! Wire protocol and credential-authenticated datagram design based on XiaoTong6666/NeoZygisk.
 
-use rustix::cmsg_space;
-use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags,
-    SocketAddrAny, SocketAddrUnix, SocketFlags, SocketType, bind, recvmsg, sendto, socket_with,
-    sockopt,
+    AddressFamily, SendFlags, SocketAddrAny, SocketAddrUnix, SocketFlags, SocketType, bind, sendto,
+    socket_with, sockopt,
 };
-use std::io::{self, IoSliceMut};
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::io;
+use std::mem::{offset_of, size_of};
 
 pub const MAGIC: u32 = 0x5342_4556; // "SBEV"
 pub const VERSION: u16 = 1;
 pub const CONTROL_PROCEED: u8 = 0;
+
+const SELINUX_ENFORCE_PATH: &str = "/sys/fs/selinux/enforce";
+const INIT_SECURITY_CONTEXT: &str = "u:r:init:s0";
+const SO_PASSSEC_OPT: libc::c_int = libc::SO_PASSSEC;
+const SCM_SECURITY_CMSG: libc::c_int = 3;
+
+#[repr(C, align(16))]
+struct AlignedCmsgBuf([u8; 512]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -121,8 +127,60 @@ impl Drop for SockcreateResetGuard {
     }
 }
 
-/// Binds the non-blocking abstract `AF_UNIX` `SOCK_DGRAM` event receiver with `SO_PASSCRED`.
-/// On SELinux-enabled Android systems, labels the socket `u:r:init:s0` via `sockcreate` so
+fn parse_selinux_enforce(content: &str) -> bool {
+    content.trim() == "1"
+}
+
+fn is_selinux_enforcing() -> bool {
+    std::fs::read_to_string(SELINUX_ENFORCE_PATH)
+        .map(|s| parse_selinux_enforce(&s))
+        .unwrap_or(false)
+}
+
+fn normalize_scm_security(raw: &[u8]) -> String {
+    let trimmed = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => raw.get(..pos).unwrap_or(&[]),
+        None => raw,
+    };
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+fn is_allowed_before_exec_security_context(sec_ctx: Option<&str>, selinux_enforcing: bool) -> bool {
+    if sec_ctx == Some(INIT_SECURITY_CONTEXT) {
+        return true;
+    }
+    !selinux_enforcing
+}
+
+fn decode_peer_unix_addr(storage: &libc::sockaddr_un, namelen: libc::socklen_t) -> Option<SocketAddrAny> {
+    let sun_path_offset = offset_of!(libc::sockaddr_un, sun_path);
+    let len = namelen as usize;
+    if len <= sun_path_offset || storage.sun_family as libc::c_int != libc::AF_UNIX {
+        return None;
+    }
+    let path_len = (len - sun_path_offset).min(storage.sun_path.len());
+    // SAFETY: `sun_path` is a fixed-size byte/char array inside `storage` and `path_len <= sun_path.len()`.
+    let path_bytes = unsafe {
+        std::slice::from_raw_parts(storage.sun_path.as_ptr().cast::<u8>(), path_len)
+    };
+    if path_bytes.first() == Some(&0) {
+        let abs_name = path_bytes.get(1..).unwrap_or(&[]);
+        SocketAddrUnix::new_abstract_name(abs_name)
+            .ok()
+            .map(SocketAddrAny::from)
+    } else {
+        let nul = path_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(path_bytes.len());
+        let name = path_bytes.get(..nul).unwrap_or(&[]);
+        SocketAddrUnix::new(name).ok().map(SocketAddrAny::from)
+    }
+}
+
+/// Binds the non-blocking abstract `AF_UNIX` `SOCK_DGRAM` event receiver with `SO_PASSCRED`
+/// and `SO_PASSSEC`.
+/// On SELinux-enforcing Android systems, labels the socket `u:r:init:s0` via `sockcreate` so
 /// PID 1 and its pre-exec children can `sendto` it without requiring custom SEPolicy rules.
 pub fn bind_abstract_event_socket(
     workdir: &str,
@@ -139,8 +197,13 @@ pub fn bind_abstract_event_socket(
         armed: false,
     };
 
-    if std::path::Path::new("/sys/fs/selinux/enforce").exists() {
-        write_sockcreate_once(&guard.primary, &guard.fallback, b"u:r:init:s0")?;
+    let enforcing = is_selinux_enforcing();
+    if enforcing {
+        write_sockcreate_once(
+            &guard.primary,
+            &guard.fallback,
+            INIT_SECURITY_CONTEXT.as_bytes(),
+        )?;
         guard.armed = true;
     }
 
@@ -157,6 +220,28 @@ pub fn bind_abstract_event_socket(
     reset_res?;
 
     sockopt::set_socket_passcred(&sock, true).map_err(io::Error::from)?;
+    let passsec: libc::c_int = 1;
+    // SAFETY: `sock` is a valid AF_UNIX socket fd and `passsec` is a valid `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PASSSEC_OPT,
+            (&raw const passsec).cast::<libc::c_void>(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if enforcing {
+            return Err(err);
+        }
+        log::warn!(
+            "setsockopt(SO_PASSSEC) failed on non-enforcing kernel: {}",
+            err
+        );
+    }
+
     bind(&sock, &addr).map_err(io::Error::from)?;
     Ok(sock)
 }
@@ -183,55 +268,105 @@ where
     F: Fn(i32) -> i32,
 {
     let mut raw_event = [0u8; size_of::<Event>()];
-    let mut cmsg_buf = [MaybeUninit::uninit(); cmsg_space!(ScmCredentials(1))];
+    let mut cmsg_buf = AlignedCmsgBuf([0u8; 512]);
 
-    let msg = loop {
-        let mut iov = [IoSliceMut::new(&mut raw_event)];
-        let mut anc = RecvAncillaryBuffer::new(&mut cmsg_buf);
-        match recvmsg(
-            sock,
-            &mut iov,
-            &mut anc,
-            RecvFlags::DONTWAIT | RecvFlags::TRUNC,
-        ) {
-            Ok(m) => {
-                if m.bytes != size_of::<Event>()
-                    || m.flags.contains(ReturnFlags::TRUNC)
-                    || m.flags.contains(ReturnFlags::CTRUNC)
-                {
-                    log::warn!(
-                        "init bridge ignored malformed datagram (bytes={}, flags={:?})",
-                        m.bytes,
-                        m.flags
-                    );
-                    return Ok(RecvPoll::Ignored);
-                }
-                let mut cred_opt = None;
-                for item in anc.drain() {
-                    if let RecvAncillaryMessage::ScmCredentials(cred) = item {
-                        cred_opt = Some(cred);
-                        break;
-                    }
-                }
-                break (m.address, cred_opt);
+    let (peer_addr, cred_opt, sec_opt) = loop {
+        let mut peer_storage: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut iov = libc::iovec {
+            iov_base: raw_event.as_mut_ptr().cast::<libc::c_void>(),
+            iov_len: raw_event.len(),
+        };
+        let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_name = (&raw mut peer_storage).cast::<libc::c_void>();
+        msghdr.msg_namelen = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        msghdr.msg_iov = &raw mut iov;
+        msghdr.msg_iovlen = 1;
+        msghdr.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
+        msghdr.msg_controllen = cmsg_buf.0.len() as _;
+
+        // SAFETY: `sock` is a valid AF_UNIX socket fd and all buffers in `msghdr` remain live.
+        let n = unsafe {
+            libc::recvmsg(
+                sock.as_raw_fd(),
+                &raw mut msghdr,
+                libc::MSG_DONTWAIT | libc::MSG_TRUNC | libc::MSG_CMSG_CLOEXEC,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(RecvPoll::Empty),
+                _ => return Err(err),
             }
-            Err(err) if err == rustix::io::Errno::INTR => continue,
-            Err(err) if err == rustix::io::Errno::AGAIN => {
-                return Ok(RecvPoll::Empty);
-            }
-            Err(err) => return Err(io::Error::from(err)),
         }
+
+        // Walk cmsgs before any early return so unexpected `SCM_RIGHTS` FDs are always closed.
+        let mut cred_opt: Option<libc::ucred> = None;
+        let mut sec_opt: Option<String> = None;
+        let mut closed_rights_fds = 0usize;
+        // SAFETY: `CMSG_FIRSTHDR`/`CMSG_NXTHDR` walk kernel-populated cmsgs within `cmsg_buf`.
+        let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msghdr) };
+        let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
+        while !cmsg.is_null() {
+            let hdr = unsafe { *cmsg };
+            let cmsg_len = hdr.cmsg_len as usize;
+            if hdr.cmsg_level == libc::SOL_SOCKET && cmsg_len >= hdr_len {
+                let data_len = cmsg_len - hdr_len;
+                let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
+                if hdr.cmsg_type == libc::SCM_RIGHTS {
+                    let raw_fds = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+                    for chunk in raw_fds.chunks_exact(size_of::<libc::c_int>()) {
+                        let fd =
+                            unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<libc::c_int>()) };
+                        if fd >= 0 {
+                            // SAFETY: `fd` was just installed into this process by `SCM_RIGHTS`.
+                            unsafe {
+                                libc::close(fd);
+                            }
+                            closed_rights_fds += 1;
+                        }
+                    }
+                } else if hdr.cmsg_type == libc::SCM_CREDENTIALS
+                    && data_len >= size_of::<libc::ucred>()
+                {
+                    let ucred = unsafe { std::ptr::read_unaligned(data_ptr.cast::<libc::ucred>()) };
+                    cred_opt = Some(ucred);
+                } else if hdr.cmsg_type == SCM_SECURITY_CMSG && data_len > 0 {
+                    let raw_sec = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+                    sec_opt = Some(normalize_scm_security(raw_sec));
+                }
+            }
+            cmsg = unsafe { libc::CMSG_NXTHDR(&raw const msghdr, cmsg) };
+        }
+
+        let bytes = n as usize;
+        if bytes != size_of::<Event>()
+            || (msghdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC)) != 0
+            || closed_rights_fds > 0
+        {
+            log::warn!(
+                "init bridge ignored malformed datagram (bytes={}, flags=0x{:x}, closed_rights_fds={})",
+                bytes,
+                msghdr.msg_flags,
+                closed_rights_fds
+            );
+            return Ok(RecvPoll::Ignored);
+        }
+
+        let peer = decode_peer_unix_addr(&peer_storage, msghdr.msg_namelen);
+        break (peer, cred_opt, sec_opt);
     };
 
-    let (peer_addr, Some(cred)) = msg else {
+    let Some(cred) = cred_opt else {
         log::warn!("init bridge ignored datagram without SCM_CREDENTIALS");
         return Ok(RecvPoll::Ignored);
     };
 
     // SAFETY: `Event` is `#[repr(C)]` POD of integer/byte arrays of exact size 144.
     let event: Event = unsafe { std::ptr::read_unaligned(raw_event.as_ptr().cast::<Event>()) };
-    let cred_pid = cred.pid.as_raw_nonzero().get();
-    let cred_uid = cred.uid.as_raw();
+    let cred_pid = cred.pid;
+    let cred_uid = cred.uid;
 
     if event.magic != MAGIC || event.version != VERSION {
         log::warn!(
@@ -251,6 +386,29 @@ where
             // Authenticate strictly on kernel-translated `SCM_CREDENTIALS` (`cred_pid`),
             // which remains valid even if the child entered `CLONE_NEWPID` where `event.pid != cred_pid`.
             if cred_pid > 1 && ppid == 1 {
+                let enforcing = is_selinux_enforcing();
+                if !is_allowed_before_exec_security_context(sec_opt.as_deref(), enforcing) {
+                    log::warn!(
+                        "init bridge ignored BeforeExec with unexpected SCM_SECURITY: cred_pid={} event_pid={} ppid={} uid={} sec_ctx={:?} path={}",
+                        cred_pid,
+                        event.pid,
+                        ppid,
+                        cred_uid,
+                        sec_opt,
+                        path
+                    );
+                    if let Some(ref peer) = peer_addr {
+                        ack_proceed(sock, peer);
+                    }
+                    return Ok(RecvPoll::Ignored);
+                }
+                if sec_opt.as_deref() != Some(INIT_SECURITY_CONTEXT) {
+                    log::warn!(
+                        "init bridge BeforeExec missing/non-init SCM_SECURITY on non-enforcing kernel: cred_pid={} sec_ctx={:?}",
+                        cred_pid,
+                        sec_opt
+                    );
+                }
                 if event.pid != cred_pid {
                     log::debug!(
                         "init bridge BeforeExec pid namespace translation: event_pid={} -> cred_pid={} ({})",
@@ -521,5 +679,45 @@ mod tests {
         let n = rustix::io::read(&tx, &mut ack).unwrap();
         assert_eq!(n, 1);
         assert_eq!(ack[0], CONTROL_PROCEED);
+    }
+
+    #[test]
+    fn parses_selinux_enforce_and_validates_scm_security() {
+        assert!(parse_selinux_enforce("1"));
+        assert!(parse_selinux_enforce("1\n"));
+        assert!(parse_selinux_enforce(" 1 \n"));
+        assert!(!parse_selinux_enforce("0"));
+        assert!(!parse_selinux_enforce("0\n"));
+        assert!(!parse_selinux_enforce(""));
+
+        assert_eq!(normalize_scm_security(b"u:r:init:s0\0"), "u:r:init:s0");
+        assert_eq!(normalize_scm_security(b"u:r:init:s0"), "u:r:init:s0");
+        assert_eq!(
+            normalize_scm_security(b"u:r:vendor_daemon:s0\0extra"),
+            "u:r:vendor_daemon:s0"
+        );
+        assert_eq!(normalize_scm_security(b"\0"), "");
+
+        // Enforcing mode requires exact `u:r:init:s0`.
+        assert!(is_allowed_before_exec_security_context(
+            Some("u:r:init:s0"),
+            true
+        ));
+        assert!(!is_allowed_before_exec_security_context(
+            Some("u:r:vendor_daemon:s0"),
+            true
+        ));
+        assert!(!is_allowed_before_exec_security_context(None, true));
+
+        // Permissive / non-SELinux mode allows missing or non-init contexts.
+        assert!(is_allowed_before_exec_security_context(
+            Some("u:r:init:s0"),
+            false
+        ));
+        assert!(is_allowed_before_exec_security_context(
+            Some("u:r:unconfined:s0"),
+            false
+        ));
+        assert!(is_allowed_before_exec_security_context(None, false));
     }
 }
