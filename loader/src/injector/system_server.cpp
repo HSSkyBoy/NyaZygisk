@@ -3,12 +3,15 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <linux/capability.h>
+#include <lsplt.hpp>
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -33,7 +36,23 @@ public:
             reinterpret_cast<JNI_GetCreatedJavaVMs_t>(dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
 
         if (!get_vms) {
-            LOGE("failed to find JNI_GetCreatedJavaVMs in libart");
+            for (const auto& map : lsplt::MapInfo::Scan()) {
+                if (!map.path.ends_with("/libnativehelper.so")) continue;
+                void* h = dlopen(map.path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+                if (!h) h = dlopen(map.path.c_str(), RTLD_LAZY);
+                if (!h) {
+                    LOGW("cannot dlopen %s: %s", map.path.c_str(), dlerror());
+                    break;
+                }
+                get_vms = reinterpret_cast<JNI_GetCreatedJavaVMs_t>(
+                    dlsym(h, "JNI_GetCreatedJavaVMs"));
+                dlclose(h);
+                break;
+            }
+        }
+
+        if (!get_vms) {
+            LOGE("failed to find JNI_GetCreatedJavaVMs in libart/libnativehelper");
             return;
         }
 
@@ -58,6 +77,9 @@ public:
 
     ~JniAttachment() {
         if (attached_ && vm_) {
+            if (env_ && env_->ExceptionCheck()) {
+                env_->ExceptionClear();
+            }
             LOGV("detaching temporary injector thread from JVM");
             vm_->DetachCurrentThread();
         }
@@ -101,23 +123,43 @@ void fetch_capabilities(jlong& permitted, jlong& effective) {
  * @brief Retrieves current supplementary groups and allocates a JNI IntArray.
  */
 jintArray fetch_gids(JNIEnv* env) {
-    int count = getgroups(0, nullptr);
+    auto alloc_empty = [env]() -> jintArray {
+        jintArray empty = env->NewIntArray(0);
+        if (!empty && env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return empty;
+    };
+
+    const int count = getgroups(0, nullptr);
     if (count <= 0) {
-        return env->NewIntArray(0);
+        return alloc_empty();
     }
 
-    std::vector<gid_t> gids(count);
-    getgroups(count, gids.data());
+    std::vector<gid_t> gids(static_cast<size_t>(count));
+    const int actual = getgroups(count, gids.data());
+    if (actual <= 0) {
+        return alloc_empty();
+    }
+
+    const int n = std::min(actual, count);
 
     // Convert gid_t (usually 32-bit unsigned) to jint (32-bit signed)
-    std::vector<jint> j_gids(count);
-    for (int i = 0; i < count; ++i) {
-        j_gids[i] = static_cast<jint>(gids[i]);
+    std::vector<jint> j_gids(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        j_gids[static_cast<size_t>(i)] = static_cast<jint>(gids[static_cast<size_t>(i)]);
     }
 
-    jintArray array = env->NewIntArray(count);
-    if (array) {
-        env->SetIntArrayRegion(array, 0, count, j_gids.data());
+    jintArray array = env->NewIntArray(n);
+    if (!array) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return nullptr;
+    }
+    env->SetIntArrayRegion(array, 0, n, j_gids.data());
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
     }
     return array;
 }
@@ -154,12 +196,21 @@ void* run_system_server_hooks(void*) {
     static_cast<void>(zygiskd::CacheMountNamespace(getpid(), /*capture_snapshot=*/false));
 
     // 4. Trigger the Zygisk API lifecycle
+    auto clear_pending_exception = [env]() {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    };
+    clear_pending_exception();
+
     LOGV("triggering server_specialize_pre");
     ctx.flags |= SERVER_FORK_AND_SPECIALIZE;
     ctx.server_specialize_pre();
+    clear_pending_exception();
 
     LOGV("triggering server_specialize_post");
     ctx.server_specialize_post();
+    clear_pending_exception();
 
     {
         std::array<char, 256> tmp_path{};
@@ -179,6 +230,12 @@ void* run_system_server_hooks(void*) {
 }  // anonymous namespace
 
 void trigger_system_server_hooks() {
+    static std::atomic_flag g_triggered = ATOMIC_FLAG_INIT;
+    if (g_triggered.test_and_set(std::memory_order_acq_rel)) {
+        LOGW("system_server hooks already triggered, skipping duplicate invocation");
+        return;
+    }
+
     // On a fresh thread, never on the one the injector arrived on. That one is
     // system_server's main thread, interrupted by the tracer at an arbitrary point, and ART
     // still believes it is running the Java frame it was stopped in. Driving the module
@@ -193,6 +250,7 @@ void trigger_system_server_hooks() {
     pthread_t thread;
     int err = pthread_create(&thread, nullptr, run_system_server_hooks, nullptr);
     if (err != 0) {
+        g_triggered.clear(std::memory_order_release);
         LOGE("failed to start the system_server hook thread: %s", strerror(err));
         return;
     }
