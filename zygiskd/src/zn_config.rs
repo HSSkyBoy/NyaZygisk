@@ -37,7 +37,7 @@ fn is_skipped_init_target(val: &str) -> bool {
     )
 }
 
-fn iter_active_module_dirs(modules_dir: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn iter_active_module_dirs(modules_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(dir) = fs::read_dir(modules_dir) else {
         return Vec::new();
     };
@@ -70,14 +70,18 @@ pub fn summarize_module_zn_config(zn_file: &Path) -> Option<(Vec<String>, bool)>
         if tokens.len() < 2 {
             continue;
         }
-        if let Some(&first) = tokens.first() {
-            targets.push(first.to_string());
-        }
-        let middle = tokens
-            .get(1..tokens.len().saturating_sub(1))
+        let filter_tokens = tokens
+            .get(..tokens.len().saturating_sub(1))
             .unwrap_or(&[]);
-        if middle.contains(&"companion") {
-            has_companion = true;
+        for &tok in filter_tokens {
+            if tok == "companion" {
+                has_companion = true;
+            } else if tok.starts_with("name=") || tok.starts_with("path=") {
+                let entry = tok.to_string();
+                if !targets.contains(&entry) {
+                    targets.push(entry);
+                }
+            }
         }
     }
     Some((targets, has_companion))
@@ -126,6 +130,40 @@ pub fn is_allowed_zn_companion_in(modules_dir: &Path, canonical_lib: &Path) -> b
     false
 }
 
+fn matches_target_token(
+    tok: &str,
+    process_name: &str,
+    process_path: &str,
+    canon_proc: Option<&PathBuf>,
+) -> bool {
+    if let Some(target_name) = tok.strip_prefix("name=") {
+        match target_name {
+            "zygote" => process_name.contains("zygote") || process_name.contains("app_process"),
+            "zygote64" => {
+                process_name.contains("zygote64")
+                    || process_name.contains("app_process64")
+                    || (process_name == "zygote" && cfg!(target_pointer_width = "64"))
+            }
+            "zygote32" => {
+                process_name.contains("zygote32")
+                    || process_name.contains("app_process32")
+                    || (process_name == "zygote" && cfg!(target_pointer_width = "32"))
+            }
+            _ => process_name == target_name,
+        }
+    } else if let Some(target_path) = tok.strip_prefix("path=") {
+        process_path == target_path
+            || fs::canonicalize(target_path)
+                .ok()
+                .is_some_and(|canon_target| {
+                    canon_target.to_string_lossy() == process_path
+                        || canon_proc == Some(&canon_target)
+                })
+    } else {
+        false
+    }
+}
+
 /// Scans `modules_dir/*/zn_modules.txt` for ZN module libraries matching `(process_name, process_path)`.
 pub fn scan_matching_zn_specs_in(
     modules_dir: &Path,
@@ -154,37 +192,20 @@ pub fn scan_matching_zn_specs_in(
             if tokens.len() < 2 {
                 continue;
             }
-            let Some(&first) = tokens.first() else {
-                continue;
-            };
             let Some(&lib_subpath) = tokens.last() else {
                 continue;
             };
-            let target_matches = if let Some(target_name) = first.strip_prefix("name=") {
-                if matches!(target_name, "zygote" | "zygote64" | "zygote32") {
-                    process_name.contains("zygote") || process_name.contains("app_process")
-                } else {
-                    process_name == target_name
-                }
-            } else if let Some(target_path) = first.strip_prefix("path=") {
-                process_path == target_path
-                    || fs::canonicalize(target_path)
-                        .ok()
-                        .is_some_and(|canon_target| {
-                            canon_target.to_string_lossy() == process_path
-                                || canon_proc.as_ref() == Some(&canon_target)
-                        })
-            } else {
-                false
-            };
+            let filter_tokens = tokens
+                .get(..tokens.len().saturating_sub(1))
+                .unwrap_or(&[]);
+            let target_matches = filter_tokens
+                .iter()
+                .any(|&tok| matches_target_token(tok, process_name, process_path, canon_proc.as_ref()));
             if !target_matches {
                 continue;
             }
 
-            let middle = tokens
-                .get(1..tokens.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            let companion = middle.contains(&"companion");
+            let companion = filter_tokens.contains(&"companion");
             let candidate = if lib_subpath.starts_with('/') {
                 PathBuf::from(lib_subpath)
             } else {
@@ -406,6 +427,78 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].canonical_lib, canon_artd_hook);
         assert!(specs[0].companion);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_target_lines_and_zygote_bitness_disambiguation() {
+        let root = std::env::temp_dir().join(format!(
+            "nya_zn_multi_target_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("modules");
+        let m1 = mods.join("mod_multi");
+        fs::create_dir_all(m1.join("lib64")).unwrap();
+        fs::write(m1.join("lib64/multi.so"), b"\x7FELF").unwrap();
+        fs::write(m1.join("lib64/z64.so"), b"\x7FELF").unwrap();
+        fs::write(m1.join("lib64/z32.so"), b"\x7FELF").unwrap();
+        fs::write(m1.join("lib64/zany.so"), b"\x7FELF").unwrap();
+
+        let zn_file = m1.join("zn_modules.txt");
+        fs::write(
+            &zn_file,
+            "\
+name=svc_a name=svc_b path=/custom/svc_c companion lib64/multi.so
+name=zygote64 lib64/z64.so
+name=zygote32 lib64/z32.so
+name=zygote lib64/zany.so
+",
+        )
+        .unwrap();
+
+        let (targets, has_companion) = summarize_module_zn_config(&zn_file).unwrap();
+        assert!(has_companion);
+        assert!(targets.contains(&"name=svc_a".to_string()));
+        assert!(targets.contains(&"name=svc_b".to_string()));
+        assert!(targets.contains(&"path=/custom/svc_c".to_string()));
+
+        let canon_multi = fs::canonicalize(m1.join("lib64/multi.so")).unwrap();
+        let canon_z64 = fs::canonicalize(m1.join("lib64/z64.so")).unwrap();
+        let canon_z32 = fs::canonicalize(m1.join("lib64/z32.so")).unwrap();
+        let canon_zany = fs::canonicalize(m1.join("lib64/zany.so")).unwrap();
+
+        assert_eq!(
+            scan_matching_zn_specs_in(&mods, "svc_b", "/vendor/bin/svc_b")
+                .iter()
+                .map(|s| &s.canonical_lib)
+                .collect::<Vec<_>>(),
+            vec![&canon_multi]
+        );
+        assert_eq!(
+            scan_matching_zn_specs_in(&mods, "other", "/custom/svc_c")
+                .iter()
+                .map(|s| &s.canonical_lib)
+                .collect::<Vec<_>>(),
+            vec![&canon_multi]
+        );
+
+        let z64_libs: Vec<PathBuf> = scan_matching_zn_specs_in(&mods, "zygote64", "/system/bin/app_process64")
+            .into_iter()
+            .map(|s| s.canonical_lib)
+            .collect();
+        assert!(z64_libs.contains(&canon_z64));
+        assert!(z64_libs.contains(&canon_zany));
+        assert!(!z64_libs.contains(&canon_z32));
+
+        let z32_libs: Vec<PathBuf> = scan_matching_zn_specs_in(&mods, "zygote32", "/system/bin/app_process32")
+            .into_iter()
+            .map(|s| s.canonical_lib)
+            .collect();
+        assert!(z32_libs.contains(&canon_z32));
+        assert!(z32_libs.contains(&canon_zany));
+        assert!(!z32_libs.contains(&canon_z64));
 
         let _ = fs::remove_dir_all(&root);
     }

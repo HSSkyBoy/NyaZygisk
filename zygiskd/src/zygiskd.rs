@@ -556,23 +556,19 @@ fn send_startup_info(modules: &[Module]) -> Result<()> {
             }
 
             // Scan for Zygisk Next modules (zn_modules.txt)
-            if let Ok(dir) = fs::read_dir(constants::PATH_MODULES_DIR) {
-                for entry in dir.flatten() {
-                    let name = entry.file_name().into_string().unwrap_or_default();
-                    let zn_file = entry.path().join("zn_modules.txt");
-                    let disabled = entry.path().join("disable");
-                    let remove = entry.path().join("remove");
-                    if zn_file.exists() && !disabled.exists() && !remove.exists() {
-                        let (targets, has_companion) =
-                            crate::zn_config::summarize_module_zn_config(&zn_file)
-                                .unwrap_or_default();
-                        module_entries.push(serde_json::json!({
-                            "name": name,
-                            "type": "next",
-                            "target": if targets.is_empty() { "unknown".to_string() } else { targets.join(", ") },
-                            "companion": has_companion
-                        }));
-                    }
+            for (name, mod_dir) in
+                crate::zn_config::iter_active_module_dirs(Path::new(constants::PATH_MODULES_DIR))
+            {
+                let zn_file = mod_dir.join("zn_modules.txt");
+                if zn_file.exists() {
+                    let (targets, has_companion) =
+                        crate::zn_config::summarize_module_zn_config(&zn_file).unwrap_or_default();
+                    module_entries.push(serde_json::json!({
+                        "name": name,
+                        "type": "next",
+                        "target": if targets.is_empty() { "unknown".to_string() } else { targets.join(", ") },
+                        "companion": has_companion
+                    }));
                 }
             }
 
@@ -600,17 +596,37 @@ fn send_startup_info(modules: &[Module]) -> Result<()> {
         .context("Failed to send startup info to controller")
 }
 
-/// Detects the device architecture.
+/// Returns the compile-time Android ABI for this daemon binary (immune to property spoofing).
 fn get_arch() -> Result<&'static str> {
-    let system_arch = utils::get_property("ro.product.cpu.abi")?;
-    if system_arch.contains("arm") {
-        Ok(lp_select!("armeabi-v7a", "arm64-v8a"))
-    } else if system_arch.contains("x86") {
-        Ok(lp_select!("x86", "x86_64"))
-    } else if system_arch.contains("riscv64") {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Ok("arm64-v8a")
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        Ok("armeabi-v7a")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        Ok("x86_64")
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Ok("x86")
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
         Ok("riscv64")
-    } else {
-        bail!("Unsupported system architecture: {}", system_arch)
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64"
+    )))]
+    {
+        bail!("Unsupported target architecture")
     }
 }
 
@@ -620,8 +636,8 @@ fn load_modules() -> Result<Vec<Module>> {
     debug!("Daemon architecture: {arch}");
 
     let mut modules = Vec::new();
-    let dir = match fs::read_dir(constants::PATH_MODULES_DIR) {
-        Ok(dir) => dir,
+    match fs::read_dir(constants::PATH_MODULES_DIR) {
+        Ok(_) => {}
         // No module directory at all means no modules, which is the normal state on a
         // build with no root framework. Anything else is a failure to read a directory
         // that does exist, and must be reported rather than passed off as an empty set:
@@ -634,15 +650,13 @@ fn load_modules() -> Result<Vec<Module>> {
             return Err(e)
                 .with_context(|| format!("Failed to read {}", constants::PATH_MODULES_DIR));
         }
-    };
+    }
 
-    for entry in dir.flatten() {
-        let name = entry.file_name().into_string().unwrap_or_default();
-        let so_path = entry.path().join(format!("zygisk/{arch}.so"));
-        let disabled_flag = entry.path().join("disable");
-        let remove_flag = entry.path().join("remove");
-
-        if !so_path.exists() || disabled_flag.exists() || remove_flag.exists() {
+    for (name, mod_dir) in
+        crate::zn_config::iter_active_module_dirs(Path::new(constants::PATH_MODULES_DIR))
+    {
+        let so_path = mod_dir.join(format!("zygisk/{arch}.so"));
+        if !so_path.exists() {
             continue;
         }
 
@@ -1537,7 +1551,7 @@ fn is_elf_matching_arch(path: &Path) -> bool {
         Err(_) => return false,
     };
     use std::io::Read;
-    let mut header = [0u8; 5];
+    let mut header = [0u8; 20];
     if file.read_exact(&mut header).is_err() {
         return false;
     }
@@ -1545,7 +1559,32 @@ fn is_elf_matching_arch(path: &Path) -> bool {
         return false;
     }
     let expected_class = if cfg!(target_pointer_width = "64") { 2 } else { 1 };
-    header[4] == expected_class
+    if header[4] != expected_class {
+        return false;
+    }
+    let expected_data = if cfg!(target_endian = "little") { 1 } else { 2 };
+    if header[5] != expected_data {
+        return false;
+    }
+    let e_machine = match header[5] {
+        1 => u16::from_le_bytes([header[18], header[19]]),
+        2 => u16::from_be_bytes([header[18], header[19]]),
+        _ => return false,
+    };
+    let expected_machine: u16 = if cfg!(target_arch = "aarch64") {
+        183 // EM_AARCH64
+    } else if cfg!(target_arch = "arm") {
+        40 // EM_ARM
+    } else if cfg!(target_arch = "x86_64") {
+        62 // EM_X86_64
+    } else if cfg!(target_arch = "x86") {
+        3 // EM_386
+    } else if cfg!(target_arch = "riscv64") {
+        243 // EM_RISCV
+    } else {
+        return false;
+    };
+    e_machine == expected_machine
 }
 
 fn set_system_file_xattr(path: &Path) {
