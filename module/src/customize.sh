@@ -106,6 +106,7 @@ fi
 
 ui_print "- Extracting module files"
 extract "$ZIPFILE" 'module.prop'               "$MODPATH"
+cp -af "$MODPATH/module.prop" "$MODPATH/module.prop.orig"
 extract "$ZIPFILE" 'spoof.prop'                "$MODPATH"
 extract "$ZIPFILE" 'spoof-props.sh'            "$MODPATH"
 extract "$ZIPFILE" 'post-fs-data.sh'           "$MODPATH"
@@ -194,6 +195,11 @@ set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 set_perm "$MODPATH/spoof.prop" 0 0 0600
 set_perm "$MODPATH/late-load.sh" 0 0 0755
 set_perm "$MODPATH/cleanup.sh" 0 0 0755
+
+if [ -d /data/adb/service.d ] || mkdir -p /data/adb/service.d 2>/dev/null; then
+  cp -af "$MODPATH/cleanup.sh" /data/adb/service.d/.nz_cleanup.sh 2>/dev/null || true
+  chmod 0755 /data/adb/service.d/.nz_cleanup.sh 2>/dev/null || true
+fi
 
 # If Huawei's Maple is enabled, system_server is created with a special way which is out of Zygisk's control
 HUAWEI_MAPLE_ENABLED=$(grep_prop ro.maple.enable)

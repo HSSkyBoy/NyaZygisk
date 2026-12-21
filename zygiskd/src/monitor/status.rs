@@ -108,11 +108,25 @@ impl StatusTracker {
     pub fn load(work_dir: &Path, module_dir: &Path, is_64bit: bool) -> io::Result<Self> {
         let runtime_prop_path = work_dir.join("module.prop");
         let installed_prop_path = module_dir.join("module.prop");
+        let orig_prop_path = module_dir.join("module.prop.orig");
 
         // Touch/truncate runtime module.prop up front, matching C++ load_status_metadata().
         let _ = atomic_write_file(&runtime_prop_path, b"", 0o644);
 
-        let orig = fs::read_to_string(&installed_prop_path)?;
+        let installed_code = read_disk_version_code(&installed_prop_path);
+        let orig_code = read_disk_version_code(&orig_prop_path);
+        let use_orig = orig_prop_path.is_file()
+            && match (orig_code, installed_code) {
+                (Some(o), Some(i)) => o >= i,
+                (Some(_), None) => true,
+                _ => false,
+            };
+        let orig = if use_orig {
+            fs::read_to_string(&orig_prop_path)
+                .or_else(|_| fs::read_to_string(&installed_prop_path))?
+        } else {
+            fs::read_to_string(&installed_prop_path)?
+        };
         let mut pre_section = String::new();
         let mut post_section = String::new();
         let mut initial_version_code = None;
@@ -374,6 +388,67 @@ mod tests {
 
         let runtime_after = fs::read_to_string(work.join("module.prop")).unwrap();
         assert!(runtime_after.contains("monitor_status=stopped\nmonitor_stop_reason=user requested\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prefers_module_prop_orig_when_version_code_matches_and_never_modifies_it() {
+        let dir = std::env::temp_dir().join(format!("nya_status_orig_test_{}", std::process::id()));
+        let work = dir.join("work");
+        let moddir = dir.join("mod");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&moddir).unwrap();
+
+        let orig_content = "id=zygisksu\nversion=v2.7.2\nversionCode=490\ndescription=Clean original description.\n";
+        fs::write(moddir.join("module.prop.orig"), orig_content).unwrap();
+        fs::write(
+            moddir.join("module.prop"),
+            "id=zygisksu\nversion=v2.7.2\nversionCode=490\ndescription=[Monitor: NO] Corrupted\n",
+        )
+        .unwrap();
+
+        let mut tracker = StatusTracker::load(&work, &moddir, true).unwrap();
+        let abi = AbiStatus {
+            supported: true,
+            zygote_injected: true,
+            daemon_running: true,
+            daemon_pid: 100,
+            daemon_info: String::new(),
+            daemon_error_info: String::new(),
+        };
+        tracker.update(
+            MonitorTracingState::Tracing,
+            MonitorBackendKind::Agent,
+            "",
+            &abi,
+        );
+
+        let installed = fs::read_to_string(moddir.join("module.prop")).unwrap();
+        assert!(installed.contains("description=[Monitor: OK, NyaZygisk 64-bit: OK] Clean original description.\n"));
+        // module.prop.orig must never be modified.
+        assert_eq!(
+            fs::read_to_string(moddir.join("module.prop.orig")).unwrap(),
+            orig_content
+        );
+
+        // If module.prop has a newer versionCode than module.prop.orig, prefer module.prop.
+        fs::write(
+            moddir.join("module.prop"),
+            "id=zygisksu\nversion=v2.7.3\nversionCode=500\ndescription=Newer version desc.\n",
+        )
+        .unwrap();
+        let mut tracker2 = StatusTracker::load(&work, &moddir, true).unwrap();
+        tracker2.update(
+            MonitorTracingState::Tracing,
+            MonitorBackendKind::Agent,
+            "",
+            &abi,
+        );
+        let installed2 = fs::read_to_string(moddir.join("module.prop")).unwrap();
+        assert!(installed2.contains("versionCode=500"));
+        assert!(installed2.contains("Newer version desc."));
 
         let _ = fs::remove_dir_all(&dir);
     }
