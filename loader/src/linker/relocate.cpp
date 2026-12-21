@@ -14,9 +14,14 @@ static bool ReadSleb128(const uint8_t *&p, const uint8_t *end, int64_t *out) {
     do {
         if (p >= end) return false;
         byte = *p++;
-        if (shift < 64) {
-            value |= static_cast<uint64_t>(byte & 0x7f) << shift;
+        if (shift == 63) {
+            if ((byte & 0x80) != 0) return false;
+            if (byte != 0x00 && byte != 0x7f) return false;
+            value |= static_cast<uint64_t>(byte & 0x01) << 63;
+            shift += 7;
+            break;
         }
+        value |= static_cast<uint64_t>(byte & 0x7f) << shift;
         shift += 7;
     } while (byte & 0x80);
     // Sign-extend if the last byte's sign bit is set and we have room.
@@ -125,7 +130,7 @@ bool ForEachPackedReloc(const uint8_t *stream, size_t size,
 
 // RELR: compact relative-only relocations. Even entries are addresses, odd
 // entries are bitmaps of the following word-aligned slots.
-void ForEachRelr(const ElfW(Relr) * table, size_t count, uintptr_t load_bias,
+bool ForEachRelr(const ElfW(Relr) * table, size_t count, uintptr_t load_bias,
                  const std::function<void(ElfW(Addr) *)> &emit) {
     ElfW(Addr) *base = nullptr;
     for (size_t i = 0; i < count; i++) {
@@ -136,6 +141,7 @@ void ForEachRelr(const ElfW(Relr) * table, size_t count, uintptr_t load_bias,
             base++;
             continue;
         }
+        if (base == nullptr) return false;
         ElfW(Addr) *where = base;
         for (ElfW(Relr) bits = entry >> 1; bits != 0; bits >>= 1) {
             if (bits & 1) emit(where);
@@ -143,6 +149,7 @@ void ForEachRelr(const ElfW(Relr) * table, size_t count, uintptr_t load_bias,
         }
         base += (8 * sizeof(ElfW(Relr)) - 1);
     }
+    return true;
 }
 
 }  // namespace linker

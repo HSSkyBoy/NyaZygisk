@@ -46,12 +46,16 @@ void *Dlopen(int memfd, const char *name, bool *via_system, const char *custom_n
 }
 
 void *Dlsym(void *handle, const char *name) {
-    if (linker::IsOurHandle(handle)) return linker::Dlsym(handle, name);
+    bool found = false;
+    void *sym = linker::TryDlsym(handle, name, &found);
+    if (found) return sym;
     return dlsym(handle, name);
 }
 
 bool Dlclose(void *handle) {
-    if (linker::IsOurHandle(handle)) return linker::Dlclose(handle);
+    bool found = false;
+    bool closed = linker::TryDlclose(handle, &found);
+    if (found) return closed;
     return dlclose(handle) == 0;
 }
 

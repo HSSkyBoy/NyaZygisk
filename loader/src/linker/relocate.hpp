@@ -20,7 +20,8 @@ bool ForEachPackedReloc(const uint8_t *stream, size_t size,
                         const std::function<void(ElfW(Addr), uint64_t, int64_t)> &emit);
 
 // Emit the address of each word that needs load_bias added to it.
-void ForEachRelr(const ElfW(Relr) * table, size_t count, uintptr_t load_bias,
+// Returns false if a bitmap entry appears before any base-address entry.
+bool ForEachRelr(const ElfW(Relr) * table, size_t count, uintptr_t load_bias,
                  const std::function<void(ElfW(Addr) *)> &emit);
 
 }  // namespace linker

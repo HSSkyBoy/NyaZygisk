@@ -80,12 +80,16 @@ int MyDladdr(const void *addr, Dl_info *info) {
 // ---- dlsym / dlclose -------------------------------------------------------
 
 void *MyDlsym(void *handle, const char *symbol) {
-    if (IsOurHandle(handle)) return Dlsym(handle, symbol);
+    bool found = false;
+    void *sym = TryDlsym(handle, symbol, &found);
+    if (found) return sym;
     return dlsym(handle, symbol);
 }
 
 int MyDlclose(void *handle) {
-    if (IsOurHandle(handle)) return Dlclose(handle) ? 0 : -1;
+    bool found = false;
+    bool closed = TryDlclose(handle, &found);
+    if (found) return closed ? 0 : -1;
     return dlclose(handle);
 }
 

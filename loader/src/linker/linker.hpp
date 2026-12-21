@@ -93,6 +93,9 @@ private:
     // image (Bsymbolic-style), then DT_NEEDED libraries, then RTLD_DEFAULT.
     void *ResolveSymbol(const char *name, bool *is_weak_undef) const;
 
+    bool InMappedRange(uintptr_t addr, size_t len) const;
+    const char *StrtabString(size_t off) const;
+
     std::string name_;
 
     // The whole reservation (every PT_LOAD, aligned up). munmap target.
@@ -107,6 +110,7 @@ private:
 
     // Parsed from PT_DYNAMIC.
     const char *strtab_ = nullptr;
+    size_t strsz_ = 0;
     const ElfW(Sym) *symtab_ = nullptr;
 
     const uint32_t *gnu_bucket_ = nullptr;
@@ -164,6 +168,8 @@ private:
 // Load a module from an fd; on success returns an opaque handle usable with the
 // functions below. On kUnsupported the caller may retry with android_dlopen_ext.
 void *Dlopen(int fd, const char *name, bool anonymous, LoadError *err);
+void *TryDlsym(void *handle, const char *name, bool *found);
+bool TryDlclose(void *handle, bool *found);
 void *Dlsym(void *handle, const char *name);
 bool Dlclose(void *handle);
 bool IsOurHandle(void *handle);
