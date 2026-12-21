@@ -13,7 +13,6 @@
 #else
 #include <dobby.h>
 #endif
-#include <lsplt.hpp>
 
 #include <android/dlext.h>
 #include <dlfcn.h>
@@ -26,10 +25,12 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 using namespace znn;
@@ -115,10 +116,25 @@ constexpr int kMaxHyosModules = 16;
 bool g_hyos_runtime = false;
 bool g_hyos_anon_mem = false;
 ZygiskNextHyosModule g_hyos_modules[kMaxHyosModules] = {};
-int g_hyos_module_count = 0;
-bool g_hyos_fired = false;
+std::atomic<int> g_hyos_module_count{0};
+std::atomic<bool> g_hyos_fired{false};
 bool g_hyos_atfork_registered = false;
 pid_t g_spawner_pid = 0;
+
+// Heap-allocated mutex so anonymous_memory mremap never tears a live futex in .bss.
+std::mutex& hyosMutex() {
+    static std::atomic<std::mutex*> slot{nullptr};
+    std::mutex* m = slot.load(std::memory_order_acquire);
+    if (m != nullptr) return *m;
+    auto* fresh = new std::mutex();
+    std::mutex* expected = nullptr;
+    if (slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+        return *fresh;
+    }
+    delete fresh;
+    return *expected;
+}
 
 // Raw syscall: bionic's cached getpid() is stale in children created by a raw clone(),
 // and the spawner is not guaranteed to go through libc fork().
@@ -158,19 +174,19 @@ bool inlineHookRaw(void* target, void* addr, void** original) {
 typedef int (*HyosSetcontextFn)(uid_t uid, int is_system_server, const char* se_info,
                                 const char* pkg_name);
 typedef int (*HyosSetnameFn)(pthread_t thread, const char* name);
-HyosSetcontextFn g_orig_setcontext = nullptr;
-HyosSetnameFn g_orig_setname = nullptr;
-bool g_plt_setcontext_hooked = false;
-bool g_plt_setname_hooked = false;
-void* g_inline_setcontext_target = nullptr;
-void* g_inline_setname_target = nullptr;
+std::atomic<HyosSetcontextFn> g_orig_setcontext{nullptr};
+std::atomic<HyosSetnameFn> g_orig_setname{nullptr};
+std::atomic<bool> g_plt_setcontext_hooked{false};
+std::atomic<bool> g_plt_setname_hooked{false};
+std::atomic<void*> g_inline_setcontext_target{nullptr};
+std::atomic<void*> g_inline_setname_target{nullptr};
 bool g_hyos_warned = false;
 
-dev_t g_spawner_dev = 0;
-ino_t g_spawner_inode = 0;
+std::atomic<uintptr_t> g_spawner_base{0};
+std::atomic<ino_t> g_spawner_inode{0};
 
 char g_cap_process_name[256] = {};
-bool g_cap_has_process_name = false;
+std::atomic<bool> g_cap_has_process_name{false};
 
 int hyosSetcontextHook(uid_t uid, int is_system_server, const char* se_info, const char* pkg_name);
 int hyosSetnameHook(pthread_t thread, const char* name);
@@ -180,39 +196,30 @@ int hyosSetnameHook(pthread_t thread, const char* name);
 // path and avoids clobbering any hooks a module installs during onAppSpecialized().
 // Keep g_orig_setcontext / g_orig_setname non-null for in-flight wrapper safety.
 void hyosCleanupChildHooks() {
-    bool need_plt_commit = false;
-    if (g_plt_setcontext_hooked && g_spawner_inode != 0 && g_orig_setcontext != nullptr) {
-        if (lsplt::RegisterHook(g_spawner_dev, g_spawner_inode, "selinux_android_setcontext",
-                                reinterpret_cast<void*>(g_orig_setcontext), nullptr)) {
-            need_plt_commit = true;
-        } else {
-            LOGW("HYOS: failed to register PLT unhook for selinux_android_setcontext");
+    const uintptr_t base = g_spawner_base.load(std::memory_order_acquire);
+    if (g_plt_setcontext_hooked.exchange(false, std::memory_order_acq_rel) && base != 0) {
+        auto orig = g_orig_setcontext.load(std::memory_order_acquire);
+        if (orig != nullptr &&
+            !zn::hook::pltHook(reinterpret_cast<void*>(base), "selinux_android_setcontext",
+                               reinterpret_cast<void*>(orig), nullptr)) {
+            LOGW("HYOS: failed to PLT unhook selinux_android_setcontext in child");
         }
-        g_plt_setcontext_hooked = false;
     }
-    if (g_plt_setname_hooked && g_spawner_inode != 0 && g_orig_setname != nullptr) {
-        if (lsplt::RegisterHook(g_spawner_dev, g_spawner_inode, "pthread_setname_np",
-                                reinterpret_cast<void*>(g_orig_setname), nullptr)) {
-            need_plt_commit = true;
-        } else {
-            LOGW("HYOS: failed to register PLT unhook for pthread_setname_np");
+    if (g_plt_setname_hooked.exchange(false, std::memory_order_acq_rel) && base != 0) {
+        auto orig = g_orig_setname.load(std::memory_order_acquire);
+        if (orig != nullptr &&
+            !zn::hook::pltHook(reinterpret_cast<void*>(base), "pthread_setname_np",
+                               reinterpret_cast<void*>(orig), nullptr)) {
+            LOGW("HYOS: failed to PLT unhook pthread_setname_np in child");
         }
-        g_plt_setname_hooked = false;
-    }
-    if (need_plt_commit && !lsplt::CommitHook()) {
-        LOGW("HYOS: failed to commit spawner PLT unhooks in child");
     }
 
-    if (g_inline_setcontext_target != nullptr) {
-        void* target = g_inline_setcontext_target;
-        g_inline_setcontext_target = nullptr;
+    if (void* target = g_inline_setcontext_target.exchange(nullptr, std::memory_order_acq_rel)) {
         if (!zn::hook::inlineUnhook(target, reinterpret_cast<void*>(hyosSetcontextHook))) {
             LOGW("HYOS: failed to unhook fallback inline selinux_android_setcontext at %p", target);
         }
     }
-    if (g_inline_setname_target != nullptr) {
-        void* target = g_inline_setname_target;
-        g_inline_setname_target = nullptr;
+    if (void* target = g_inline_setname_target.exchange(nullptr, std::memory_order_acq_rel)) {
         if (!zn::hook::inlineUnhook(target, reinterpret_cast<void*>(hyosSetnameHook))) {
             LOGW("HYOS: failed to unhook fallback inline pthread_setname_np at %p", target);
         }
@@ -253,8 +260,9 @@ bool isSpawnerCmdline(std::string_view cmdline) {
 }
 
 void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
-    if (!hyosInChild() || g_hyos_fired || g_hyos_module_count == 0) return;
-    g_hyos_fired = true;
+    const int module_count = g_hyos_module_count.load(std::memory_order_acquire);
+    if (!hyosInChild() || module_count == 0) return;
+    if (g_hyos_fired.exchange(true, std::memory_order_acq_rel)) return;
 
     char process_name[256] = {};
     char package_name[256] = {};
@@ -266,7 +274,8 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
     char cmdline_buf[256] = {};
     if (readProcCmdline(cmdline_buf, sizeof(cmdline_buf)) && !isSpawnerCmdline(cmdline_buf)) {
         strlcpy(process_name, cmdline_buf, sizeof(process_name));
-    } else if (g_cap_has_process_name && g_cap_process_name[0] != '\0') {
+    } else if (g_cap_has_process_name.load(std::memory_order_acquire) &&
+               g_cap_process_name[0] != '\0') {
         std::string_view cap(g_cap_process_name);
         std::string_view pkg(package_name);
         // pthread_setname_np is capped at 15 chars (TASK_COMM_LEN - 1) and hyos_spawner
@@ -299,7 +308,7 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
     LOGI("HYOS app specialized: process=%s package=%s se_info=%s", process_name,
          package_name, se_info_buf);
 
-    for (int i = 0; i < g_hyos_module_count; ++i) {
+    for (int i = 0; i < module_count; ++i) {
         if (g_hyos_modules[i].onAppSpecialized) {
             g_hyos_modules[i].onAppSpecialized(&args);
         }
@@ -308,35 +317,32 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
 
 int hyosSetcontextHook(uid_t uid, int is_system_server, const char* se_info,
                        const char* pkg_name) {
-    int ret = g_orig_setcontext ? g_orig_setcontext(uid, is_system_server, se_info, pkg_name)
-                                : -1;
-    if (ret == 0) {
+    auto orig = g_orig_setcontext.load(std::memory_order_acquire);
+    int ret = orig ? orig(uid, is_system_server, se_info, pkg_name) : -1;
+    if (ret == 0 && is_system_server == 0) {
         hyosDeliverAppSpecialized(pkg_name, se_info);
-    } else if (!g_hyos_fired && hyosInChild()) {
+    } else if (ret != 0 && !g_hyos_fired.load(std::memory_order_acquire) && hyosInChild()) {
         LOGW("HYOS: selinux_android_setcontext failed (%d)", ret);
     }
     return ret;
 }
 
 int hyosSetnameHook(pthread_t thread, const char* name) {
-    int ret = g_orig_setname ? g_orig_setname(thread, name) : -1;
-    if (ret == 0 && !g_cap_has_process_name && !g_hyos_fired && name && name[0] != '\0' &&
+    auto orig = g_orig_setname.load(std::memory_order_acquire);
+    int ret = orig ? orig(thread, name) : -1;
+    if (ret == 0 && !g_cap_has_process_name.load(std::memory_order_acquire) &&
+        !g_hyos_fired.load(std::memory_order_acquire) && name && name[0] != '\0' &&
         pthread_equal(thread, pthread_self()) && hyosInChild()) {
         strlcpy(g_cap_process_name, name, sizeof(g_cap_process_name));
-        g_cap_has_process_name = true;
+        g_cap_has_process_name.store(true, std::memory_order_release);
         LOGI("HYOS: captured process name %s", g_cap_process_name);
     }
     return ret;
 }
 
-bool g_hyos_yuki_fork_armed = false;
-
-void hyosInstallHooks();
+thread_local bool g_hyos_yuki_fork_armed = false;
 
 void hyosAtForkPrepare() {
-    if (g_hyos_module_count > 0 && (!g_orig_setcontext || !g_orig_setname)) {
-        hyosInstallHooks();
-    }
     g_hyos_yuki_fork_armed = zn::hook::prepareFork();
 }
 
@@ -354,17 +360,16 @@ void hyosAtForkChild() {
     }
 }
 
-void hyosInstallHooks() {
-    // 1. Locate hyos_spawner main executable dev & inode for PLT hooking (YukiSU style)
-    if (g_spawner_inode == 0) {
+void hyosInstallHooksLocked() {
+    // 1. Locate hyos_spawner main executable base & inode for PLT hooking.
+    if (g_spawner_inode.load(std::memory_order_acquire) == 0) {
         auto maps = parseMaps("self");
         for (const auto& m : maps) {
             if (m.offset == 0 && m.inode != 0 &&
                 (m.path == "/system_ext/bin/hyos_spawner" ||
-                 m.path.ends_with("/hyos_spawner") ||
-                 m.path.find("hyos_spawner") != std::string::npos)) {
-                g_spawner_dev = m.dev;
-                g_spawner_inode = m.inode;
+                 m.path.ends_with("/hyos_spawner"))) {
+                g_spawner_base.store(m.start, std::memory_order_release);
+                g_spawner_inode.store(m.inode, std::memory_order_release);
                 LOGI("HYOS: identified spawner main dev=%lu inode=%lu at %p",
                      (unsigned long)m.dev, (unsigned long)m.inode, reinterpret_cast<void*>(m.start));
                 break;
@@ -372,51 +377,60 @@ void hyosInstallHooks() {
         }
     }
 
-    // PLT hooks on the spawner image first: they need no execmem, which the spawner's
-    // SELinux domain is unlikely to have.
-    auto pltHookSpawner = [](const char* symbol, void* hook, void** orig, bool* hooked_flag) {
-        if (g_spawner_inode == 0 || *orig) return;
+    // PLT hooks on the spawner image first via zn::hook::pltHook: they need no execmem,
+    // which the spawner's SELinux domain is unlikely to have, and cooperate with ZN modules.
+    auto pltHookSpawner = [](const char* symbol, void* hook, auto& orig_atomic,
+                             std::atomic<bool>& hooked_flag) {
+        const uintptr_t base = g_spawner_base.load(std::memory_order_acquire);
+        if (base == 0 || orig_atomic.load(std::memory_order_acquire) != nullptr) return;
         void* backup = nullptr;
-        if (lsplt::RegisterHook(g_spawner_dev, g_spawner_inode, symbol, hook, &backup) &&
-            lsplt::CommitHook() && backup) {
-            *orig = backup;
-            *hooked_flag = true;
+        if (zn::hook::pltHook(reinterpret_cast<void*>(base), symbol, hook, &backup) &&
+            backup != nullptr) {
+            using FnType = std::decay_t<decltype(orig_atomic.load())>;
+            orig_atomic.store(reinterpret_cast<FnType>(backup), std::memory_order_release);
+            hooked_flag.store(true, std::memory_order_release);
             LOGI("HYOS: PLT hooked %s in hyos_spawner", symbol);
         } else {
             LOGW("HYOS: PLT hook of %s failed, falling back to inline hook", symbol);
         }
     };
     pltHookSpawner("selinux_android_setcontext", reinterpret_cast<void*>(hyosSetcontextHook),
-                   reinterpret_cast<void**>(&g_orig_setcontext), &g_plt_setcontext_hooked);
+                   g_orig_setcontext, g_plt_setcontext_hooked);
     pltHookSpawner("pthread_setname_np", reinterpret_cast<void*>(hyosSetnameHook),
-                   reinterpret_cast<void**>(&g_orig_setname), &g_plt_setname_hooked);
+                   g_orig_setname, g_plt_setname_hooked);
 
     // 2. Fallback Inline Hook (ZNN style)
-    if (!g_orig_setcontext) {
+    if (g_orig_setcontext.load(std::memory_order_acquire) == nullptr) {
         void* fn = dlsym(RTLD_DEFAULT, "selinux_android_setcontext");
         if (!fn) {
             void* h = dlopen("libselinux.so", RTLD_NOW);
             if (h) fn = dlsym(h, "selinux_android_setcontext");
         }
-        if (fn && inlineHookRaw(fn, reinterpret_cast<void*>(hyosSetcontextHook),
-                                reinterpret_cast<void**>(&g_orig_setcontext))) {
-            g_inline_setcontext_target = fn;
+        void* backup = nullptr;
+        if (fn && inlineHookRaw(fn, reinterpret_cast<void*>(hyosSetcontextHook), &backup) &&
+            backup != nullptr) {
+            g_orig_setcontext.store(reinterpret_cast<HyosSetcontextFn>(backup),
+                                    std::memory_order_release);
+            g_inline_setcontext_target.store(fn, std::memory_order_release);
             LOGI("HYOS: inline hooked selinux_android_setcontext at %p", fn);
         }
     }
-    if (!g_orig_setname) {
+    if (g_orig_setname.load(std::memory_order_acquire) == nullptr) {
         void* fn = dlsym(RTLD_DEFAULT, "pthread_setname_np");
         if (!fn) {
             void* h = dlopen("libc.so", RTLD_NOW);
             if (h) fn = dlsym(h, "pthread_setname_np");
         }
-        if (fn && inlineHookRaw(fn, reinterpret_cast<void*>(hyosSetnameHook),
-                                reinterpret_cast<void**>(&g_orig_setname))) {
-            g_inline_setname_target = fn;
+        void* backup = nullptr;
+        if (fn && inlineHookRaw(fn, reinterpret_cast<void*>(hyosSetnameHook), &backup) &&
+            backup != nullptr) {
+            g_orig_setname.store(reinterpret_cast<HyosSetnameFn>(backup),
+                                 std::memory_order_release);
+            g_inline_setname_target.store(fn, std::memory_order_release);
             LOGI("HYOS: inline hooked pthread_setname_np at %p", fn);
         }
     }
-    if (!g_orig_setcontext && !g_hyos_warned) {
+    if (g_orig_setcontext.load(std::memory_order_acquire) == nullptr && !g_hyos_warned) {
         g_hyos_warned = true;
         LOGW("HYOS: selinux_android_setcontext not available, onAppSpecialized will not fire");
     }
@@ -426,25 +440,33 @@ int api_hyos_registerModule(const void* module) {
     if (!module) return ZN_FAILED;
     const auto* m = static_cast<const ZygiskNextHyosModule*>(module);
     if (!m->onAppSpecialized) return ZN_FAILED;
-    if (m->target_api_version > ZYGISK_NEXT_HYOS_API_VERSION) {
-        LOGE("HYOS: module targets API version %d, only up to %d supported",
+    if (m->target_api_version < 1 || m->target_api_version > ZYGISK_NEXT_HYOS_API_VERSION) {
+        LOGE("HYOS: module targets API version %d, only 1..%d supported",
              m->target_api_version, ZYGISK_NEXT_HYOS_API_VERSION);
         return ZN_FAILED;
     }
-    if (g_hyos_module_count >= kMaxHyosModules) {
-        LOGE("HYOS: too many modules registered (max %d)", kMaxHyosModules);
-        return ZN_FAILED;
-    }
-    g_hyos_modules[g_hyos_module_count++] = *m;
 
-    if (!hyosInChild()) {
-        if (!g_hyos_atfork_registered) {
-            g_hyos_atfork_registered = true;
-            pthread_atfork(hyosAtForkPrepare, hyosAtForkParent, hyosAtForkChild);
+    int registered_count = 0;
+    {
+        std::lock_guard<std::mutex> lk(hyosMutex());
+        const int count = g_hyos_module_count.load(std::memory_order_relaxed);
+        if (count >= kMaxHyosModules) {
+            LOGE("HYOS: too many modules registered (max %d)", kMaxHyosModules);
+            return ZN_FAILED;
         }
-        hyosInstallHooks();
+        g_hyos_modules[count] = *m;
+        registered_count = count + 1;
+        g_hyos_module_count.store(registered_count, std::memory_order_release);
+
+        if (!hyosInChild()) {
+            if (!g_hyos_atfork_registered) {
+                g_hyos_atfork_registered = true;
+                pthread_atfork(hyosAtForkPrepare, hyosAtForkParent, hyosAtForkChild);
+            }
+            hyosInstallHooksLocked();
+        }
     }
-    LOGI("HYOS: module registered (%d)", g_hyos_module_count);
+    LOGI("HYOS: module registered (%d)", registered_count);
     return ZN_SUCCESS;
 }
 
@@ -458,62 +480,45 @@ const ZygiskNextRuntime* api_getRuntime() {
     return g_hyos_runtime ? &kHyosRuntime : nullptr;
 }
 
-const ZygiskNextRuntime* api_getRuntimeUnavailable() {
-    LOGW("ZN: Runtime API (HyperOS) not enabled");
-    return nullptr;
-}
-
-// Stubs for API < 2
-struct ZnSymbolResolver* api_symbolResolverUnavailable(const char*, void*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-    return nullptr;
-}
-void api_freeSymbolResolverUnavailable(struct ZnSymbolResolver*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-}
-void* api_getBaseAddressUnavailable(struct ZnSymbolResolver*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-    return nullptr;
-}
-void* api_symbolLookupUnavailable(struct ZnSymbolResolver*, const char*, bool, size_t*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-    return nullptr;
-}
-void api_forEachSymbolsUnavailable(struct ZnSymbolResolver*, bool (*)(const char*, void*, size_t, void*), void*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-}
-
 const ZygiskNextAPI kApiV4 = {
-    api_pltHook,           api_inlineHook,   api_inlineUnhook,
+    api_pltHook,           api_inlineHook,         api_inlineUnhook,
     api_newSymbolResolver, api_freeSymbolResolver, api_getBaseAddress,
     api_symbolLookup,      api_forEachSymbols,
     api_connectCompanion,
     api_getRuntime,
 };
 
-const ZygiskNextAPI kApiFull = {
-    api_pltHook,           api_inlineHook,   api_inlineUnhook,
+const ZygiskNextAPI kApiV3 = {
+    api_pltHook,           api_inlineHook,         api_inlineUnhook,
     api_newSymbolResolver, api_freeSymbolResolver, api_getBaseAddress,
     api_symbolLookup,      api_forEachSymbols,
     api_connectCompanion,
-    api_getRuntimeUnavailable,
+    nullptr,
 };
 
-const ZygiskNextAPI kApiNoSymbolResolver = {
-    api_pltHook,                   api_inlineHook,             api_inlineUnhook,
-    api_symbolResolverUnavailable, api_freeSymbolResolverUnavailable,
-    api_getBaseAddressUnavailable, api_symbolLookupUnavailable,
-    api_forEachSymbolsUnavailable,
-    api_connectCompanion,
-    api_getRuntimeUnavailable,
+const ZygiskNextAPI kApiV2 = {
+    api_pltHook,           api_inlineHook,         api_inlineUnhook,
+    api_newSymbolResolver, api_freeSymbolResolver, api_getBaseAddress,
+    api_symbolLookup,      api_forEachSymbols,
+    nullptr,
+    nullptr,
+};
+
+const ZygiskNextAPI kApiV1 = {
+    api_pltHook, api_inlineHook, api_inlineUnhook,
+    nullptr,     nullptr,        nullptr,
+    nullptr,     nullptr,
+    nullptr,
+    nullptr,
 };
 
 }  // namespace
 
 const ZygiskNextAPI* getApiForVersion(int target_api_version) {
     if (target_api_version >= 4) return &kApiV4;
-    if (target_api_version >= 2) return &kApiFull;
-    return &kApiNoSymbolResolver;
+    if (target_api_version >= 3) return &kApiV3;
+    if (target_api_version >= 2) return &kApiV2;
+    return &kApiV1;
 }
 
 void initHookEngine() {

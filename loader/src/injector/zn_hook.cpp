@@ -39,6 +39,21 @@ namespace zn::hook {
 
 namespace {
 
+// Heap-allocate hook mutexes via lock-free atomic CAS so anonymous_memory mremap
+// of libzygisk.so's .data/.bss VMA can never tear a live FUTEX_PRIVATE word.
+std::mutex& getHeapMutex(std::atomic<std::mutex*>& slot) {
+    std::mutex* m = slot.load(std::memory_order_acquire);
+    if (m != nullptr) return *m;
+    auto* fresh = new std::mutex();
+    std::mutex* expected = nullptr;
+    if (slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+        return *fresh;
+    }
+    delete fresh;
+    return *expected;
+}
+
 std::atomic<PltEngine> g_plt_engine{PltEngine::kYukiPlt};
 std::atomic<bool> g_plt_engine_initialized{false};
 
@@ -117,7 +132,7 @@ public:
 #endif
 
     static StubSlot alloc(void* initial_target) {
-        std::lock_guard<std::mutex> lk(mutex_);
+        std::lock_guard<std::mutex> lk(mutex());
         if (slabs_.empty() || slabs_.back().next_idx >= slabs_.back().capacity) {
             if (!allocateSlabLocked()) {
                 return {};
@@ -133,7 +148,7 @@ public:
     }
 
     static size_t slabCount() {
-        std::lock_guard<std::mutex> lk(mutex_);
+        std::lock_guard<std::mutex> lk(mutex());
         return slabs_.size();
     }
 
@@ -141,7 +156,7 @@ public:
         if (fn == nullptr) return;
         std::vector<std::pair<uintptr_t, size_t>> snapshot;
         {
-            std::lock_guard<std::mutex> lk(mutex_);
+            std::lock_guard<std::mutex> lk(mutex());
             snapshot.reserve(slabs_.size());
             for (const auto& slab : slabs_) {
                 if (slab.data_base > slab.code_base) {
@@ -153,6 +168,8 @@ public:
             fn(code_base, size, arg);
         }
     }
+
+    static std::mutex& mutex() { return getHeapMutex(mutex_ptr_); }
 
 private:
     struct Slab {
@@ -323,7 +340,7 @@ private:
         return true;
     }
 
-    static inline std::mutex mutex_;
+    static inline std::atomic<std::mutex*> mutex_ptr_{nullptr};
     static inline std::vector<Slab> slabs_;
 };
 
@@ -388,7 +405,8 @@ struct InlineChain {
     std::deque<InlineNode> nodes;
 };
 
-std::mutex g_inline_mutex;
+std::atomic<std::mutex*> g_inline_mutex_ptr{nullptr};
+std::mutex& inlineMutex() { return getHeapMutex(g_inline_mutex_ptr); }
 std::map<uintptr_t, InlineChain> g_inline_chains;
 std::set<uintptr_t> g_direct_inline_targets;
 
@@ -559,7 +577,8 @@ struct PltChain {
     std::deque<PltNode> nodes;
 };
 
-std::mutex g_plt_mutex;
+std::atomic<std::mutex*> g_plt_mutex_ptr{nullptr};
+std::mutex& pltMutex() { return getHeapMutex(g_plt_mutex_ptr); }
 std::map<PltKey, PltChain> g_plt_chains;
 
 const znn::MapEntry* findTargetEntry(const std::vector<znn::MapEntry>& maps, uintptr_t base) {
@@ -919,31 +938,54 @@ PltEngine getPltEngine() {
     return g_plt_engine.load(std::memory_order_acquire);
 }
 
-bool prepareFork() {
 #ifndef __riscv
-    if (!g_yukiplt_used.load(std::memory_order_acquire)) return false;
-    const yukiplt_c_error err = yukiplt_c_prepare_fork();
-    if (err.code != YUKIPLT_C_SUCCESS) {
-        LOGW("ZN hook: yukiplt_c_prepare_fork failed: %s (errno=%d)",
-             yukiplt_c_error_name(err.code), err.sys_errno);
-        return false;
-    }
-    return true;
-#else
-    return false;
+thread_local bool g_fork_yuki_prepared = false;
 #endif
+
+// Lock hierarchy (strictly preserved across all call paths and clean.cpp):
+//   pltMutex() -> inlineMutex() -> StubPool::mutex() -> yukiplt_c_prepare_fork()
+//                                  (and StubPool::mutex() -> CfiGranuleRefTable::lock)
+bool prepareFork() {
+    pltMutex().lock();
+    inlineMutex().lock();
+    StubPool::mutex().lock();
+#ifndef __riscv
+    g_fork_yuki_prepared = false;
+    if (g_yukiplt_used.load(std::memory_order_acquire)) {
+        const yukiplt_c_error err = yukiplt_c_prepare_fork();
+        if (err.code != YUKIPLT_C_SUCCESS) {
+            LOGW("ZN hook: yukiplt_c_prepare_fork failed: %s (errno=%d)",
+                 yukiplt_c_error_name(err.code), err.sys_errno);
+        } else {
+            g_fork_yuki_prepared = true;
+        }
+    }
+#endif
+    return true;
 }
 
 void afterForkParent() {
 #ifndef __riscv
-    yukiplt_c_after_fork_parent();
+    if (g_fork_yuki_prepared) {
+        g_fork_yuki_prepared = false;
+        yukiplt_c_after_fork_parent();
+    }
 #endif
+    StubPool::mutex().unlock();
+    inlineMutex().unlock();
+    pltMutex().unlock();
 }
 
 void afterForkChild() {
 #ifndef __riscv
-    yukiplt_c_after_fork_child();
+    if (g_fork_yuki_prepared) {
+        g_fork_yuki_prepared = false;
+        yukiplt_c_after_fork_child();
+    }
 #endif
+    StubPool::mutex().unlock();
+    inlineMutex().unlock();
+    pltMutex().unlock();
 }
 
 bool hasActiveHooks() {
@@ -954,11 +996,11 @@ bool hasActiveHooks() {
     if (g_bytehook_init_result == 0) return true;
 #endif
     {
-        std::lock_guard<std::mutex> lk(g_inline_mutex);
+        std::lock_guard<std::mutex> lk(inlineMutex());
         if (!g_inline_chains.empty() || !g_direct_inline_targets.empty()) return true;
     }
     {
-        std::lock_guard<std::mutex> lk(g_plt_mutex);
+        std::lock_guard<std::mutex> lk(pltMutex());
         if (!g_plt_chains.empty()) return true;
     }
     return false;
@@ -967,7 +1009,7 @@ bool hasActiveHooks() {
 void trimIdleStorage() {
 #ifndef __riscv
     if (!g_yukiplt_used.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(g_plt_mutex);
+    std::lock_guard<std::mutex> lk(pltMutex());
     trimYukiStorageIfIdleLocked();
 #endif
 }
@@ -976,7 +1018,7 @@ bool inlineHook(void* target, void* addr, void** original) {
     if (!target || !addr) return false;
 
     const uintptr_t key = normalizeTargetKey(target);
-    std::lock_guard<std::mutex> lk(g_inline_mutex);
+    std::lock_guard<std::mutex> lk(inlineMutex());
 
     auto it = g_inline_chains.find(key);
     if (it != g_inline_chains.end()) {
@@ -1079,7 +1121,7 @@ bool inlineUnhook(void* target, void* caller_addr) {
     if (!target) return false;
 
     const uintptr_t key = normalizeTargetKey(target);
-    std::lock_guard<std::mutex> lk(g_inline_mutex);
+    std::lock_guard<std::mutex> lk(inlineMutex());
 
     auto destroyTarget = [&](void* raw_target) -> bool {
 #ifndef __riscv
@@ -1201,7 +1243,7 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
     const PltKey key{entry->dev, entry->inode, std::string(symbol)};
     LOGI("ZN pltHook base=%p symbol=%s (path=%s)", base, symbol, entry->path.c_str());
 
-    std::lock_guard<std::mutex> lk(g_plt_mutex);
+    std::lock_guard<std::mutex> lk(pltMutex());
 
     auto it = g_plt_chains.find(key);
     if (it != g_plt_chains.end()) {
