@@ -845,9 +845,6 @@ void *resolve_remote_module_symbol(int pid, const MapInfo &remote_mod, std::stri
         if (!loaded) {
             loaded = read_file_bytes(clean_path, remote_mod.inode, elf_bytes);
         }
-        if (!loaded && remote_mod.inode != 0) {
-            loaded = read_file_bytes(clean_path, 0, elf_bytes);
-        }
         if (loaded && resolve_symbol_in_elf_bytes(elf_bytes.data(), elf_bytes.size(), func, offset)) {
             uintptr_t remote_addr = remote_mod.start + offset;
             LOGV("resolved remote %s!%.*s from ELF at 0x%" PRIxPTR " (base 0x%" PRIxPTR
@@ -1169,6 +1166,10 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
     // Handle Thumb vs ARM mode. The lowest bit of an address indicates Thumb mode.
     // The PC register itself must not have this bit set. It's stored in the CPSR.
     constexpr auto CPSR_T_MASK = 1lu << 5;
+    // Clear CPSR.IT[7:0] (bits [26:25] and [15:10]) so a tracee stopped mid-Thumb-2
+    // IT block does not execute the first instructions of func_addr conditionally.
+    constexpr unsigned long kCpsrItMask = 0x0600fc00lu;
+    regs.uregs[16] &= ~kCpsrItMask;
     if ((regs.REG_IP & 1) != 0) {
         // Thumb mode: remove LSB from PC and set T-bit in CPSR
         regs.REG_IP &= ~1;

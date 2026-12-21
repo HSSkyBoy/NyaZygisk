@@ -1247,6 +1247,54 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
         ~RemoteMutationGuard() { set_remote_mutation_active(false); }
     } mutation_guard;
 
+    // Best-effort RAII guard to preserve FP/SIMD state across late-mode remote calls
+    // (dlopen/dlsym/entry may clobber caller-saved SIMD/FP registers in a running thread).
+    struct ScopedFpRegsGuard {
+        int pid;
+        unsigned long regset = 0;
+        alignas(16) std::array<uint8_t, 1024> buf{};
+        size_t len = 0;
+        bool active = false;
+
+        explicit ScopedFpRegsGuard(int p) : pid(p) {
+#if defined(__arm__)
+#ifndef NT_ARM_VFP
+#define NT_ARM_VFP 0x400
+#endif
+            constexpr unsigned long kCandidates[] = {NT_ARM_VFP, NT_PRFPREG};
+#else
+            constexpr unsigned long kCandidates[] = {NT_PRFPREG};
+#endif
+            for (unsigned long candidate : kCandidates) {
+                struct iovec iov{buf.data(), buf.size()};
+                if (ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void *>(candidate), &iov) == 0 &&
+                    iov.iov_len > 0) {
+                    regset = candidate;
+                    len = iov.iov_len;
+                    active = true;
+                    break;
+                }
+            }
+            if (!active) {
+                LOGV("FP/SIMD save unavailable for PID %d (errno=%d); continuing best-effort", pid,
+                     errno);
+            }
+        }
+
+        ~ScopedFpRegsGuard() {
+            if (active) {
+                struct iovec iov{buf.data(), len};
+                if (ptrace(PTRACE_SETREGSET, pid, reinterpret_cast<void *>(regset), &iov) == -1) {
+                    LOGW("ptrace(PTRACE_SETREGSET, 0x%lx) FP/SIMD restore failed for PID %d: %s",
+                         regset, pid, strerror(errno));
+                }
+            }
+        }
+
+        ScopedFpRegsGuard(const ScopedFpRegsGuard &) = delete;
+        ScopedFpRegsGuard &operator=(const ScopedFpRegsGuard &) = delete;
+    } fp_guard(pid);
+
     // Defer async signals while executing remote calls so SIGCHLD or ART RT signals
     // do not interrupt dlopen() while holding bionic's g_dl_mutex.
     struct AsyncSigMaskGuard {
@@ -1465,6 +1513,7 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
             LOGV("late injection complete, detaching from PID %d", pid);
             if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1) {
                 PLOGE("ptrace(PTRACE_DETACH) on PID %d", pid);
+                return false;
             }
             return true;
         } else {
@@ -1475,34 +1524,33 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
                 BAIL_AND_DETACH
             }
 
-            if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
-                PLOGE("ptrace(PTRACE_CONT) failed");
-                BAIL_AND_DETACH
-            }
-            if (!wait_for_process(pid, &status)) {
-                BAIL_AND_DETACH
-            }
-
-            if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP)) {
-                if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+            int forward_sig = 0;
+            for (;;) {
+                if (ptrace(PTRACE_CONT, pid, 0, forward_sig) == -1) {
+                    PLOGE("ptrace(PTRACE_CONT) failed");
                     BAIL_AND_DETACH
                 }
+                forward_sig = 0;
                 if (!wait_for_process(pid, &status)) {
                     BAIL_AND_DETACH
                 }
-
                 if (STOPPED_WITH(SIGCONT, 0)) {
                     LOGV("received expected SIGCONT");
                     return detach_with_gki_workaround(pid, SIGCONT);
-                } else {
-                    LOGE("unexpected state after SIGTRAP: %s", parse_status(status).c_str());
-                    BAIL_AND_DETACH
                 }
-            } else if (STOPPED_WITH(SIGCONT, 0)) {
-                LOGV("received direct SIGCONT");
-                return detach_with_gki_workaround(pid, SIGCONT);
-            } else {
-                LOGE("expected SIGTRAP/SIGCONT after CONT, got: %s", parse_status(status).c_str());
+                if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP)) {
+                    continue;
+                }
+                if (WIFSTOPPED(status)) {
+                    int sig = ((status >> 16) == 0) ? WSTOPSIG(status) : 0;
+                    if (sig == SIGSTOP || sig == SIGTRAP) sig = 0;
+                    LOGV("seize: forwarding signal %d (%s) while waiting for SIGCONT on PID %d",
+                         sig, parse_status(status).c_str(), pid);
+                    forward_sig = sig;
+                    continue;
+                }
+                LOGE("unexpected state while waiting for SIGCONT: %s",
+                     parse_status(status).c_str());
                 BAIL_AND_DETACH
             }
         }
@@ -1520,41 +1568,57 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
 static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
     LOGI("falling back to trace_attach on PID %d", pid);
 
+    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER ||
+                           mode == TraceMode::INIT_AGENT;
+
     if (ptrace(PTRACE_ATTACH, pid, 0, 0) == -1) {
         PLOGE("ptrace(PTRACE_ATTACH) on PID %d", pid);
         return false;
     }
 
-    int status;
-    if (!wait_for_process(pid, &status)) {
-        ptrace(PTRACE_DETACH, pid, 0, 0);
-        return false;
-    }
-
-    if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
-        int options = mode == TraceMode::SPAWN ? PTRACE_O_EXITKILL : 0;
-        if (options != 0 && ptrace(PTRACE_SETOPTIONS, pid, 0, options) == -1) {
-            if (errno == EINVAL) {
-                LOGW("PTRACE_SETOPTIONS rejected PTRACE_O_EXITKILL (EINVAL, Linux < 3.8); continuing without it");
-                options = 0;
-            } else {
-                PLOGE("set PTRACE_O_EXITKILL on pid %d", pid);
-            }
-        }
-        arm_seccomp_events(pid, options);
-
-        if (!perform_injection(pid, mode, hooked)) {
+    int status = 0;
+    for (;;) {
+        if (!wait_for_process(pid, &status)) {
             ptrace(PTRACE_DETACH, pid, 0, 0);
             return false;
         }
-
-        return detach_with_gki_workaround(pid, SIGCONT);
-
-    } else {
+        if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
+            break;
+        }
+        if (WIFSTOPPED(status)) {
+            int sig = ((status >> 16) == 0) ? WSTOPSIG(status) : 0;
+            if (sig == SIGSTOP || sig == SIGTRAP) sig = 0;
+            LOGV("attach: forwarding signal %d (%s) while waiting for SIGSTOP on PID %d", sig,
+                 parse_status(status).c_str(), pid);
+            if (ptrace(PTRACE_CONT, pid, 0, sig) == -1) {
+                PLOGE("ptrace(PTRACE_CONT) while waiting for SIGSTOP on PID %d", pid);
+                ptrace(PTRACE_DETACH, pid, 0, 0);
+                return false;
+            }
+            continue;
+        }
         LOGE("attach succeeded but process state unexpected: %s", parse_status(status).c_str());
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return false;
     }
+
+    int options = mode == TraceMode::SPAWN ? PTRACE_O_EXITKILL : 0;
+    if (options != 0 && ptrace(PTRACE_SETOPTIONS, pid, 0, options) == -1) {
+        if (errno == EINVAL) {
+            LOGW("PTRACE_SETOPTIONS rejected PTRACE_O_EXITKILL (EINVAL, Linux < 3.8); continuing without it");
+            options = 0;
+        } else {
+            PLOGE("set PTRACE_O_EXITKILL on pid %d", pid);
+        }
+    }
+    arm_seccomp_events(pid, options);
+
+    if (!perform_injection(pid, mode, hooked)) {
+        ptrace(PTRACE_DETACH, pid, 0, 0);
+        return false;
+    }
+
+    return detach_with_gki_workaround(pid, process_started ? 0 : SIGCONT);
 }
 
 bool trace_target(int pid, TraceMode mode, bool *hooked, bool require_idle, bool *deferred) {
