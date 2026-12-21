@@ -10,9 +10,6 @@
 
 #include <array>
 #include <cstdint>
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <cstdio>
 #include <cstdlib>
 
@@ -47,13 +44,14 @@ void send_seccomp_event_if_needed() {
         }
     }
 
-    // An exit status is eight bits wide, so this bit keeps the signature out of reach of a
-    // real exit_group().
-    args[0] |= 0x10000;
+    // Use a reserved unused prctl() option range (0x4E5Axxxx) so no real prctl() call
+    // can match, and even if an older kernel fails to skip the syscall it returns -EINVAL
+    // harmlessly instead of terminating zygote.
+    args[0] = (args[0] & 0xFFFFu) | 0x4E5A0000u;
 
     const std::array<sock_filter, 12> filter = {{
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_exit_group, 0, 9),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 9),
 
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, args[0], 0, 7),
@@ -86,8 +84,9 @@ void send_seccomp_event_if_needed() {
         return;
     }
 
-    // The tracer skips the syscall at the event stop, so zygote does not exit. A tracer that
-    // never armed PTRACE_O_TRACESECCOMP gets no event and the kernel answers -ENOSYS, which
-    // leaves the process alive and the message in place.
-    syscall(__NR_exit_group, args[0], args[1], args[2], args[3]);
+    // The tracer skips the syscall at the event stop. Even if an older kernel fails to skip
+    // it (or the tracer never armed PTRACE_O_TRACESECCOMP), prctl() with this reserved option
+    // returns -EINVAL/-ENOSYS harmlessly without terminating zygote.
+    syscall(__NR_prctl, static_cast<unsigned long>(args[0]), static_cast<unsigned long>(args[1]),
+            static_cast<unsigned long>(args[2]), static_cast<unsigned long>(args[3]), 0UL);
 }
