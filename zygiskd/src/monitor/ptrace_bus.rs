@@ -16,7 +16,7 @@ use crate::monitor::proc_utils::{
 use crate::monitor::status::MonitorTracingState;
 use crate::zn_config::{self, ZnTargetRule};
 use rustix::fd::{BorrowedFd, FromRawFd, OwnedFd};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::mem::size_of;
 use std::path::PathBuf;
@@ -141,6 +141,37 @@ pub fn seize_init_for_ptrace() -> bool {
     false
 }
 
+const AUX_CIRCUIT_WINDOW: Duration = Duration::from_secs(30);
+const AUX_CIRCUIT_MAX_EVENTS: usize = 10;
+
+#[derive(Default)]
+struct AuxCircuitBreaker {
+    history: BTreeMap<String, VecDeque<Instant>>,
+    tripped_logged: BTreeSet<String>,
+}
+
+impl AuxCircuitBreaker {
+    /// Records an injection attempt for `program` at `now`.
+    /// Returns `(allowed, first_trip_in_cooldown)`.
+    fn check_and_record(&mut self, program: &str, now: Instant) -> (bool, bool) {
+        let queue = self.history.entry(program.to_string()).or_default();
+        while let Some(&front) = queue.front() {
+            if now.saturating_duration_since(front) >= AUX_CIRCUIT_WINDOW {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= AUX_CIRCUIT_MAX_EVENTS {
+            let first_trip = self.tripped_logged.insert(program.to_string());
+            return (false, first_trip);
+        }
+        self.tripped_logged.remove(program);
+        queue.push_back(now);
+        (true, false)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CandidateStepEffects {
     pub request_stop: Option<&'static str>,
@@ -157,6 +188,7 @@ pub struct PtraceBus {
     pub stub_processes: BTreeSet<i32>,
     deadlines: BTreeMap<i32, Instant>,
     detaching: BTreeSet<i32>,
+    aux_circuit: AuxCircuitBreaker,
 }
 
 impl PtraceBus {
@@ -169,6 +201,7 @@ impl PtraceBus {
             stub_processes: BTreeSet::new(),
             deadlines: BTreeMap::new(),
             detaching: BTreeSet::new(),
+            aux_circuit: AuxCircuitBreaker::default(),
         }
     }
 
@@ -559,6 +592,20 @@ impl PtraceBus {
         }
 
         let tracer_path: PathBuf = if is_hyos_spawner || is_zn_other {
+            let (allowed, first_trip) = self
+                .aux_circuit
+                .check_and_record(&clean_prog, Instant::now());
+            if !allowed {
+                if first_trip {
+                    log::warn!(
+                        "circuit breaker tripped for {} ({} attempts in {}s); skipping injection until cooldown",
+                        clean_prog,
+                        AUX_CIRCUIT_MAX_EVENTS,
+                        AUX_CIRCUIT_WINDOW.as_secs()
+                    );
+                }
+                return false;
+            }
             let Some(p) = abi.prepare_aux_injection() else {
                 log::error!(
                     "daemon unavailable, skipping {} {}",
@@ -695,5 +742,53 @@ impl PtraceBus {
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aux_circuit_breaker_trips_at_threshold_and_recovers_after_window() {
+        let mut cb = AuxCircuitBreaker::default();
+        let t0 = Instant::now();
+        let svc = "/vendor/bin/sample_daemon";
+
+        for i in 0..AUX_CIRCUIT_MAX_EVENTS {
+            let t = t0 + Duration::from_secs(i as u64);
+            assert_eq!(cb.check_and_record(svc, t), (true, false));
+        }
+
+        // 11th event within 30s trips the breaker and triggers a one-shot warning.
+        assert_eq!(
+            cb.check_and_record(svc, t0 + Duration::from_secs(10)),
+            (false, true)
+        );
+        // Subsequent events during cooldown remain blocked without spamming warnings.
+        assert_eq!(
+            cb.check_and_record(svc, t0 + Duration::from_secs(15)),
+            (false, false)
+        );
+        // Other services stay unaffected.
+        assert_eq!(
+            cb.check_and_record("/system_ext/bin/hyos_spawner", t0 + Duration::from_secs(15)),
+            (true, false)
+        );
+
+        // Once the oldest timestamp ages past 30s, the breaker allows one new attempt.
+        let after_window = t0 + AUX_CIRCUIT_WINDOW;
+        assert_eq!(cb.check_and_record(svc, after_window), (true, false));
+        // If another burst immediately exceeds the threshold again, it re-trips cleanly.
+        assert_eq!(
+            cb.check_and_record(svc, after_window + Duration::from_millis(10)),
+            (false, true)
+        );
     }
 }

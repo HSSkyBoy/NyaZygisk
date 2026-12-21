@@ -226,7 +226,16 @@ impl ZygoteAbiManager {
         if self.status.daemon_pid != -1 {
             // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
             let probe = unsafe { libc::kill(self.status.daemon_pid, 0) };
-            if probe == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let probe_esrch =
+                probe == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let is_zombie = !probe_esrch && get_process_state(self.status.daemon_pid) == 'Z';
+            if is_zombie {
+                // SAFETY: Reap zombie child if it belongs to this monitor; harmless ECHILD otherwise.
+                unsafe {
+                    libc::waitpid(self.status.daemon_pid, std::ptr::null_mut(), libc::WNOHANG);
+                }
+            }
+            if probe_esrch || is_zombie {
                 self.status.daemon_pid = -1;
                 self.status.daemon_running = false;
                 self.zygote_pids.clear();
