@@ -193,8 +193,19 @@ set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/lib64" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 set_perm "$MODPATH/spoof.prop" 0 0 0600
-set_perm "$MODPATH/late-load.sh" 0 0 0755
-set_perm "$MODPATH/cleanup.sh" 0 0 0755
+for sh_script in \
+  spoof-props.sh \
+  post-fs-data.sh \
+  late-load.sh \
+  post-mount.sh \
+  hotinstall.sh \
+  service.sh \
+  uninstall.sh \
+  emulated-soft-reboot.sh \
+  cleanup.sh
+do
+  [ -f "$MODPATH/$sh_script" ] && set_perm "$MODPATH/$sh_script" 0 0 0755
+done
 
 if [ -d /data/adb/service.d ] || mkdir -p /data/adb/service.d 2>/dev/null; then
   cp -af "$MODPATH/cleanup.sh" /data/adb/service.d/.nz_cleanup.sh 2>/dev/null || true

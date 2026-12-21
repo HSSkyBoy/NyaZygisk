@@ -11,4 +11,5 @@ if [ -x "$MODDIR/bin/zygiskd64" ]; then
 elif [ -x "$MODDIR/bin/zygiskd32" ]; then
   exec "$MODDIR/bin/zygiskd32" stage service "$@"
 fi
-exit 0
+log -p e -t "zygisk-sh" "service: zygiskd binary not found or not executable in $MODDIR/bin"
+exit 1
