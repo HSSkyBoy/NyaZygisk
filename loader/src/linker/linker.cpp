@@ -4,6 +4,12 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <asm/hwcap.h>
+#ifndef HWCAP2_BTI
+#define HWCAP2_BTI (1UL << 17)
+#endif
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -46,6 +52,26 @@ int ToProt(ElfW(Word) p_flags) {
     return prot;
 }
 
+#if defined(__aarch64__)
+struct Aarch64Hwcap {
+    unsigned long hwcap;
+    unsigned long hwcap2;
+};
+
+Aarch64Hwcap GetAarch64Hwcap() {
+    static std::atomic<bool> hwcap_cached{false};
+    static std::atomic<unsigned long> cached_hwcap{0};
+    static std::atomic<unsigned long> cached_hwcap2{0};
+    if (!hwcap_cached.load(std::memory_order_acquire)) {
+        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
+        cached_hwcap2.store(getauxval(AT_HWCAP2), std::memory_order_relaxed);
+        hwcap_cached.store(true, std::memory_order_release);
+    }
+    return {cached_hwcap.load(std::memory_order_relaxed),
+            cached_hwcap2.load(std::memory_order_relaxed)};
+}
+#endif
+
 // Call a GNU ifunc resolver matching Bionic's per-architecture ABI.
 ElfW(Addr) CallIfuncResolver(uintptr_t resolver_addr) {
 #if defined(__aarch64__)
@@ -59,16 +85,7 @@ ElfW(Addr) CallIfuncResolver(uintptr_t resolver_addr) {
     };
     static_assert(sizeof(Aarch64IfuncArg) == 40);
     constexpr unsigned long kIfuncArgHwcap = (1ULL << 62);
-    static std::atomic<bool> hwcap_cached{false};
-    static std::atomic<unsigned long> cached_hwcap{0};
-    static std::atomic<unsigned long> cached_hwcap2{0};
-    if (!hwcap_cached.load(std::memory_order_acquire)) {
-        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
-        cached_hwcap2.store(getauxval(AT_HWCAP2), std::memory_order_relaxed);
-        hwcap_cached.store(true, std::memory_order_release);
-    }
-    const unsigned long hwcap = cached_hwcap.load(std::memory_order_relaxed);
-    const unsigned long hwcap2 = cached_hwcap2.load(std::memory_order_relaxed);
+    const auto [hwcap, hwcap2] = GetAarch64Hwcap();
     const Aarch64IfuncArg arg{sizeof(Aarch64IfuncArg), hwcap, hwcap2, 0, 0};
     using ResolverFn = ElfW(Addr) (*)(uint64_t, const Aarch64IfuncArg *);
     return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap | kIfuncArgHwcap, &arg);
@@ -625,6 +642,13 @@ bool Image::Relocate(LoadError *err) {
         needed_handles_.push_back(h);
     }
 
+    struct PendingIfunc {
+        ElfW(Addr) *where;
+        uintptr_t resolver;
+        int64_t addend;
+    };
+    std::vector<PendingIfunc> pending_ifuncs;
+
     bool ok = true;
 
     auto apply = [&](ElfW(Addr) offset, uint64_t info, int64_t addend, bool has_explicit_addend) {
@@ -663,22 +687,26 @@ bool Image::Relocate(LoadError *err) {
             return;
         }
         if (type == RELOC_IRELATIVE) {
-            *where = CallIfuncResolver(load_bias_ + addend);
+            pending_ifuncs.push_back(
+                PendingIfunc{where, static_cast<uintptr_t>(load_bias_ + addend), 0});
             return;
         }
 
         // Symbol-based relocation. Per ELF spec, symbol index 0 (STN_UNDEF) resolves to 0.
         ElfW(Addr) value = 0;
+        bool is_local_ifunc = false;
         if (sym != 0) {
             const ElfW(Sym) *s = &symtab_[sym];
             const char *sym_name = strtab_ + s->st_name;
 
             if (s->st_shndx != SHN_UNDEF) {
                 // Defined in this module (local or global): resolve module-first to
-                // our own definition. For an ifunc, st_value is the resolver — call
-                // it, as bionic does for the relocating object.
+                // our own definition. For an ifunc, st_value is the resolver — defer
+                // calling it until all non-IFUNC relocations complete.
                 value = load_bias_ + s->st_value;
-                if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) value = CallIfuncResolver(value);
+                if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) {
+                    is_local_ifunc = true;
+                }
             } else {
                 // Undefined here: resolve externally. dlsym already runs an ifunc
                 // resolver, so nothing extra to do for those.
@@ -703,14 +731,28 @@ bool Image::Relocate(LoadError *err) {
             case RELOC_JUMP_SLOT:
                 // S only: on REL targets the in-place value is a PLT stub, not
                 // an addend; on RELA targets the addend is 0.
-                *where = value;
+                if (is_local_ifunc) {
+                    pending_ifuncs.push_back(PendingIfunc{where, static_cast<uintptr_t>(value), 0});
+                } else {
+                    *where = value;
+                }
                 break;
             case RELOC_GLOB_DAT:
-                *where = value + addend;
+                if (is_local_ifunc) {
+                    pending_ifuncs.push_back(
+                        PendingIfunc{where, static_cast<uintptr_t>(value), addend});
+                } else {
+                    *where = value + addend;
+                }
                 break;
 #if (RELOC_ABS) != (RELOC_GLOB_DAT)
             case RELOC_ABS:
-                *where = value + addend;
+                if (is_local_ifunc) {
+                    pending_ifuncs.push_back(
+                        PendingIfunc{where, static_cast<uintptr_t>(value), addend});
+                } else {
+                    *where = value + addend;
+                }
                 break;
 #endif
             default:
@@ -776,6 +818,16 @@ bool Image::Relocate(LoadError *err) {
         }
     }
 
+    // Run deferred IRELATIVE and local STT_GNU_IFUNC resolvers only after all
+    // non-IFUNC relocations (RELR -> APS2 -> RELA -> REL -> JMPREL) have
+    // populated the image's GOT/data pointers.
+    if (ok) {
+        for (const auto &entry : pending_ifuncs) {
+            *entry.where =
+                CallIfuncResolver(entry.resolver) + static_cast<ElfW(Addr)>(entry.addend);
+        }
+    }
+
     return ok;
 }
 
@@ -791,6 +843,9 @@ bool Image::SetSegmentProtections() {
     // running on 16 KiB page kernels retain both execute and write permissions
     // on shared boundary pages instead of stripping PROT_EXEC.
     std::vector<int> page_prots(num_pages, -1);
+#if defined(__aarch64__)
+    const bool use_bti = wants_bti_ && ((GetAarch64Hwcap().hwcap2 & HWCAP2_BTI) != 0);
+#endif
 
     for (size_t i = 0; i < phnum_; i++) {
         if (phdr_[i].p_type != PT_LOAD || phdr_[i].p_memsz == 0) continue;
@@ -799,10 +854,10 @@ bool Image::SetSegmentProtections() {
         if (start < map_start_ || end > map_start_ + map_size_) return false;
         int prot = ToProt(phdr_[i].p_flags);
 #if defined(__aarch64__)
-        // Enforce BTI on executable segments only when the module advertised it
-        // (GNU_PROPERTY_AARCH64_FEATURE_1_BTI); adding PROT_BTI to code without
-        // landing pads would fault indirect branches into it.
-        if (wants_bti_ && (prot & PROT_EXEC)) prot |= PROT_BTI;
+        // Enforce BTI on executable segments only when both the CPU supports BTI
+        // and the module advertised it (GNU_PROPERTY_AARCH64_FEATURE_1_BTI);
+        // adding PROT_BTI to code without landing pads would fault indirect branches.
+        if (use_bti && (prot & PROT_EXEC)) prot |= PROT_BTI;
 #endif
         size_t first_pg = (start - map_start_) / pg;
         size_t last_pg = (end - map_start_) / pg;
@@ -829,6 +884,10 @@ bool Image::SetSegmentProtections() {
                 if (mprotect(reinterpret_cast<void *>(start), len, fallback_prot) == 0) {
                     LOGW("linker: %s PROT_BTI rejected for segment at %p, continuing without it",
                          name_.c_str(), reinterpret_cast<void *>(start));
+                    if (fallback_prot & PROT_EXEC) {
+                        __builtin___clear_cache(reinterpret_cast<char *>(start),
+                                                reinterpret_cast<char *>(start + len));
+                    }
                     p = run_end;
                     continue;
                 }
@@ -837,6 +896,10 @@ bool Image::SetSegmentProtections() {
             LOGE("linker: %s mprotect(%p, %zu, 0x%x) failed: %s", name_.c_str(),
                  reinterpret_cast<void *>(start), len, prot, strerror(errno));
             return false;
+        }
+        if (prot & PROT_EXEC) {
+            __builtin___clear_cache(reinterpret_cast<char *>(start),
+                                    reinterpret_cast<char *>(start + len));
         }
         p = run_end;
     }
@@ -900,16 +963,6 @@ void Image::ApplyRelro() {
             }
         }
         flush_run();
-    }
-
-    // Clear cache per PT_LOAD segment, not over [map_start_, map_start_ +
-    // map_size_) as a whole: that whole-reservation span can include padding
-    // between segments that was never covered by any PT_LOAD.
-    for (size_t i = 0; i < phnum_; i++) {
-        if (phdr_[i].p_type != PT_LOAD || phdr_[i].p_memsz == 0) continue;
-        uintptr_t start = load_bias_ + PageStart(phdr_[i].p_vaddr, pg);
-        uintptr_t end = load_bias_ + PageEnd(phdr_[i].p_vaddr + phdr_[i].p_memsz, pg);
-        __builtin___clear_cache(reinterpret_cast<char *>(start), reinterpret_cast<char *>(end));
     }
 }
 
@@ -984,22 +1037,24 @@ Image *Image::Load(int fd, const char *name, bool anonymous, LoadError *err) {
         return nullptr;  // ~Image unmaps whatever was mapped.
     }
 
-    // Final protections (text R-X) BEFORE relocation, so ifunc resolvers the
-    // relocation pass may call are executable; then relocate, then seal RELRO.
+    // Final protections (text R-X + I-cache flush) BEFORE relocation, so ifunc
+    // resolvers the relocation pass may call are executable and coherent.
     if (!img->SetSegmentProtections()) {
         *err = LoadError::kError;
         return nullptr;
     }
+
+    // Register in the CFI shadow before Relocate() so any cross-DSO CFI
+    // indirect call back into this image (from IFUNC resolvers or .init_array)
+    // succeeds, and strictly pair with unregister_cfi_unchecked() in ~Image()
+    // via cfi_registered_.
+    register_cfi_unchecked(img->map_start_, img->map_size_);
+    img->cfi_registered_ = true;
+
     if (!img->Relocate(err)) {
         return nullptr;
     }
     img->ApplyRelro();
-
-    // Register in the CFI shadow before running constructors so any cross-DSO CFI
-    // indirect call back into this image from .init_array succeeds, and strictly pair
-    // with unregister_cfi_unchecked() in ~Image() via cfi_registered_.
-    register_cfi_unchecked(img->map_start_, img->map_size_);
-    img->cfi_registered_ = true;
 
     // Register before running constructors so dladdr / dl_iterate_phdr (e.g.
     // C++ exception unwinding) inside .init_array can already see this image.
