@@ -2,7 +2,9 @@ project(external)
 
 option(LSPLT_BUILD_SHARED OFF)
 add_subdirectory(lsplt/lsplt/src/main/jni)
-target_compile_definitions(lsplt_static PRIVATE $<$<NOT:$<CONFIG:Debug>>:LSPLT_NO_LOG>)
+target_compile_definitions(lsplt_static PRIVATE
+    LSPLT_NO_DESTRUCTOR
+    $<$<NOT:$<CONFIG:Debug>>:LSPLT_NO_LOG>)
 
 if(NOT ANDROID_ABI STREQUAL "riscv64")
     set(BYTEHOOK_USE_SHADOWHOOK OFF CACHE BOOL "" FORCE)
