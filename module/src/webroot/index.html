@@ -7,6 +7,7 @@
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F3F5F8">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0D1015">
   <title>NyaZygisk</title>
+  <link rel="stylesheet" href="/internal/insets.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -163,7 +164,7 @@
         <label class="row toggle-row" for="anonymous-memory">
           <span class="row-text">
             <span class="strong" data-i18n="anonymous_memory">Anonymous memory</span>
-            <span class="hint" data-i18n="anonymous_memory_hint">Hide module mappings after specialization</span>
+            <span class="hint" data-i18n="anonymous_memory_hint">Hide module mappings after specialization (takes effect after reboot)</span>
           </span>
           <input id="anonymous-memory" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
@@ -174,7 +175,7 @@
               <span class="strong" data-i18n="custom_linker">Custom linker</span>
               <span class="tag-beta" data-i18n="experimental">Experimental</span>
             </span>
-            <span class="hint" data-i18n="custom_linker_hint">Load modules without the system linker</span>
+            <span class="hint" data-i18n="custom_linker_hint">Load modules without the system linker (takes effect after reboot)</span>
           </span>
           <input id="custom-linker" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
@@ -190,7 +191,7 @@
         <div class="row setting-row stacked">
           <span class="row-text">
             <span class="strong" id="plt-engine-label" data-i18n="plt_engine">PLT hook engine</span>
-            <span class="hint" data-i18n="plt_engine_hint">Hook implementation for ZN modules</span>
+            <span class="hint" data-i18n="plt_engine_hint">Hook implementation for ZN modules (takes effect after reboot)</span>
           </span>
           <div class="segmented wide-3" id="plt-engine-select" role="group" aria-labelledby="plt-engine-label">
             <button type="button" data-engine="yukiplt">YukiPLT</button>

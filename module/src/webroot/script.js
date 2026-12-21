@@ -69,14 +69,14 @@ const I18N = {
     save_failed: "Failed to save setting",
     bridge_missing: "No supported WebUI bridge detected",
     anonymous_memory: "Anonymous memory",
-    anonymous_memory_hint: "Hide module mappings after specialization",
+    anonymous_memory_hint: "Hide module mappings after specialization (takes effect after reboot)",
     custom_linker: "Custom linker",
     experimental: "Beta",
-    custom_linker_hint: "Load modules without the system linker",
+    custom_linker_hint: "Load modules without the system linker (takes effect after reboot)",
     init_agent: "Init lifecycle bridge",
     init_agent_hint: "Monitor init exec/wait via socket bridge (default; disable to fall back to ptrace on next boot)",
     plt_engine: "PLT hook engine",
-    plt_engine_hint: "Hook implementation for ZN modules",
+    plt_engine_hint: "Hook implementation for ZN modules (takes effect after reboot)",
     copy_diag: "Diagnostics",
     copy_diag_title: "Copy diagnostic summary",
     copy_diag_hint: "Copy version, environment, status, settings, and active modules for issue reports",
@@ -157,14 +157,14 @@ const I18N = {
     save_failed: "儲存設定失敗",
     bridge_missing: "找不到支援的 WebUI bridge",
     anonymous_memory: "匿名記憶體",
-    anonymous_memory_hint: "特化後隱藏模組的記憶體映射",
+    anonymous_memory_hint: "特化後隱藏模組的記憶體映射（重開機後生效）",
     custom_linker: "自訂鏈接器",
     experimental: "實驗性",
-    custom_linker_hint: "不經過系統鏈接器載入模組",
+    custom_linker_hint: "不經過系統鏈接器載入模組（重開機後生效）",
     init_agent: "Init 生命週期橋接",
     init_agent_hint: "透過 Socket 橋接監控 init 的 exec/wait（預設開啟；關閉後下次開機回退至 ptrace）",
     plt_engine: "PLT Hook 引擎",
-    plt_engine_hint: "ZN 模組的 PLT Hook 實現",
+    plt_engine_hint: "ZN 模組的 PLT Hook 實現（重開機後生效）",
     copy_diag: "複製診斷",
     copy_diag_title: "複製診斷摘要",
     copy_diag_hint: "一鍵複製版本、環境、狀態、設定與已啟用模組，方便回報問題",
@@ -245,14 +245,14 @@ const I18N = {
     save_failed: "保存设置失败",
     bridge_missing: "找不到支持的 WebUI bridge",
     anonymous_memory: "匿名内存",
-    anonymous_memory_hint: "特化后隐藏模块的内存映射",
+    anonymous_memory_hint: "特化后隐藏模块的内存映射（重启后生效）",
     custom_linker: "自定义链接器",
     experimental: "实验性",
-    custom_linker_hint: "不经过系统链接器加载模块",
+    custom_linker_hint: "不经过系统链接器加载模块（重启后生效）",
     init_agent: "Init 生命周期桥接",
     init_agent_hint: "通过 Socket 桥接监控 init 的 exec/wait（默认开启；关闭后下次开机回退至 ptrace）",
     plt_engine: "PLT Hook 引擎",
-    plt_engine_hint: "ZN 模块的 PLT Hook 实现",
+    plt_engine_hint: "ZN 模块的 PLT Hook 实现（重启后生效）",
     copy_diag: "复制诊断",
     copy_diag_title: "复制诊断摘要",
     copy_diag_hint: "一键复制版本、环境、状态、设置与已启用模块，方便反馈问题",
@@ -585,7 +585,7 @@ async function openExternalUrl(url) {
 
 function buildDiagnosticSummary() {
   const data = (snapshot && snapshot.data) || {};
-  const rootText = snapshot ? formatRootInfo(snapshot.root, data.root_implementation) : "unknown";
+  const rootText = snapshot ? formatRootInfo(snapshot.root, data) : "unknown";
   const romText = snapshot ? formatRomInfo(snapshot.rom) : "";
   const modules = (snapshot && snapshot.modules) || [];
   const monitor = normalizeStatus(data.monitor_status);
@@ -714,6 +714,7 @@ function normalizeRootName(name) {
   const normalized = String(name || "").trim();
   const names = {
     apatch: "APatch",
+    folkpatch: "FolkPatch",
     kernelsu: "KernelSU",
     ksu: "KernelSU",
     magisk: "Magisk",
@@ -722,13 +723,68 @@ function normalizeRootName(name) {
   return names[normalized.toLowerCase()] || normalized;
 }
 
-function formatRootInfo(rootData, fallback) {
-  const name = normalizeRootName(rootData.root);
-  if (!name || name === "Unknown") {
-    return fallback || "-";
+function extractDaemonRootImpl(data) {
+  if (!data) {
+    return "";
   }
-  const version = rootData.version_text || rootData.version;
-  return version ? `${name} ${version}` : name;
+  if (typeof data === "string") {
+    return data.trim();
+  }
+  const direct = String(data.root_implementation || "").trim();
+  if (direct) {
+    return direct;
+  }
+  for (const key of ["daemon_64_error", "daemon_32_error"]) {
+    const errText = String(data[key] || "");
+    const match = errText.match(/root_implementation=([^\s]+)/);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
+  }
+  return "";
+}
+
+function rootFamiliesMatch(daemonName, probeName) {
+  const d = daemonName.toLowerCase();
+  const p = probeName.toLowerCase();
+  if (!d || !p || p === "unknown") {
+    return false;
+  }
+  if (d === p) {
+    return true;
+  }
+  if (d === "apatch" && p === "folkpatch") {
+    return true;
+  }
+  if (d === "kernelsu" && p === "sukisu") {
+    return true;
+  }
+  return false;
+}
+
+function formatRootInfo(rootData, dataOrFallback) {
+  const probeName = normalizeRootName(rootData && rootData.root);
+  const probeVersion = (rootData && (rootData.version_text || rootData.version)) || "";
+  const daemonRaw = extractDaemonRootImpl(dataOrFallback);
+
+  if (daemonRaw) {
+    if (/^Invalid\(/i.test(daemonRaw)) {
+      return daemonRaw;
+    }
+    const daemonName = normalizeRootName(daemonRaw);
+    if (daemonName && daemonName !== "Unknown") {
+      if (rootFamiliesMatch(daemonName, probeName)) {
+        const displayName = probeName === "FolkPatch" || probeName === "SukiSU" ? probeName : daemonName;
+        return probeVersion ? `${displayName} ${probeVersion}` : displayName;
+      }
+      return daemonName;
+    }
+  }
+
+  if (!probeName || probeName === "Unknown") {
+    return daemonRaw || "-";
+  }
+  return probeVersion ? `${probeName} ${probeVersion}` : probeName;
 }
 
 // Vendor skins report their version through their own properties; show whichever is set.
@@ -936,27 +992,42 @@ function unifiedStatusCommand() {
     '  echo "---ROOT---"',
     '  {',
     '    r="Unknown"',
-    '    pidof apd >/dev/null 2>&1 && r="APatch"',
-    '    pidof fpd >/dev/null 2>&1 && r="FolkPatch"',
-    '    [ -d /data/adb/ksu ] && r="KernelSU"',
-    '    pidof magiskd >/dev/null 2>&1 && r="Magisk"',
-    '    echo "root=$r"',
-    '    if [ "$r" = "APatch" ] || [ "$r" = "FolkPatch" ]; then',
-    '      if command -v apd >/dev/null 2>&1; then',
-    '        v=$(apd -V 2>/dev/null | head -n 1)',
-    '        [ -n "$v" ] && echo "version_text=$v"',
-    '      fi',
-    '    elif [ "$r" = "KernelSU" ]; then',
-    '      if command -v ksud >/dev/null 2>&1; then',
-    '        v=$(ksud -V 2>/dev/null | head -n 1)',
-    '        [ -n "$v" ] && echo "version_text=$v"',
-    '      fi',
-    '    elif [ "$r" = "Magisk" ]; then',
-    '      if command -v magisk >/dev/null 2>&1; then',
-    '        v=$(magisk -v 2>/dev/null | head -n 1)',
-    '        [ -n "$v" ] && echo "version_text=$v"',
-    '      fi',
+    '    v=""',
+    '    if pidof magiskd >/dev/null 2>&1; then',
+    '      r="Magisk"',
+    '      for b in magisk /sbin/magisk /system/bin/magisk /debug_ramdisk/magisk; do',
+    '        if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '          v=$("$b" -v 2>/dev/null | head -n 1)',
+    '          [ -n "$v" ] && break',
+    '        fi',
+    '      done',
+    '    elif pidof fpd >/dev/null 2>&1 || command -v fpd >/dev/null 2>&1; then',
+    '      r="FolkPatch"',
+    '      for b in fpd apd /data/adb/apd; do',
+    '        if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '          v=$("$b" -V 2>/dev/null | head -n 1)',
+    '          [ -n "$v" ] && break',
+    '        fi',
+    '      done',
+    '    elif pidof apd >/dev/null 2>&1 || [ -x /data/adb/apd ]; then',
+    '      r="APatch"',
+    '      for b in apd /data/adb/apd; do',
+    '        if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '          v=$("$b" -V 2>/dev/null | head -n 1)',
+    '          [ -n "$v" ] && break',
+    '        fi',
+    '      done',
+    '    elif command -v ksud >/dev/null 2>&1 || [ -x /data/adb/ksu/bin/ksud ] || [ -d /data/adb/ksu ]; then',
+    '      r="KernelSU"',
+    '      for b in ksud /data/adb/ksu/bin/ksud; do',
+    '        if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '          v=$("$b" -V 2>/dev/null | head -n 1)',
+    '          [ -n "$v" ] && break',
+    '        fi',
+    '      done',
     '    fi',
+    '    echo "root=$r"',
+    '    [ -n "$v" ] && echo "version_text=$v"',
     '  } | base64',
     '  echo "---ROM---"',
     '  {',
@@ -1087,7 +1158,7 @@ function renderOverview() {
   }
   const { data, root, rom, modules } = snapshot;
 
-  const rootText = formatRootInfo(root, data.root_implementation);
+  const rootText = formatRootInfo(root, data);
   $("v-root").textContent = rootText;
   const romText = formatRomInfo(rom);
   $("v-rom").textContent = romText || "-";
@@ -1164,12 +1235,13 @@ function setConfigValue(key, value) {
   }
   const withProcs = key === "exclude_apps" || key === "exclude_unmount";
   const baseCmd =
-    `mkdir -p ${CONFIG_DIR} && ` +
+    `umask 077 && mkdir -m 0700 -p ${CONFIG_DIR} && ` +
     `{ if [ -f ${CONFIG_PATH} ]; then grep -v '^${key}=' ${CONFIG_PATH}; fi; ` +
     `printf '${key}=${value}\\n'; } > ${CONFIG_PATH}.tmp && ` +
-    `mv ${CONFIG_PATH}.tmp ${CONFIG_PATH} && chmod 0600 ${CONFIG_PATH} && ` +
-    `(chcon u:object_r:system_file:s0 ${CONFIG_PATH} 2>/dev/null || true) && ` +
-    `(chown root:root ${CONFIG_PATH} 2>/dev/null || true)`;
+    `chmod 0600 ${CONFIG_PATH}.tmp && ` +
+    `(chcon u:object_r:system_file:s0 ${CONFIG_PATH}.tmp 2>/dev/null || true) && ` +
+    `(chown root:root ${CONFIG_PATH}.tmp 2>/dev/null || true) && ` +
+    `mv ${CONFIG_PATH}.tmp ${CONFIG_PATH}`;
   return exec(withProcs ? `${baseCmd} && echo "---PROCS---" && {\n${runningProcsCommand()}\n}` : baseCmd);
 }
 
@@ -1431,9 +1503,12 @@ function appsCommand() {
   ].join("\n");
 }
 
-// Uses the KernelSU WebUI package API for display names when the manager provides it.
+// Uses the active WebUI manager bridge package API for display names when available.
 function loadAppLabels(packages) {
-  const bridge = window.ksu;
+  const bridge =
+    window.NeoZygiskWebUi && typeof window.NeoZygiskWebUi.getBridge === "function"
+      ? window.NeoZygiskWebUi.getBridge()
+      : window.ksu;
   if (!bridge || typeof bridge.getPackagesInfo !== "function" || !packages.length) {
     return {};
   }
