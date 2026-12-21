@@ -32,6 +32,14 @@
 #include "zn_api.hpp"
 #include "zn_hook.hpp"
 
+// Weak-linked Bionic fdsan API (introduced in Android 10 / API 29).
+// Using `int` matches the C ABI of `enum android_fdsan_error_level` (0 = DISABLED)
+// while compiling cleanly even when minSdk < 29.
+extern "C" {
+[[gnu::weak]] int android_fdsan_get_error_level();
+[[gnu::weak]] int android_fdsan_set_error_level(int new_level);
+}
+
 // Structure for the getdents64 syscall
 struct linux_dirent64 {
     uint64_t         d_ino;
@@ -305,7 +313,7 @@ void ZygiskContext::sanitize_fds() {
     }
 
     // Close all forbidden fds using direct syscall
-    int fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    int fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd_dir >= 0) {
         char buf[4096];
         int nread;
@@ -336,6 +344,14 @@ void ZygiskContext::sanitize_fds() {
         close(fd_dir);
         LOGD("sanitized fds of [%s]: %d closed, %d kept", process ? process : "system_server", closed, kept);
     }
+    restore_fdsan();
+}
+
+void ZygiskContext::restore_fdsan() noexcept {
+    if (fdsan_disabled && android_fdsan_set_error_level != nullptr) {
+        android_fdsan_set_error_level(saved_fdsan_level);
+        fdsan_disabled = false;
+    }
 }
 
 bool ZygiskContext::exempt_fd(int fd) {
@@ -361,6 +377,10 @@ void ZygiskContext::fork_pre() {
     // Do our own fork before loading any 3rd party code
     // First block SIGCHLD, unblock after original fork is done
     sigmask(SIG_BLOCK, SIGCHLD);
+    if (android_fdsan_get_error_level != nullptr && android_fdsan_set_error_level != nullptr) {
+        saved_fdsan_level = android_fdsan_get_error_level();
+        fdsan_saved = true;
+    }
     fork_attempted = true;
     const bool yuki_fork = zn::hook::prepareFork();
     pid = old_fork();
@@ -381,8 +401,15 @@ void ZygiskContext::fork_pre() {
 
     if (!is_child()) return;
 
+    // Suppress Bionic fdsan aborts in the child while closing stray FDs in fork_pre()
+    // and sanitize_fds(); restore_fdsan() restores saved_fdsan_level immediately after.
+    if (fdsan_saved && android_fdsan_set_error_level != nullptr) {
+        android_fdsan_set_error_level(0);
+        fdsan_disabled = true;
+    }
+
     // Record all open fds using direct syscall to avoid heap allocations
-    int fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    int fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd_dir >= 0) {
         char buf[4096];
         int nread;
@@ -538,6 +565,9 @@ void ZygiskContext::app_specialize_pre() {
     if (!is_unresolved_isolated && (info_flags == 0 || uid != static_cast<uid_t>(args.app->uid))) {
         info_flags = zygiskd::GetProcessFlags(uid);
     }
+    // Release the inherited RO SHM mapping as soon as UID flags are read so
+    // module pre-hooks and app code never observe the SHM VMA in /proc/self/maps.
+    zygiskd::UnmapSharedMemory();
 
     if ((info_flags & UNMOUNT_MASK) == UNMOUNT_MASK) {
         LOGV("[%s] is on the denylist", process);
@@ -608,6 +638,7 @@ void ZygiskContext::app_specialize_post() {
 }
 
 void ZygiskContext::server_specialize_pre() {
+    zygiskd::UnmapSharedMemory();
     run_modules_pre();
     zygiskd::SystemServerStarted();
 }

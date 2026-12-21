@@ -275,6 +275,9 @@ struct ZygiskContext {
     bool child_process;
     bool fork_attempted;
     int fork_errno;
+    int saved_fdsan_level = 0;
+    bool fdsan_saved = false;
+    bool fdsan_disabled = false;
     uint32_t flags;
     uint32_t info_flags;
     size_t extra_system_loaded = 0;
@@ -311,6 +314,7 @@ struct ZygiskContext {
     DCL_PRE_POST(nativeForkSystemServer)
 
     void sanitize_fds();
+    void restore_fdsan() noexcept;
     bool exempt_fd(int fd);
     bool can_exempt_fd() const;
     [[nodiscard]] bool is_child() const noexcept { return child_process; }

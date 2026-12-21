@@ -362,6 +362,7 @@ ZygiskContext::~ZygiskContext() {
     for (auto &m : modules) {
         m.clearApi();
     }
+    restore_fdsan();
 
     // Cleanup
     //
