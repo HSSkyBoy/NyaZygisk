@@ -11,6 +11,7 @@
 #include "zygisk_next_api.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/socket.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +52,66 @@ std::string getProcessName() {
     const auto pos = p.rfind('/');
     return pos == std::string::npos ? p : p.substr(pos + 1);
 }
+
+int openThreadSockcreate(int flags) {
+    int fd = open("/proc/thread-self/attr/sockcreate", flags | O_CLOEXEC);
+    if (fd < 0) {
+        const std::string fallback =
+            "/proc/" + std::to_string(static_cast<long>(syscall(__NR_gettid))) + "/attr/sockcreate";
+        fd = open(fallback.c_str(), flags | O_CLOEXEC);
+    }
+    return fd;
+}
+
+bool writeThreadSockcreate(const char* ctx) {
+    const char* val = (ctx != nullptr && ctx[0] != '\0') ? ctx : "\n";
+    const size_t len = (ctx != nullptr && ctx[0] != '\0') ? strlen(ctx) : 1;
+    int fd = openThreadSockcreate(O_WRONLY);
+    if (fd < 0) return false;
+    ssize_t wrote = write(fd, val, len);
+    close(fd);
+    return wrote == static_cast<ssize_t>(len);
+}
+
+class ScopedSockCreate {
+public:
+    explicit ScopedSockCreate(const char* target_ctx) {
+        int rfd = openThreadSockcreate(O_RDONLY);
+        if (rfd >= 0) {
+            char buf[256] = {};
+            ssize_t n = read(rfd, buf, sizeof(buf) - 1);
+            close(rfd);
+            if (n > 0) {
+                while (n > 0 && (buf[n - 1] == '\0' || buf[n - 1] == '\n')) {
+                    --n;
+                }
+                saved_ctx_.assign(buf, static_cast<size_t>(n));
+            }
+        }
+        active_ = writeThreadSockcreate(target_ctx);
+        if (!active_) {
+            LOGW("ZN: failed to set sockcreate to '%s' (errno=%d), using current context",
+                 target_ctx ? target_ctx : "", errno);
+        }
+    }
+
+    ~ScopedSockCreate() {
+        if (active_) {
+            const int saved_errno = errno;
+            (void) writeThreadSockcreate(saved_ctx_.empty() ? nullptr : saved_ctx_.c_str());
+            errno = saved_errno;
+        }
+    }
+
+    ScopedSockCreate(const ScopedSockCreate&) = delete;
+    ScopedSockCreate& operator=(const ScopedSockCreate&) = delete;
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+
+private:
+    std::string saved_ctx_;
+    bool active_ = false;
+};
 
 bool loadEntryCore(const zygiskd::ZnPlanEntry& entry, UniqueFd precreated_broker_fd,
                    bool report_to_daemon, bool* via_system, bool* unloaded_on_fail) {
@@ -88,13 +150,10 @@ bool loadEntryCore(const zygiskd::ZnPlanEntry& entry, UniqueFd precreated_broker
         LOGW("ZN: module %s declares companion but targets API %d (< 3), skipping companion process",
              entry.lib_path.c_str(), m->target_api_version);
     } else if (entry.companion && m->target_api_version >= 3 && precreated_broker_fd.get() >= 0) {
-        UniqueFd moved = std::move(precreated_broker_fd);
-        int raw = fcntl(moved.get(), F_DUPFD_CLOEXEC, 0);
-        if (raw >= 0) {
-            handle->companion_broker_fd = raw;
-            LOGI("ZN: attached pre-registered companion broker fd=%d for %s", raw,
-                 entry.lib_path.c_str());
-        }
+        int raw = precreated_broker_fd.release();
+        handle->companion_broker_fd = raw;
+        LOGI("ZN: attached pre-registered companion broker fd=%d for %s", raw,
+             entry.lib_path.c_str());
     } else if (entry.companion && m->target_api_version >= 3 && zn::isHyosRuntime()) {
         // Specialized hyos_spawner children drop to an app UID and appdomain SELinux
         // context, where neither DAC nor SEPolicy allows connecting to cp64.sock.
@@ -102,7 +161,19 @@ bool loadEntryCore(const zygiskd::ZnPlanEntry& entry, UniqueFd precreated_broker
         // and inherit the client end across fork: stock AOSP appdomain policy allows
         // zygote:fd use + zygote:unix_dgram_socket write with zero extra sepolicy rules.
         int sv[2] = {-1, -1};
-        if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0) {
+        int sp_rc = -1;
+        bool used_zygote_ctx = false;
+        {
+            ScopedSockCreate sockcreate("u:r:zygote:s0");
+            used_zygote_ctx = sockcreate.active();
+            sp_rc = socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv);
+        }
+        if (sp_rc != 0 && used_zygote_ctx) {
+            LOGW("ZN: HYOS socketpair in u:r:zygote:s0 failed (errno=%d), falling back to current context",
+                 errno);
+            sp_rc = socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv);
+        }
+        if (sp_rc == 0) {
             struct timeval tv{
                 .tv_sec = 3,
                 .tv_usec = 0,
@@ -278,10 +349,11 @@ bool loadModulesFromBootstrapFd(int boot_fd) {
 
     if (system_loaded > 0) {
         // Staged file FDs may record either kZnModuleMemfdName or ".../zn_libs/...".
-        if (!Linker::dropSoPath(kZnModuleMemfdName, true)) {
-            Linker::dropSoPath("zn_libs", true);
-        }
-        Linker::resetCounters(system_loaded, system_unloaded);
+        // Always scrub both patterns (never short-circuit) so mixed batches leave no traces.
+        const bool dropped_memfd = Linker::dropSoPath(kZnModuleMemfdName, true);
+        const bool dropped_staged = Linker::dropSoPath("zn_libs", true);
+        const bool dropped = dropped_memfd || dropped_staged;
+        Linker::resetCounters(system_loaded, dropped ? system_loaded : system_unloaded);
     }
     return true;
 }
