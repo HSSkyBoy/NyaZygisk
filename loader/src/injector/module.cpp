@@ -146,7 +146,13 @@ void ZygiskModule::setOption(zygisk::Option opt) {
 
 uint32_t ZygiskModule::getFlags() { return g_ctx ? (g_ctx->info_flags & ~PRIVATE_MASK) : 0; }
 
-bool ZygiskModule::tryUnload() const { return unload && modloader::Dlclose(handle); }
+bool ZygiskModule::tryUnload() {
+    if (!unload || handle == nullptr) return false;
+    if (!modloader::Dlclose(handle)) return false;
+    unload = false;
+    handle = nullptr;
+    return true;
+}
 
 bool ZygiskModule::loadedBySystem() const { return !modloader::IsCustom(handle); }
 

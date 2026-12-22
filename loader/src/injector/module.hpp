@@ -211,7 +211,7 @@ struct ZygiskModule {
     int getModuleDir() const;
     void setOption(zygisk::Option opt);
     static uint32_t getFlags();
-    bool tryUnload() const;
+    bool tryUnload();
     // True if this module was loaded by the system linker (fallback path) and
     // therefore left a trace in solist that must be scrubbed.
     bool loadedBySystem() const;
@@ -226,7 +226,7 @@ private:
     const int id;
     bool unload = false;
 
-    void *const handle;
+    void *handle;
     union {
         void *const ptr;
         void (*const fn)(void *, void *);

@@ -498,8 +498,20 @@ public:
             return false;
         }
 
-        art_method_size = reinterpret_cast<uintptr_t>(second) - reinterpret_cast<uintptr_t>(first);
+        const auto first_addr = reinterpret_cast<uintptr_t>(first);
+        const auto second_addr = reinterpret_cast<uintptr_t>(second);
         constexpr auto kPointerSize = sizeof(void*);
+        if (second_addr <= first_addr) {
+            LOGE("unexpected ArtMethod ordering: first=%p second=%p", first, second);
+            return false;
+        }
+        const size_t stride = second_addr - first_addr;
+        if (stride < 2 * kPointerSize || stride > 256) {
+            LOGE("unexpected ArtMethod stride: %zu", stride);
+            return false;
+        }
+
+        art_method_size = stride;
         entry_point_offset = art_method_size - kPointerSize;
         data_offset = entry_point_offset - kPointerSize;
 
