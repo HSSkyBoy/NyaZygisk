@@ -13,7 +13,9 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 #include "logging.hpp"
@@ -452,12 +454,36 @@ std::vector<Module> ReadModules() {
     return modules;
 }
 
+constexpr int kCompanionAckTimeoutMs = 7000;
+
+// Heap-allocated registry (via lock-free atomic CAS) so anonymous_memory mremap
+// of libzygisk.so's .data/.bss VMA never tears a live FUTEX_PRIVATE word.
+struct ZnConnIdRegistry {
+    std::mutex lock;
+    std::unordered_map<std::string, std::string> lib_to_conn_id;
+};
+
+ZnConnIdRegistry& GetZnConnIdRegistry() {
+    static std::atomic<ZnConnIdRegistry*> slot{nullptr};
+    ZnConnIdRegistry* reg = slot.load(std::memory_order_acquire);
+    if (reg != nullptr) return *reg;
+    auto* fresh = new ZnConnIdRegistry();
+    ZnConnIdRegistry* expected = nullptr;
+    if (slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+        return *fresh;
+    }
+    delete fresh;
+    return *expected;
+}
+
 int ConnectCompanion(size_t index) {
     UniqueFd fd{Connect(1)};
     if (!fd) {
         PLOGE("ConnectCompanion");
         return -1;
     }
+    SetSocketTimeout(fd.get(), kCompanionAckTimeoutMs);
     socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::RequestCompanionSocket));
     socket_utils::write_usize(fd.get(), index);
     if (socket_utils::read_u8(fd.get()) == 1) {
@@ -470,13 +496,30 @@ int ConnectCompanion(size_t index) {
 }
 
 int ConnectZnCompanion(const std::string& lib_path) {
+    std::string conn_id;
+    {
+        auto& reg = GetZnConnIdRegistry();
+        std::lock_guard<std::mutex> lk(reg.lock);
+        auto it = reg.lib_to_conn_id.find(lib_path);
+        if (it == reg.lib_to_conn_id.end() || it->second.empty()) {
+            LOGW("ConnectZnCompanion: no session conn_id cached for %s", lib_path.c_str());
+            return -1;
+        }
+        conn_id = it->second;
+    }
     UniqueFd fd{Connect(1)};
     if (!fd) {
         PLOGE("ConnectZnCompanion");
         return -1;
     }
-    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::RequestZnCompanionSocket));
-    socket_utils::write_string(fd.get(), lib_path);
+    SetSocketTimeout(fd.get(), kCompanionAckTimeoutMs);
+    if (!socket_utils::write_u8(fd.get(),
+                                static_cast<uint8_t>(SocketAction::RequestZnCompanionSocket)) ||
+        !socket_utils::write_string(fd.get(), conn_id) ||
+        !socket_utils::write_string(fd.get(), lib_path)) {
+        PLOGE("ConnectZnCompanion: write request");
+        return -1;
+    }
     if (socket_utils::read_u8(fd.get()) == 1) {
         // Same as ConnectCompanion: hand the fd back to the ZN module's own
         // companion protocol unconstrained by our handshake timeout.
@@ -523,8 +566,7 @@ int ConnectZnCompanionViaBroker(int broker_fd) {
 
     // Wait for the companion process to write its 1-byte readiness ack before
     // handing the stream to the module unconstrained by our handshake timeout.
-    constexpr int kBrokerAckTimeoutMs = 5000;
-    SetSocketTimeout(sv[0], kBrokerAckTimeoutMs);
+    SetSocketTimeout(sv[0], kCompanionAckTimeoutMs);
     if (socket_utils::read_u8(sv[0]) == 1) {
         SetSocketTimeout(sv[0], 0);
         return sv[0];
@@ -549,14 +591,24 @@ static std::vector<ZnPlanEntry> request_zn_plan(SocketAction action,
         return entries;
     }
 
+    std::string conn_id = socket_utils::read_string(fd.get());
     size_t count = socket_utils::read_usize(fd.get());
+    if (count > 256) {
+        LOGE("GetZnPlan: excessive module count %zu", count);
+        return entries;
+    }
     for (size_t i = 0; i < count; ++i) {
         std::string lib_path = socket_utils::read_string(fd.get());
         uint8_t companion = socket_utils::read_u8(fd.get());
         int lib_fd = socket_utils::recv_fd(fd.get());
         if (lib_fd < 0) {
             LOGE("GetZnPlan: failed to receive FD for module %s", lib_path.c_str());
-            continue;
+            break;
+        }
+        if (!conn_id.empty() && companion != 0) {
+            auto& reg = GetZnConnIdRegistry();
+            std::lock_guard<std::mutex> lk(reg.lock);
+            reg.lib_to_conn_id[lib_path] = conn_id;
         }
         entries.emplace_back(std::move(lib_path), companion != 0, lib_fd);
     }

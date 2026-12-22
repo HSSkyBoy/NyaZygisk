@@ -64,6 +64,58 @@ struct Module {
 }
 
 const MAX_ZN_BROKERS: usize = 64;
+const MAX_ZN_SESSIONS: usize = 256;
+
+#[derive(Default)]
+struct ZnSessionTable {
+    sessions: HashMap<String, std::collections::HashSet<PathBuf>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl ZnSessionTable {
+    fn insert(&mut self, conn_id: String, allowed_libs: std::collections::HashSet<PathBuf>) {
+        if conn_id.is_empty() || allowed_libs.is_empty() {
+            return;
+        }
+        if self.sessions.contains_key(&conn_id) {
+            self.sessions.insert(conn_id, allowed_libs);
+            return;
+        }
+        while self.sessions.len() >= MAX_ZN_SESSIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(conn_id.clone());
+        self.sessions.insert(conn_id, allowed_libs);
+    }
+
+    fn contains(&self, conn_id: &str, canonical_lib: &Path) -> bool {
+        !conn_id.is_empty()
+            && self
+                .sessions
+                .get(conn_id)
+                .is_some_and(|libs| libs.contains(canonical_lib))
+    }
+
+    fn clear(&mut self) {
+        self.sessions.clear();
+        self.order.clear();
+    }
+
+    fn prune<F>(&mut self, mut is_allowed: F)
+    where
+        F: FnMut(&Path) -> bool,
+    {
+        self.sessions.retain(|_, libs| {
+            libs.retain(|p| is_allowed(p));
+            !libs.is_empty()
+        });
+        self.order.retain(|id| self.sessions.contains_key(id));
+    }
+}
 
 /// The shared context for the daemon, containing all loaded modules and a mount namespace manager
 struct AppContext {
@@ -87,6 +139,9 @@ struct AppContext {
     /// pipe write end, waking the broker thread's `poll()` so it exits cleanly.
     zn_brokers: Mutex<HashMap<(PathBuf, u64), OwnedFd>>,
     next_zn_broker_id: AtomicU64,
+    /// Per-session 128-bit `conn_id` tokens granted by `GetZnPlan`, authorizing
+    /// `RequestZnCompanionSocket` calls only for the session's companion-enabled libs.
+    zn_sessions: Mutex<ZnSessionTable>,
     zn_states: Mutex<HashMap<PathBuf, (u32, u32)>>,
     /// Companions spawned and not yet waited for. A companion is a child of a daemon
     /// that never exits, so one that exits stays a zombie until `reap_companions` runs.
@@ -153,6 +208,10 @@ impl AppContext {
         *self.modules.write().unwrap() = Arc::new(modules);
         self.clear_zn_companions();
         self.prune_zn_brokers();
+        self.zn_sessions
+            .lock()
+            .unwrap()
+            .prune(is_allowed_zn_companion);
         if let Some(work_dir) = TMP_PATH.get() {
             prune_stale_zn_libs_in(Path::new(work_dir), Path::new(constants::PATH_MODULES_DIR));
         }
@@ -254,6 +313,7 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
         zn_companions_gen: AtomicU64::new(0),
         zn_brokers: Mutex::new(HashMap::new()),
         next_zn_broker_id: AtomicU64::new(1),
+        zn_sessions: Mutex::new(ZnSessionTable::default()),
         zn_states: Mutex::new(HashMap::new()),
         pending_companions: Mutex::new(Vec::new()),
     });
@@ -377,6 +437,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             }
             context.clear_zn_companions();
             context.prune_zn_brokers();
+            context.zn_sessions.lock().unwrap().clear();
             {
                 let mut states = context.zn_states.lock().unwrap();
                 states.clear();
@@ -434,6 +495,14 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_read_modules(&mut stream, context)?;
         }
         DaemonSocketAction::RequestCompanionSocket => {
+            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+                warn!(
+                    "RequestCompanionSocket: rejecting request from untrusted peer {:?}",
+                    peer
+                );
+                stream.write_u8(0)?;
+                return Ok(());
+            }
             handle_request_companion_socket(&mut stream, context)?;
         }
         DaemonSocketAction::RequestZnCompanionSocket => {
@@ -442,6 +511,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
         DaemonSocketAction::GetModuleDir => {
             if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
                 warn!("GetModuleDir: rejecting request from untrusted peer {:?}", peer);
+                stream.write_u8(0)?;
                 return Ok(());
             }
             handle_get_module_dir(&mut stream, context)?;
@@ -457,6 +527,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
         DaemonSocketAction::GetZnPlan => {
             if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
                 warn!("GetZnPlan: rejecting request from untrusted peer {:?}", peer);
+                stream.write_string("")?;
                 stream.write_usize(0)?;
                 return Ok(());
             }
@@ -484,6 +555,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
         DaemonSocketAction::GetZnFilePlan => {
             if peer != Some(0) {
                 warn!("GetZnFilePlan: rejecting request from non-root peer {:?}", peer);
+                stream.write_string("")?;
                 stream.write_usize(0)?;
                 return Ok(());
             }
@@ -1508,13 +1580,20 @@ fn dispatch_zn_companion_fd(context: &AppContext, canonical_lib: &Path, client_f
 }
 
 fn handle_request_zn_companion_socket(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
+    let conn_id = stream.read_string()?;
     let raw_lib_path = stream.read_string()?;
     let canonical_lib = match fs::canonicalize(&raw_lib_path) {
-        Ok(p) if is_allowed_zn_companion(&p) => p,
+        Ok(p)
+            if is_allowed_zn_companion(&p)
+                && context.zn_sessions.lock().unwrap().contains(&conn_id, &p) =>
+        {
+            p
+        }
         _ => {
             warn!(
-                "RequestZnCompanionSocket: rejecting unregistered ZN companion `{}`",
-                raw_lib_path
+                "RequestZnCompanionSocket: rejecting unauthorized ZN companion `{}` (conn_id_len={})",
+                raw_lib_path,
+                conn_id.len()
             );
             stream.write_u8(0)?;
             return Ok(());
@@ -2015,9 +2094,15 @@ fn scan_zn_modules_for_target(
     Ok(results)
 }
 
+fn generate_zn_conn_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    utils::fill_random_bytes(&mut bytes).context("Failed to generate ZN session conn_id")?;
+    Ok(utils::encode_hex_lower(&bytes))
+}
+
 fn handle_get_zn_plan(
     stream: &mut UnixStream,
-    _context: &AppContext,
+    context: &AppContext,
     use_memfd: bool,
 ) -> Result<()> {
     let process_name = stream.read_string()?;
@@ -2028,6 +2113,26 @@ fn handle_get_zn_plan(
     );
 
     let matching = scan_zn_modules_for_target(&process_name, &process_path, use_memfd)?;
+    let conn_id = if use_memfd {
+        let id = generate_zn_conn_id()?;
+        let companion_libs: std::collections::HashSet<PathBuf> = matching
+            .iter()
+            .filter(|m| m.companion)
+            .map(|m| PathBuf::from(&m.lib_path))
+            .collect();
+        if !companion_libs.is_empty() {
+            context
+                .zn_sessions
+                .lock()
+                .unwrap()
+                .insert(id.clone(), companion_libs);
+        }
+        id
+    } else {
+        String::new()
+    };
+
+    stream.write_string(&conn_id)?;
     stream.write_usize(matching.len())?;
 
     for m in matching {
@@ -3052,6 +3157,45 @@ mod memfd_fallback_tests {
         assert!(!zn_libs.join(".deadbeef00000000_old.so.new.1.0").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zn_session_table_validates_caps_and_prunes() {
+        let mut table = ZnSessionTable::default();
+        let lib_a = PathBuf::from("/data/adb/modules/m1/lib64/a.so");
+        let lib_b = PathBuf::from("/data/adb/modules/m2/lib64/b.so");
+
+        // Empty conn_id or empty lib set must never be stored.
+        table.insert(String::new(), std::collections::HashSet::from([lib_a.clone()]));
+        table.insert("deadbeef".to_string(), std::collections::HashSet::new());
+        assert!(table.sessions.is_empty());
+        assert!(!table.contains("", &lib_a));
+        assert!(!table.contains("deadbeef", &lib_a));
+
+        // Fill past MAX_ZN_SESSIONS and verify oldest session is evicted cleanly.
+        for i in 0..=MAX_ZN_SESSIONS {
+            let id = format!("sess_{i:04}");
+            table.insert(id, std::collections::HashSet::from([lib_a.clone(), lib_b.clone()]));
+        }
+        assert_eq!(table.sessions.len(), MAX_ZN_SESSIONS);
+        assert!(!table.contains("sess_0000", &lib_a));
+        assert!(table.contains("sess_0001", &lib_a));
+        assert!(table.contains(&format!("sess_{:04}", MAX_ZN_SESSIONS), &lib_b));
+
+        // Pruning drops disallowed libs and removes sessions that become empty.
+        table.prune(|p| p == lib_a.as_path());
+        assert!(table.contains("sess_0001", &lib_a));
+        assert!(!table.contains("sess_0001", &lib_b));
+
+        table.prune(|_| false);
+        assert!(table.sessions.is_empty());
+        assert!(table.order.is_empty());
+
+        // Clear empties all sessions.
+        table.insert("fresh".to_string(), std::collections::HashSet::from([lib_a.clone()]));
+        assert!(table.contains("fresh", &lib_a));
+        table.clear();
+        assert!(!table.contains("fresh", &lib_a));
     }
 }
 

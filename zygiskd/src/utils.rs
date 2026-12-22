@@ -446,7 +446,7 @@ pub fn parse_salt_content(content: &str) -> Option<(&str, &str)> {
     Some((boot_id, salt))
 }
 
-fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
     let mut filled = 0usize;
     while filled < buf.len() {
         // SAFETY: Direct Linux `SYS_getrandom` syscall into valid writable slice `buf[filled..]`.
@@ -479,7 +479,7 @@ fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
     file.read_exact(&mut buf[filled..])
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
