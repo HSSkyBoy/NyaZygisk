@@ -187,6 +187,35 @@ jobs:
               sys.exit(1)
           print("Pure LF verified across all first-party source trees.")
           EOF
+          python3 -B - << 'EOF'
+          from pathlib import Path
+          import re
+          import sys
+
+          tls_roots = [
+              Path("loader/src/injector"),
+              Path("loader/src/linker"),
+              Path("loader/src/common"),
+              Path("loader/src/include"),
+          ]
+          exts = {".c", ".cc", ".cpp", ".h", ".hpp"}
+          comment_re = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+          tls_re = re.compile(r"\b(?:thread_local|__thread)\b")
+          hits = []
+          for root in tls_roots:
+              if not root.exists():
+                  continue
+              for p in sorted(root.rglob("*")):
+                  if not p.is_file() or p.suffix not in exts:
+                      continue
+                  code = comment_re.sub("", p.read_text(encoding="utf-8", errors="replace"))
+                  if tls_re.search(code):
+                      hits.append(str(p))
+          if hits:
+              print("Forbidden TLS keyword (thread_local/__thread) in libzygisk sources:", hits, file=sys.stderr)
+              sys.exit(1)
+          print("Verified zero thread_local/__thread usage in libzygisk sources.")
+          EOF
 
   build:
     runs-on: ubuntu-latest

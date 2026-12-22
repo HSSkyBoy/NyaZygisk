@@ -11,6 +11,7 @@ Verifies:
 5. All 4 binaries across all 4 ABIs expose both `DT_HASH` and `DT_GNU_HASH` (`--hash-style=both`).
 6. `libzygisk.so` across all 4 ABIs has:
    - `DT_SONAME == [libandroid_compat.so]`
+   - 0 `PT_TLS` program headers and 0 `emutls` symbols (prevents dangling TLS/emutls keys after munmap)
    - 0 forbidden mount imports (`umount`, `umount2`, `mount`) in dynsym UND and relocations
    - 0 forbidden identifying strings in allocatable loadable sections
 """
@@ -173,6 +174,12 @@ def check_dynamic_tags(readelf: str, path: Path, expected_soname: str | None) ->
 def check_libzygisk_stealth(readelf: str, path: Path) -> list[str]:
     errors: list[str] = []
 
+    phdr_out = run_readelf(readelf, ["-lW"], path)
+    for line in phdr_out.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "TLS":
+            errors.append(f"{path}: unexpected PT_TLS segment: {line.strip()}")
+
     sym_out = run_readelf(readelf, ["--dyn-syms", "-W"], path)
     for line in sym_out.splitlines():
         parts = line.split()
@@ -180,6 +187,13 @@ def check_libzygisk_stealth(readelf: str, path: Path) -> list[str]:
             sym = parts[7].split("@")[0]
             if sym in FORBIDDEN_MOUNT_SYMS:
                 errors.append(f"{path}: forbidden UND import '{sym}': {line.strip()}")
+            if "emutls" in sym:
+                errors.append(f"{path}: unexpected emutls import '{sym}': {line.strip()}")
+
+    all_syms_out = run_readelf(readelf, ["-sW"], path)
+    for line in all_syms_out.splitlines():
+        if "emutls" in line:
+            errors.append(f"{path}: unexpected emutls symbol: {line.strip()}")
 
     rel_out = run_readelf(readelf, ["-rW"], path)
     for line in rel_out.splitlines():

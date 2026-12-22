@@ -340,7 +340,10 @@ int hyosSetnameHook(pthread_t thread, const char* name) {
     return ret;
 }
 
-thread_local bool g_hyos_yuki_fork_armed = false;
+// Protected by zn::hook's pltMutex(), held continuously from hyosAtForkPrepare()
+// through hyosAtForkParent() / hyosAtForkChild(). Do NOT use TLS keywords here
+// (avoids pulling compiler-rt emutls into libzygisk.so).
+bool g_hyos_yuki_fork_armed = false;
 
 void hyosAtForkPrepare() {
     g_hyos_yuki_fork_armed = zn::hook::prepareFork();

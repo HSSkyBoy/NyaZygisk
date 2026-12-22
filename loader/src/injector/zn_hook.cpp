@@ -424,9 +424,13 @@ struct UnhookCowDiscardCtx {
     uintptr_t retiring_key = 0;
 };
 
-thread_local UnhookCowDiscardCtx g_unhook_cow_ctx{};
-thread_local bool g_dobby_patch_ok = true;
-thread_local bool g_skip_dobby_patch = false;
+// Plain file-scope state (protected by inlineMutex() across all reads/writes).
+// Do NOT use TLS keywords here: Android minSdk < 29 pulls in compiler-rt emutls,
+// which registers a process-wide pthread_key destructor inside libzygisk.so .text
+// that dangles and can SIGSEGV on thread exit after musttail munmap().
+UnhookCowDiscardCtx g_unhook_cow_ctx{};
+bool g_dobby_patch_ok = true;
+bool g_skip_dobby_patch = false;
 #endif
 
 // True when [patch_start_page, patch_end_page) belongs exclusively to a clean,
@@ -939,7 +943,8 @@ PltEngine getPltEngine() {
 }
 
 #ifndef __riscv
-thread_local bool g_fork_yuki_prepared = false;
+// Protected by pltMutex(), held continuously from prepareFork() through afterFork*().
+bool g_fork_yuki_prepared = false;
 #endif
 
 // Lock hierarchy (strictly preserved across all call paths and clean.cpp):
