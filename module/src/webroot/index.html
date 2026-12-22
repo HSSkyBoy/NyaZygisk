@@ -116,14 +116,14 @@
     <div id="view-apps" class="view" hidden>
       <header class="page-head">
         <h2 class="page-title" data-i18n="app_exclude">App exclusion</h2>
-        <p class="hint" data-i18n="app_exclude_hint">Checked user apps load no Zygisk modules.</p>
+        <p class="hint" data-i18n="app_exclude_hint">Skip Zygisk modules for checked user apps (takes effect on next launch).</p>
       </header>
 
       <section class="card flush">
         <label class="row toggle-row" for="exclude-unmount">
           <span class="row-text">
             <span class="strong" data-i18n="exclude_unmount">Unmount for excluded apps</span>
-            <span class="hint" data-i18n="exclude_unmount_hint">Also hide module mounts, like the DenyList</span>
+            <span class="hint" data-i18n="exclude_unmount_hint">Hide module mounts via clean namespace. KSU / SukiSU: turn off "Unmount by default" and manage here.</span>
           </span>
           <input id="exclude-unmount" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
@@ -164,7 +164,7 @@
         <label class="row toggle-row" for="anonymous-memory">
           <span class="row-text">
             <span class="strong" data-i18n="anonymous_memory">Anonymous memory</span>
-            <span class="hint" data-i18n="anonymous_memory_hint">Hide module mappings after specialization (takes effect after reboot)</span>
+            <span class="hint" data-i18n="anonymous_memory_hint">Convert module mappings to anonymous memory after specialization (takes effect after reboot; disable if stability issues occur)</span>
           </span>
           <input id="anonymous-memory" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
@@ -175,7 +175,7 @@
               <span class="strong" data-i18n="custom_linker">Custom linker</span>
               <span class="tag-beta" data-i18n="experimental">Experimental</span>
             </span>
-            <span class="hint" data-i18n="custom_linker_hint">Load modules without the system linker (takes effect after reboot)</span>
+            <span class="hint" data-i18n="custom_linker_hint">Load modules with the built-in ELF loader instead of the system linker (takes effect after reboot)</span>
           </span>
           <input id="custom-linker" type="checkbox" role="switch">
           <span class="switch" aria-hidden="true"></span>
@@ -183,7 +183,7 @@
         <label class="row toggle-row" for="init-agent">
           <span class="row-text">
             <span class="strong" data-i18n="init_agent">Init lifecycle bridge</span>
-            <span class="hint" data-i18n="init_agent_hint">Monitor init exec/wait via socket bridge (default; disable to fall back to ptrace on next boot)</span>
+            <span class="hint" data-i18n="init_agent_hint">Monitor init exec* via socket bridge with pidfd tracking (default; disable to fall back to ptrace on next reboot)</span>
           </span>
           <input id="init-agent" type="checkbox" role="switch" checked>
           <span class="switch" aria-hidden="true"></span>
@@ -191,7 +191,7 @@
         <div class="row setting-row stacked">
           <span class="row-text">
             <span class="strong" id="plt-engine-label" data-i18n="plt_engine">PLT hook engine</span>
-            <span class="hint" data-i18n="plt_engine_hint">Hook implementation for ZN modules (takes effect after reboot)</span>
+            <span class="hint" data-i18n="plt_engine_hint">PLT/GOT hook backend for ZN modules (takes effect after reboot)</span>
           </span>
           <div class="segmented wide-3" id="plt-engine-select" role="group" aria-labelledby="plt-engine-label">
             <button type="button" data-engine="yukiplt">YukiPLT</button>
