@@ -30,33 +30,33 @@ A detailed comparison (in Traditional Chinese) is available at [nkbe.top](https:
 
 * **Magisk Zygisk API v5:** full compatibility with modules built for [Magisk's built-in Zygisk](https://github.com/topjohnwu/Magisk/tree/master/native/src/core/zygisk).
 * **Zygisk Next API v4:** loads modules declared in `zn_modules.txt`, providing:
-  * multi-module chained `inlineHook` via [Dobby](https://github.com/LSPosed/Dobby) (or [rv64hook](https://github.com/eirv/riscv64-inline-hook) on `riscv64`) and `pltHook` via [YukiPLT](https://github.com/Rouyashiki/YukiPLT) (default), [ByteHook](https://github.com/bytedance/bhook), or [LSPlt](https://github.com/LSPosed/LSPlt);
+  * multi-module chained `inlineHook` via [Dobby](https://github.com/LSPosed/Dobby) (or [rv64hook](https://github.com/eirv/riscv64-inline-hook) on `riscv64`) and `pltHook` via [YukiPLT](https://github.com/Rouyashiki/YukiPLT) (default), [ByteHook](https://github.com/bytedance/bhook), or [LSPlt](https://github.com/HSSkyBoy/LSPlt) (hardened fork of `LSPosed/LSPlt`);
   * ELF symbol resolution, including `.gnu_debugdata` LZMA decompression for stripped system libraries;
   * companion processes hosted by the root daemon (`zygiskd`), including brokered companion connects for specialized `hyos_spawner` children and on-demand `init`-spawned native services (`artd`, lazy HALs, system daemons) matched via `name=` / `path=` in `zn_modules.txt`.
 * **HyperOS Runtime API v1:** application callbacks for modules targeting Xiaomi's `hyos_spawner`.
 
 ### DenyList and trace hiding
 
-* Clean mount namespaces for apps on the DenyList (see [The DenyList Explained](#the-denylist-explained)).
-* Complete removal of injection traces once all Zygisk modules are unloaded, including traces left by the unloading itself and `ptrace_message` scrubbing.
-* Default resident `init` lifecycle bridge (`init_agent=1`) via ELF PLT/GOT relocation hooking (including Android APS2 packed relocations) across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64` over an abstract `u:r:init:s0` UNIX datagram socket, paired with `pidfd` Zygote exit tracking (no `libc.so` `.text` edits; automatic `ptrace` fallback if `init` is statically linked or a live Zygote launch is missed).
-* Runtime work directory at `/data/system_de/0/.nz` (root-only `0700`, `system_file` label, no custom SELinux types). It lives under `/data/system_de` (`0550 system:system`) and `/data/system_de/0` (`0770 system:system`), so apps cannot traverse or stat it even if they know the path. Configuration is read by the root daemon/tracer and passed into the injected library, and IPC uses hash-named abstract UNIX sockets, so the directory path never appears in app memory or `/proc/net/unix`.
+* CleanNs-only mount isolation for apps on the DenyList, backed by a persistent auto-respawning `nsdaemon` (zero `umount()`/`umount2()` inside Zygote) with `/product` overlay safety (see [The DenyList Explained](#the-denylist-explained)).
+* Complete removal of injection traces once all Zygisk modules are unloaded, including traces left by the unloading itself, symmetric ARM64 `[anon:cfi shadow]` cleanup, zero `emutls`/TLS destructor residue, `ptrace_message` scrubbing, and quiet Release builds (`ZYGISK_INJECTOR_NO_LOG`, neutral `DT_SONAME`).
+* Default resident `init` lifecycle bridge (`init_agent=1`) via ELF PLT/GOT relocation hooking (including Android APS2 packed relocations) across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64` over an abstract `u:r:init:s0` UNIX datagram socket with `SO_PASSSEC` peer authentication, `.injecting` bootloop sentinel, and `TRACE_ROLLBACK_FAILED` recovery, paired with `pidfd_open` Zygote exit tracking (no PID 1 `wait*` hooks, no `libc.so` `.text` edits; automatic `ptrace` fallback if `init` is statically linked or a live Zygote launch is missed).
+* Runtime work directory at `/data/system_de/0/.nz` (root-only `0700`, `system_file` label, no custom SELinux types). It lives under `/data/system_de` (`0550 system:system`) and `/data/system_de/0` (`0770 system:system`), so apps cannot traverse or stat it even if they know the path. Configuration is read by the root daemon/tracer and passed into the injected library, and IPC uses per-boot salted prefix-free 32-hex abstract UNIX sockets (with Linux `AF_UNIX` autobind for control replies), so neither the directory path nor recognizable socket prefixes appear in app memory or socket listings.
 * Optional memory map anonymization, custom ELF module loader, and CFI shadow handling.
 * FD-tracked `TracerPid` sanitization.
 * System property spoofing via `spoof.prop` (see [Property Spoofing](#property-spoofing)).
 
 ### Platform support
 
-* APatch, KernelSU, and Magisk.
+* APatch / FolkPatch, KernelSU / SukiSU, and Magisk.
 * KernelSU LKM late-load mode and KernelSU emulated soft reboot (temporary root).
 * HyperOS `hyos_spawner` runtime injection.
-* Android 17 Zygote signatures, including GrapheneOS.
-* BTI-enabled devices and 16 KB page sizes.
+* Android 17 QPR2 Zygote signatures (including GrapheneOS and OEM variants) and automatic KernelSU `kernel_umount` fallback when `/system/bin/zygote_next` is present.
+* Full 16 KB page-size alignment (`--hash-style=both`) and ARM64 BTI/PAC support.
 * `riscv64` devices, with ZN inline hooks backed by [rv64hook](https://github.com/eirv/riscv64-inline-hook).
 
 ### WebUI
 
-NyaZygisk ships an offline 3-tab WebUI (compatible with KernelSU, APatch, and MMRL WebUI hosts) with light/dark theme adaptation and English, Traditional Chinese, and Simplified Chinese localization:
+NyaZygisk ships an offline 3-tab WebUI (compatible with KernelSU, SukiSU, APatch, FolkPatch, WebUIX, and MMRL WebUI hosts) with light/dark theme adaptation and English, Traditional Chinese, and Simplified Chinese localization:
 
 * **Overview:** real-time status of the monitor (including healthy `Bridge` and `Tracing` states), Zygote, and daemon; device & environment details (Root implementation, vendor ROM, Kernel, Android SDK, ABI); active modules labelled `Zygisk` / `ZN` with `Companion` and target process bindings.
 * **App exclusion:** per-app module exclusion list for user apps with search, All/Excluded filtering, shared-UID grouping, and optional DenyList-style mount hiding (`exclude_unmount`).
@@ -66,11 +66,11 @@ NyaZygisk ships an offline 3-tab WebUI (compatible with KernelSU, APatch, and MM
 
 All options are stored in `/data/system_de/0/.nz/config.prop` and can be toggled in the WebUI. Changes apply to newly started app processes or on the next reboot:
 
-* **Init lifecycle bridge** (`init_agent=1`, on by default): installs resident ELF PLT/GOT relocation hooks (`libsys_bridge.so`, supporting standard and Android APS2 packed relocations across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64`) into PID 1 (`init`) without modifying `libc.so` `.text` pages, streaming pre-`exec*` events over an abstract `u:r:init:s0` UNIX datagram socket while tracking Zygote exits via `pidfd_open` so PID 1 stays untraced (`TracerPid: 0`) during normal operation. Automatically falls back to `ptrace` if `init` is statically linked, if the bridge misses a live Zygote spawn, or when `init_agent=0` is set (or disabled in the WebUI).
+* **Init lifecycle bridge** (`init_agent=1`, on by default): installs resident ELF PLT/GOT relocation hooks (`libsys_bridge.so`, supporting standard and Android APS2 packed relocations across `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `riscv64`) into PID 1 (`init`) without modifying `libc.so` `.text` pages, streaming pre-`exec*` events over an abstract `u:r:init:s0` UNIX datagram socket with `SO_PASSSEC` peer authentication while tracking Zygote exits via `pidfd_open` (no PID 1 `wait*` hooks) so PID 1 stays untraced (`TracerPid: 0`) during normal operation. Automatically falls back to `ptrace` if `init` is statically linked, if the bridge misses a live Zygote spawn, or when `init_agent=0` is set (or disabled in the WebUI).
 * **PLT hook engine** (`plt_engine=yukiplt|bytehook|lsplt`, default `yukiplt`): selects the PLT/GOT hook backend used for ZN modules.
 * **Anonymous memory** (`anonymous_memory=1`, experimental, off by default): after specialization, converts module mappings in `/proc/self/maps` into anonymous mappings. Some devices report stability issues such as SystemUI failing to start or `Monitor: NO`; disable it first if you encounter issues.
 * **Custom linker** (`custom_linker=1`, experimental, off by default): loads modules with NyaZygisk's built-in ELF loader instead of the system linker so they never enter `solist`. Modules using unsupported features (such as `PT_TLS`) fall back automatically to the system linker.
-* **App exclusion** (`exclude_apps`, `exclude_unmount`): managed from the WebUI to skip module loading (and optionally revert mounts) for selected user apps.
+* **App exclusion** (`exclude_apps`, `exclude_unmount`): managed from the WebUI to skip module loading and enter CleanNs mount isolation for selected user apps (including shared-UID grouping and isolated-process UID tracking). Changes take effect on the app's next launch.
 
 ## Requirements
 
@@ -106,18 +106,22 @@ Modern systemless root solutions operate by creating overlay filesystems using [
 | **Granted Root Privileges** | Root solution mounts + module mounts | Trusted apps that require root access (e.g., advanced file managers). |
 | **On DenyList** | Clean, unmodified mount namespace | Apps that perform root detection. Root and module mounts are hidden. |
 
-NyaZygisk uses two strategies to provide a clean mount namespace:
+Since `v2.7.0`, NyaZygisk uses **CleanNs-only mount isolation**:
 
-1. **Direct Zygote unmounting (primary):**
-   NyaZygisk unmounts root-related traces from the Zygote process itself, so the environment is clean *before* the app process is specialized. This only runs after a safety check: if a module provides critical system resources (e.g., an overlay in `/product` or font overlays), the unmount is aborted to avoid crashing Zygote.
-
-2. **Namespace switching (fallback):**
-   If the direct unmount is aborted, or any trace fails to unmount, the forked app process is switched into a cached, clean mount namespace with `setns`.
+* NyaZygisk never calls `umount()` or `umount2()` inside the Zygote process itself, preventing `/product` resource overlay or font crashes and avoiding mutations to Zygote's mount table.
+* A persistent, auto-respawning `nsdaemon` maintains a clean reference mount namespace. When an app on the DenyList or excluded via the WebUI (`exclude_unmount=1`) specializes, the child process switches into that clean namespace via `setns()` (skipping only if an `app_zygote` holds conflicting open file descriptors).
+* On Android 17+ devices where `/system/bin/zygote_next` is present, KernelSU's `kernel_umount` is preserved as a fallback for native isolated services that bypass `app_process`.
 
 ### Configuration
 
-* **APatch / KernelSU:** enable **`Umount modules`** for the target app.
-* **Magisk:** use the **`Configure DenyList`** menu.
+> [!TIP]
+> **KernelSU / SukiSU users:** disable **"Unmount modules by default"** (預設解除掛載 / 默认卸载模块) in KernelSU / SukiSU Manager, and instead manage per-app exclusion and unmounting in **NyaZygisk WebUI (`App exclusion` + `Unmount for excluded apps`)**.
+>
+> Leaving global default unmount enabled marks every non-root app as `uid_should_umount` (`PROCESS_ON_DENYLIST`), forcing blanket CleanNs unmounting across all regular apps. This reduces per-app control and can interfere with module overlays or DenyList-aware modules. Disabling it and choosing target apps in the NyaZygisk WebUI keeps ordinary apps working normally while hiding both Zygisk modules and module mounts in one place.
+
+* **KernelSU / SukiSU:** disable **"Unmount modules by default"** in the manager and use NyaZygisk WebUI (`App exclusion` + `Unmount for excluded apps`).
+* **APatch / FolkPatch:** use NyaZygisk WebUI (`App exclusion` + `Unmount for excluded apps`), or toggle **`Umount modules`** for the target app.
+* **Magisk:** use the **`Configure DenyList`** menu (or NyaZygisk WebUI).
 
 > [!IMPORTANT]
 > Magisk's **`Enforce DenyList`** option enables Magisk's *own* DenyList, which is separate from NyaZygisk, does not guarantee hiding all mount traces, and may conflict with NyaZygisk. Keep it disabled.
@@ -153,7 +157,7 @@ The module zips are written to `module/build/outputs/release/`.
 * [rv64hook](https://github.com/eirv/riscv64-inline-hook): inline hooking engine for RISC-V 64
 * [YukiPLT](https://github.com/Rouyashiki/YukiPLT): default in-place PLT/GOT hooking library for ZN modules
 * [ByteHook](https://github.com/bytedance/bhook): optional PLT hooking library for ZN modules
-* [LSPlt](https://github.com/LSPosed/LSPlt): PLT hooking library for Android
+* [HSSkyBoy/LSPlt](https://github.com/HSSkyBoy/LSPlt): hardened fork of [LSPosed/LSPlt](https://github.com/LSPosed/LSPlt), optional PLT hooking library for Android
 * [xz-embedded](https://github.com/tukaani-project/xz-embedded): `.gnu_debugdata` decompression
 
 ## License
