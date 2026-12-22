@@ -74,6 +74,9 @@ struct AppContext {
     /// `Arc` of the snapshot keeps in-flight work on the set it started with, and retiring
     /// a snapshot drops its companions with it.
     modules: RwLock<Arc<Vec<Module>>>,
+    /// Serializes `ZygoteRestart` and `RefreshModules` so concurrent refreshes cannot
+    /// overwrite a newer module snapshot with an older scan.
+    refresh_lock: Mutex<()>,
     mount_manager: Arc<MountNamespaceManager>,
     zn_companions: Mutex<HashMap<PathBuf, Arc<Mutex<Option<UnixStream>>>>>,
     /// Monotonic generation bumped whenever `zn_companions` is cleared so concurrent
@@ -245,6 +248,7 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
     ));
     let context = Arc::new(AppContext {
         modules: RwLock::new(Arc::new(modules)),
+        refresh_lock: Mutex::new(()),
         mount_manager,
         zn_companions: Mutex::new(HashMap::new()),
         zn_companions_gen: AtomicU64::new(0),
@@ -358,8 +362,10 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
         DaemonSocketAction::ZygoteRestart => {
             if peer != Some(0) {
                 warn!("ZygoteRestart: rejecting request from non-root peer {:?}", peer);
+                stream.write_u8(0)?;
                 return Ok(());
             }
+            let _refresh_guard = context.refresh_lock.lock().unwrap();
             info!("Zygote restarted, dropping companions, resetting mount namespaces, and rescanning modules.");
             root_impl::take_over_umount();
             context.mount_manager.reset();
@@ -371,8 +377,11 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             }
             context.clear_zn_companions();
             context.prune_zn_brokers();
-            context.zn_states.lock().unwrap().clear();
-            write_zn_state_file(&HashMap::new());
+            {
+                let mut states = context.zn_states.lock().unwrap();
+                states.clear();
+                write_zn_state_file(&states);
+            }
             // This is the only refresh a zygote restart gets, so a module installed while
             // the system was up would otherwise wait for a full reboot. A bare stop and
             // start runs no boot script at all, and `ksud soft-reboot` -- which does replay
@@ -385,6 +394,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             if let Err(e) = context.refresh_modules() {
                 warn!("Serving the previous module snapshot: {:?}", e);
             }
+            stream.write_u8(1)?;
         }
         DaemonSocketAction::SystemServerStarted => {
             if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
@@ -401,6 +411,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 stream.write_u8(0)?;
                 return Ok(());
             }
+            let _refresh_guard = context.refresh_lock.lock().unwrap();
             let ok = match context.refresh_modules() {
                 Ok(_) => 1u8,
                 Err(e) => {
@@ -2037,11 +2048,10 @@ fn write_zn_state_file(states: &HashMap<PathBuf, (u32, u32)>) {
         })
         .collect();
     lines.sort();
-    let target = format!("{}/zn_modules_state", tmp);
-    let staging = format!("{}.tmp", target);
-    let result = fs::write(&staging, lines.join("\n") + "\n").and_then(|_| fs::rename(&staging, &target));
-    if let Err(e) = result {
-        warn!("Failed to write {}: {}", target, e);
+    let target = PathBuf::from(tmp).join("zn_modules_state");
+    let content = lines.join("\n") + "\n";
+    if let Err(e) = utils::atomic_write_secure_file(&target, content.as_bytes(), 0o600) {
+        warn!("Failed to write {}: {}", target.display(), e);
     }
 }
 

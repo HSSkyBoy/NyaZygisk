@@ -603,15 +603,30 @@ int GetModuleDir(size_t index) {
 void ZygoteRestart() {
     UniqueFd fd{Connect(1)};
     if (!fd) {
-        if (errno == ENOENT) {
+        if (errno == ENOENT || errno == ECONNREFUSED) {
             LOGD("could not notify ZygoteRestart (maybe it hasn't been created)");
         } else {
             PLOGE("notify ZygoteRestart");
         }
         return;
     }
+    SetSocketTimeout(fd.get(), 8000);
     if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::ZygoteRestart))) {
         PLOGE("request ZygoteRestart");
+        return;
+    }
+    // Wait for the daemon's synchronous 1-byte ack so trace_target() only proceeds
+    // after refresh_lock, zn_states reset, and broker pruning finish.
+    errno = 0;
+    const uint8_t ack = socket_utils::read_u8(fd.get());
+    if (ack != 1) {
+        const int err = errno;
+        if (err != 0) {
+            LOGW("ZygoteRestart ack failed/timed out (ack=%u, errno=%d: %s)",
+                 static_cast<unsigned>(ack), err, strerror(err));
+        } else {
+            LOGW("ZygoteRestart rejected or incomplete (ack=%u)", static_cast<unsigned>(ack));
+        }
     }
 }
 
