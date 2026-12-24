@@ -22,274 +22,27 @@ const ALLOWED_EXTERNAL_URLS = new Set([
   "https://github.com/HSSkyBoy/NyaZygisk",
 ]);
 
-const I18N = {
-  en: {
-    language: "Language",
-    tabs: "Tabs",
-    tab_overview: "Overview",
-    tab_apps: "Exclusion",
-    tab_settings: "Settings",
-    info: "Device & environment",
-    modules: "Active modules",
-    settings: "Settings",
-    settings_hint: "Runtime hiding, hooking engine, diagnostics, and links.",
-    section_runtime: "Runtime & hiding",
-    section_preferences: "Preferences",
-    section_diagnostics: "Diagnostics",
-    section_community: "Community & about",
-    monitor: "Monitor",
-    zygote: "Zygote",
-    daemon: "Daemon",
-    root: "Root",
-    rom: "System",
-    kernel: "Kernel",
-    sdk: "Android SDK",
-    abi: "ABI",
-    running: "Running",
-    tracing: "Tracing",
-    agent: "Bridge",
-    stopped: "Stopped",
-    exited: "Exited",
-    injected: "Injected",
-    not_injected: "Not injected",
-    crashed: "Crashed",
-    unknown: "Unknown",
-    status_ok: "All systems working",
-    status_ok_hint: "Every component is injected and running",
-    status_ok_agent_hint: "Every component is injected; init lifecycle bridge active",
-    status_warn: "Partially working",
-    status_warn_hint: "Some components are not running; modules may not load",
-    status_down: "Not working",
-    status_down_hint: "Zygisk is not active. Try rebooting the device",
-    status_unknown: "Status unknown",
-    status_unknown_hint: "The current status could not be read",
-    reload: "Reload",
-    modules_none: "No active Zygisk modules",
-    target: "Target",
-    by_author: "by",
-    reloaded: "Reloaded",
-    saved: "Saved",
-    copied: "Copied",
-    diag_copied: "Diagnostic summary copied",
-    link_copied: "Link copied",
-    copy_failed: "Copy failed",
-    open_failed: "Unable to open link; copied to clipboard",
-    load_failed: "Failed to read module status",
-    save_failed: "Failed to save setting",
-    bridge_missing: "No supported WebUI bridge detected",
-    anonymous_memory: "Anonymous memory",
-    anonymous_memory_hint: "Convert module mappings to anonymous memory after specialization (takes effect after reboot; disable if stability issues occur)",
-    custom_linker: "Custom linker",
-    experimental: "Experimental",
-    custom_linker_hint: "Load modules with the built-in ELF loader instead of the system linker (takes effect after reboot)",
-    init_agent: "Init lifecycle bridge",
-    init_agent_hint: "Monitor init exec* via socket bridge with pidfd tracking (default; disable to fall back to ptrace on next reboot)",
-    plt_engine: "PLT hook engine",
-    plt_engine_hint: "PLT/GOT hook backend for ZN modules (takes effect after reboot)",
-    copy_diag: "Diagnostics",
-    copy_diag_title: "Copy diagnostic summary",
-    copy_diag_hint: "Copy version, environment, status, settings, and active modules for issue reports",
-    telegram_channel: "Telegram Channel",
-    telegram_hint: "Releases, announcements, and community updates",
-    github_repo: "GitHub Repository",
-    github_hint: "Open-source code (GPL-3.0) and issue tracker",
-    copy_link: "Copy link",
-    app_exclude: "App exclusion",
-    app_exclude_hint: "Skip Zygisk modules for checked user apps (takes effect on next launch).",
-    exclude_unmount: "Unmount for excluded apps",
-    exclude_unmount_hint: "Hide module mounts via clean namespace. KSU / SukiSU: turn off \"Unmount by default\" and manage here.",
-    search_apps: "Search name or package",
-    clear_search: "Clear search",
-    user_apps: "User apps",
-    filter_all: "All",
-    filter_excluded: "Excluded",
-    apps_loading: "Loading apps…",
-    apps_failed: "Failed to list apps",
-    apps_none: "No user apps",
-    apps_no_match: "No matching apps",
-    pending_restart: "Restart app",
-    shared_uid: "Shares a UID with {n} other package(s); they switch together",
-    shared_uid_system: "Shares a UID with a system package and cannot be excluded",
-  },
-  "zh-Hant": {
-    language: "語言",
-    tabs: "分頁",
-    tab_overview: "總覽",
-    tab_apps: "應用排除",
-    tab_settings: "設定",
-    info: "裝置與環境",
-    modules: "已啟用模組",
-    settings: "設定",
-    settings_hint: "執行期隱蔽、Hook 引擎、診斷工具與官方連結。",
-    section_runtime: "執行期與隱蔽",
-    section_preferences: "偏好設定",
-    section_diagnostics: "診斷與除錯",
-    section_community: "社群與關於",
-    monitor: "監控",
-    zygote: "Zygote",
-    daemon: "守護程序",
-    root: "Root 方案",
-    rom: "系統",
-    kernel: "核心",
-    sdk: "Android SDK",
-    abi: "ABI",
-    running: "執行中",
-    tracing: "追蹤中",
-    agent: "橋接中",
-    stopped: "已停止",
-    exited: "已退出",
-    injected: "已注入",
-    not_injected: "未注入",
-    crashed: "已崩潰",
-    unknown: "未知",
-    status_ok: "運作正常",
-    status_ok_hint: "所有元件已注入並在執行",
-    status_ok_agent_hint: "所有元件已注入，Init 生命週期橋接運作中",
-    status_warn: "部分異常",
-    status_warn_hint: "有元件未在執行，模組可能無法載入",
-    status_down: "未運作",
-    status_down_hint: "Zygisk 未啟用，請嘗試重新開機",
-    status_unknown: "狀態未知",
-    status_unknown_hint: "無法讀取目前狀態",
-    reload: "重新整理",
-    modules_none: "沒有已啟用的 Zygisk 模組",
-    target: "目標",
-    by_author: "作者",
-    reloaded: "已重新整理",
-    saved: "已儲存",
-    copied: "已複製",
-    diag_copied: "已複製診斷摘要",
-    link_copied: "已複製連結",
-    copy_failed: "複製失敗",
-    open_failed: "無法開啟連結，已複製到剪貼簿",
-    load_failed: "讀取模組狀態失敗",
-    save_failed: "儲存設定失敗",
-    bridge_missing: "找不到支援的 WebUI 橋接介面",
-    anonymous_memory: "匿名記憶體",
-    anonymous_memory_hint: "特化後將模組映射轉為匿名記憶體（重開機後生效；若遇穩定性問題請先關閉）",
-    custom_linker: "自訂鏈接器",
-    experimental: "實驗性",
-    custom_linker_hint: "改以內建 ELF 載入器載入模組，不經過系統連結器（重開機後生效）",
-    init_agent: "Init 生命週期橋接",
-    init_agent_hint: "透過 Socket 橋接監控 init 的 exec* 並以 pidfd 追蹤退出（預設開啟；關閉後下次重開機回退至 ptrace）",
-    plt_engine: "PLT Hook 引擎",
-    plt_engine_hint: "ZN 模組使用的 PLT/GOT Hook 後端（重開機後生效）",
-    copy_diag: "複製診斷",
-    copy_diag_title: "複製診斷摘要",
-    copy_diag_hint: "一鍵複製版本、環境、狀態、設定與已啟用模組，方便回報問題",
-    telegram_channel: "Telegram 頻道",
-    telegram_hint: "版本發佈、更新公告與社群交流",
-    github_repo: "GitHub 倉庫",
-    github_hint: "開源程式碼（GPL-3.0）與問題追蹤",
-    copy_link: "複製連結",
-    app_exclude: "應用排除",
-    app_exclude_hint: "勾選的使用者應用不載入 Zygisk 模組（下次啟動生效）。",
-    exclude_unmount: "同時卸載模組掛載",
-    exclude_unmount_hint: "隱藏模組掛載。KSU / SukiSU 建議關閉「預設解除掛載」，改由此處管理。",
-    search_apps: "搜尋名稱或套件名",
-    clear_search: "清除搜尋",
-    user_apps: "使用者應用",
-    filter_all: "全部",
-    filter_excluded: "已排除",
-    apps_loading: "正在載入應用…",
-    apps_failed: "無法取得應用清單",
-    apps_none: "沒有使用者應用",
-    apps_no_match: "沒有符合的應用",
-    pending_restart: "需重啟應用",
-    shared_uid: "與另外 {n} 個套件共用 UID，會一起切換",
-    shared_uid_system: "與系統套件共用 UID，無法排除",
-  },
-  "zh-Hans": {
-    language: "语言",
-    tabs: "标签页",
-    tab_overview: "概览",
-    tab_apps: "应用排除",
-    tab_settings: "设置",
-    info: "设备与环境",
-    modules: "已启用模块",
-    settings: "设置",
-    settings_hint: "运行时隐蔽、Hook 引擎、诊断工具与官方链接。",
-    section_runtime: "运行时与隐蔽",
-    section_preferences: "偏好设置",
-    section_diagnostics: "诊断与调试",
-    section_community: "社区与关于",
-    monitor: "监控",
-    zygote: "Zygote",
-    daemon: "守护进程",
-    root: "Root 方案",
-    rom: "系统",
-    kernel: "内核",
-    sdk: "Android SDK",
-    abi: "ABI",
-    running: "运行中",
-    tracing: "追踪中",
-    agent: "桥接中",
-    stopped: "已停止",
-    exited: "已退出",
-    injected: "已注入",
-    not_injected: "未注入",
-    crashed: "已崩溃",
-    unknown: "未知",
-    status_ok: "运行正常",
-    status_ok_hint: "所有组件已注入并在运行",
-    status_ok_agent_hint: "所有组件已注入，Init 生命周期桥接运行中",
-    status_warn: "部分异常",
-    status_warn_hint: "有组件未在运行，模块可能无法加载",
-    status_down: "未运行",
-    status_down_hint: "Zygisk 未启用，请尝试重启设备",
-    status_unknown: "状态未知",
-    status_unknown_hint: "无法读取当前状态",
-    reload: "刷新",
-    modules_none: "没有已启用的 Zygisk 模块",
-    target: "目标",
-    by_author: "作者",
-    reloaded: "已刷新",
-    saved: "已保存",
-    copied: "已复制",
-    diag_copied: "已复制诊断摘要",
-    link_copied: "已复制链接",
-    copy_failed: "复制失败",
-    open_failed: "无法打开链接，已复制到剪贴板",
-    load_failed: "读取模块状态失败",
-    save_failed: "保存设置失败",
-    bridge_missing: "找不到支持的 WebUI 桥接接口",
-    anonymous_memory: "匿名内存",
-    anonymous_memory_hint: "特化后将模块映射转为匿名内存（重启后生效；若遇稳定性问题请先关闭）",
-    custom_linker: "自定义链接器",
-    experimental: "实验性",
-    custom_linker_hint: "改用内置 ELF 加载器加载模块，不经过系统链接器（重启后生效）",
-    init_agent: "Init 生命周期桥接",
-    init_agent_hint: "通过 Socket 桥接监控 init 的 exec* 并以 pidfd 追踪退出（默认开启；关闭后下次重启回退至 ptrace）",
-    plt_engine: "PLT Hook 引擎",
-    plt_engine_hint: "ZN 模块使用的 PLT/GOT Hook 后端（重启后生效）",
-    copy_diag: "复制诊断",
-    copy_diag_title: "复制诊断摘要",
-    copy_diag_hint: "一键复制版本、环境、状态、设置与已启用模块，方便反馈问题",
-    telegram_channel: "Telegram 频道",
-    telegram_hint: "版本发布、更新公告与社区交流",
-    github_repo: "GitHub 仓库",
-    github_hint: "开源代码（GPL-3.0）与问题追踪",
-    copy_link: "复制链接",
-    app_exclude: "应用排除",
-    app_exclude_hint: "勾选的用户应用不加载 Zygisk 模块（下次启动生效）。",
-    exclude_unmount: "同时卸载模块挂载",
-    exclude_unmount_hint: "隐藏模块挂载。KSU / SukiSU 建议关闭「默认卸载模块」，改由此处管理。",
-    search_apps: "搜索名称或包名",
-    clear_search: "清除搜索",
-    user_apps: "用户应用",
-    filter_all: "全部",
-    filter_excluded: "已排除",
-    apps_loading: "正在加载应用…",
-    apps_failed: "无法获取应用列表",
-    apps_none: "没有用户应用",
-    apps_no_match: "没有匹配的应用",
-    pending_restart: "需重启应用",
-    shared_uid: "与另外 {n} 个应用包共用 UID，会一起切换",
-    shared_uid_system: "与系统应用包共用 UID，无法排除",
-  },
-};
+const SUPPORTED_LOCALES = [
+  { code: "en", name: "English" },
+  { code: "zh-Hant", name: "繁體中文" },
+  { code: "zh-Hans", name: "简体中文" },
+  { code: "ja", name: "日本語" },
+  { code: "ko", name: "한국어" },
+  { code: "ru", name: "Русский" },
+  { code: "vi", name: "Tiếng Việt" },
+  { code: "id", name: "Bahasa Indonesia" },
+  { code: "es", name: "Español" },
+  { code: "fr", name: "Français" },
+  { code: "de", name: "Deutsch" },
+  { code: "tr", name: "Türkçe" },
+  { code: "uk", name: "Українська" },
+];
+const LOCALE_MAP = new Map(SUPPORTED_LOCALES.map((item) => [item.code, item]));
+const localeCache = new Map();
+const inFlightLocales = new Map();
 
-let currentLang = pickInitialLanguage();
+let langPref = pickInitialLangPref();
+let currentLang = resolveLang(langPref);
 let currentTab = "overview";
 let currentPltEngine = "yukiplt";
 let toastTimer = null;
@@ -326,17 +79,23 @@ let configWrite = Promise.resolve();
 
 const $ = (id) => document.getElementById(id);
 
-document.addEventListener("DOMContentLoaded", () => {
-  $("lang-select").addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-lang]");
-    if (button && button.dataset.lang !== currentLang) {
-      currentLang = button.dataset.lang;
-      try {
-        localStorage.setItem(LANG_STORAGE_KEY, currentLang);
-      } catch (_) {
-        // Storage may be unavailable in some WebViews; the choice then lasts this session.
-      }
-      applyTranslations();
+document.addEventListener("DOMContentLoaded", async () => {
+  $("btn-lang").addEventListener("click", openLanguagePicker);
+  $("btn-lang-close").addEventListener("click", closeLanguagePicker);
+  $("lang-modal").addEventListener("click", (event) => {
+    if (event.target && event.target.dataset && event.target.dataset.closeModal === "true") {
+      closeLanguagePicker();
+    }
+  });
+  $("lang-list").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-lang-pref]");
+    if (button) {
+      selectLanguagePref(button.dataset.langPref);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("lang-modal").hidden) {
+      closeLanguagePicker();
     }
   });
 
@@ -434,29 +193,102 @@ document.addEventListener("DOMContentLoaded", () => {
 
   setTab(currentTab);
   syncSearchClear();
+  await ensureLocaleLoaded(currentLang);
   applyTranslations();
   refresh(false);
 });
 
-function pickInitialLanguage() {
-  try {
-    const stored = localStorage.getItem(LANG_STORAGE_KEY);
-    if (stored && I18N[stored]) {
-      return stored;
+function detectSystemLanguage() {
+  const candidates =
+    Array.isArray(navigator.languages) && navigator.languages.length
+      ? navigator.languages
+      : [navigator.language || "en"];
+  for (const raw of candidates) {
+    const tag = String(raw || "").trim().toLowerCase().replace(/_/g, "-");
+    if (!tag) continue;
+    if (tag.startsWith("zh")) {
+      return /(hant|tw|hk|mo)\b/.test(tag) ? "zh-Hant" : "zh-Hans";
     }
-  } catch (_) {
-    // Fall through to the browser language.
-  }
-  const language = navigator.language || "en";
-  if (language.startsWith("zh")) {
-    return /hans|cn|sg/i.test(language) ? "zh-Hans" : "zh-Hant";
+    const base = tag.split("-")[0];
+    if (base === "in" || base === "id") return "id";
+    if (LOCALE_MAP.has(base)) return base;
   }
   return "en";
 }
 
+function pickInitialLangPref() {
+  try {
+    const stored = localStorage.getItem(LANG_STORAGE_KEY);
+    if (stored === "auto" || (stored && LOCALE_MAP.has(stored))) {
+      return stored;
+    }
+  } catch (_) {
+    // Fall through to system language.
+  }
+  return "auto";
+}
+
+function resolveLang(pref) {
+  if (pref && pref !== "auto" && LOCALE_MAP.has(pref)) {
+    return pref;
+  }
+  return detectSystemLanguage();
+}
+
+async function loadLocale(code) {
+  if (!LOCALE_MAP.has(code)) {
+    return null;
+  }
+  if (localeCache.has(code)) {
+    return localeCache.get(code);
+  }
+  if (inFlightLocales.has(code)) {
+    return inFlightLocales.get(code);
+  }
+  const promise = (async () => {
+    try {
+      const response = await fetch(`./locales/${code}.json`, { cache: "no-cache" });
+      if (!response.ok) {
+        return null;
+      }
+      const data = await response.json();
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        localeCache.set(code, data);
+        return data;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      inFlightLocales.delete(code);
+    }
+  })();
+  inFlightLocales.set(code, promise);
+  return promise;
+}
+
+async function ensureLocaleLoaded(code) {
+  const tasks = [loadLocale("en")];
+  if (code && code !== "en") {
+    tasks.push(loadLocale(code));
+  }
+  await Promise.all(tasks);
+}
+
+function hasTranslation(key) {
+  const local = localeCache.get(currentLang);
+  if (local && local[key] !== undefined) return true;
+  const fallback = localeCache.get("en");
+  return Boolean(fallback && fallback[key] !== undefined);
+}
+
 function t(key, vars) {
-  const local = I18N[currentLang] || I18N.en;
-  let text = local[key] !== undefined ? local[key] : (I18N.en[key] !== undefined ? I18N.en[key] : key);
+  const local = localeCache.get(currentLang);
+  const fallback = localeCache.get("en");
+  let text =
+    local && local[key] !== undefined
+      ? local[key]
+      : (fallback && fallback[key] !== undefined ? fallback[key] : key);
   if (vars) {
     Object.keys(vars).forEach((name) => {
       text = text.replace(`{${name}}`, vars[name]);
@@ -465,20 +297,102 @@ function t(key, vars) {
   return text;
 }
 
+function updateLangButtonSummary() {
+  const current = $("v-lang-current");
+  if (!current) return;
+  const meta = LOCALE_MAP.get(currentLang) || LOCALE_MAP.get("en");
+  const nativeName = meta ? meta.name : currentLang;
+  const autoLabel = hasTranslation("lang_auto") ? t("lang_auto") : "Follow system";
+  current.textContent = langPref === "auto" ? `${autoLabel} · ${nativeName}` : nativeName;
+}
+
+function renderLanguagePicker() {
+  const list = $("lang-list");
+  if (!list) return;
+  const sysCode = detectSystemLanguage();
+  const sysMeta = LOCALE_MAP.get(sysCode) || LOCALE_MAP.get("en");
+  const autoLabel = hasTranslation("lang_auto") ? t("lang_auto") : "Follow system";
+  const checkSvg = '<svg class="lang-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+  const autoItem = `
+    <button type="button" class="lang-option full" role="radio" data-lang-pref="auto" aria-checked="${String(langPref === "auto")}">
+      <span class="lang-option-text">
+        <span class="lang-option-name">${escapeHtml(autoLabel)}</span>
+        <span class="lang-option-meta">${escapeHtml(sysMeta ? sysMeta.name : sysCode)}</span>
+      </span>
+      ${checkSvg}
+    </button>
+  `;
+  const localeItems = SUPPORTED_LOCALES.map((item) => `
+    <button type="button" class="lang-option" role="radio" data-lang-pref="${escapeHtml(item.code)}" aria-checked="${String(langPref === item.code)}">
+      <span class="lang-option-text">
+        <span class="lang-option-name">${escapeHtml(item.name)}</span>
+        <span class="lang-option-meta mono">${escapeHtml(item.code)}</span>
+      </span>
+      ${checkSvg}
+    </button>
+  `).join("");
+  list.innerHTML = autoItem + localeItems;
+}
+
+function openLanguagePicker() {
+  renderLanguagePicker();
+  const modal = $("lang-modal");
+  modal.hidden = false;
+  const active = modal.querySelector('.lang-option[aria-checked="true"]') || $("btn-lang-close");
+  if (active && typeof active.focus === "function") {
+    active.focus();
+  }
+}
+
+function closeLanguagePicker() {
+  const modal = $("lang-modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  const trigger = $("btn-lang");
+  if (trigger && typeof trigger.focus === "function") {
+    trigger.focus();
+  }
+}
+
+async function selectLanguagePref(pref) {
+  const nextPref = pref === "auto" || LOCALE_MAP.has(pref) ? pref : "auto";
+  const nextLang = resolveLang(nextPref);
+  langPref = nextPref;
+  currentLang = nextLang;
+  try {
+    localStorage.setItem(LANG_STORAGE_KEY, langPref);
+  } catch (_) {
+    // Storage may be unavailable in some WebViews; the choice then lasts this session.
+  }
+  await ensureLocaleLoaded(currentLang);
+  applyTranslations();
+  closeLanguagePicker();
+}
+
 function applyTranslations() {
   document.documentElement.lang = currentLang;
   document.querySelectorAll("[data-i18n]").forEach((element) => {
-    element.textContent = t(element.getAttribute("data-i18n"));
+    const key = element.getAttribute("data-i18n");
+    if (hasTranslation(key)) {
+      element.textContent = t(key);
+    }
   });
   document.querySelectorAll("[data-i18n-placeholder]").forEach((element) => {
-    element.placeholder = t(element.getAttribute("data-i18n-placeholder"));
+    const key = element.getAttribute("data-i18n-placeholder");
+    if (hasTranslation(key)) {
+      element.placeholder = t(key);
+    }
   });
   document.querySelectorAll("[data-i18n-aria]").forEach((element) => {
-    element.setAttribute("aria-label", t(element.getAttribute("data-i18n-aria")));
+    const key = element.getAttribute("data-i18n-aria");
+    if (hasTranslation(key)) {
+      element.setAttribute("aria-label", t(key));
+    }
   });
-  document.querySelectorAll("#lang-select button").forEach((button) => {
-    button.setAttribute("aria-pressed", String(button.dataset.lang === currentLang));
-  });
+  updateLangButtonSummary();
+  if (!$("lang-modal").hidden) {
+    renderLanguagePicker();
+  }
   updatePltEngineButtons();
 
   renderOverview();

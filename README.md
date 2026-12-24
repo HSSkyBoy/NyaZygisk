@@ -91,13 +91,13 @@ Root solutions and modules usually overlay system files with mounts, which apps 
 
 ### Offline WebUI
 
-Everyday tasks need no terminal. The bundled WebUI works offline, has light and dark themes, and supports English, Traditional Chinese, and Simplified Chinese.
+Everyday tasks need no terminal. The bundled WebUI works offline, has light and dark themes, and supports 13 languages via modular `locales/*.json` files (follow system or choose from the language picker).
 
 | Tab | Contents |
 | :--- | :--- |
 | Overview | Monitor, Zygote, and daemon status; device, ROM, kernel, SDK, and ABI info; active modules with type, companion, and target |
 | Exclusion | App search, **All** / **Excluded** filter, shared-UID sync, **Restart app** badges, **Unmount for excluded apps** switch |
-| Settings | Hiding options, monitoring mode, PLT hook engine, language, one-tap diagnostic summary |
+| Settings | Hiding options, monitoring mode, PLT hook engine, language picker, one-tap diagnostic summary |
 
 ### Boot-completed property spoofing
 

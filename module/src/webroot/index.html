@@ -68,7 +68,13 @@
         <p class="hero-note mono" id="v-stop-reason" hidden></p>
       </section>
 
-      <section class="card" aria-labelledby="h-env">
+      <section class="card card-cat-ears" aria-labelledby="h-env">
+        <svg class="cat-ears" viewBox="0 0 56 16" aria-hidden="true">
+          <path class="ear-fill" d="M2 16 L7.5 3.5 C8.4 1.6 10.9 1.6 12.1 3.3 L18.5 12.5 H37.5 L43.9 3.3 C45.1 1.6 47.6 1.6 48.5 3.5 L54 16 Z"/>
+          <path class="ear-stroke" d="M2 15.2 L7.5 3.5 C8.4 1.6 10.9 1.6 12.1 3.3 L18.5 12.5 H37.5 L43.9 3.3 C45.1 1.6 47.6 1.6 48.5 3.5 L54 15.2"/>
+          <path class="ear-inner" d="M7.6 13.5 L9.8 7.4 C10.2 6.5 11.4 6.5 12 7.3 L15 12.2 Z"/>
+          <path class="ear-inner" d="M48.4 13.5 L46.2 7.4 C45.8 6.5 44.6 6.5 44 7.3 L41 12.2 Z"/>
+        </svg>
         <div class="card-head">
           <h2 class="card-title" id="h-env" data-i18n="info">Device &amp; environment</h2>
           <button id="btn-copy-diag" class="chip-button" type="button">
@@ -205,14 +211,16 @@
         <div class="card-section-head">
           <h3 class="card-title" id="h-prefs" data-i18n="section_preferences">Preferences</h3>
         </div>
-        <div class="row setting-row">
-          <span class="strong" id="lang-label" data-i18n="language">Language</span>
-          <div class="segmented" id="lang-select" role="group" aria-labelledby="lang-label">
-            <button type="button" data-lang="en">EN</button>
-            <button type="button" data-lang="zh-Hant">繁中</button>
-            <button type="button" data-lang="zh-Hans">简中</button>
-          </div>
-        </div>
+        <button id="btn-lang" class="row action-row" type="button" aria-haspopup="dialog" aria-controls="lang-modal">
+          <span class="row-icon icon-lang" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>
+          </span>
+          <span class="row-text">
+            <span class="strong" id="lang-label" data-i18n="language">Language</span>
+            <span class="hint" id="v-lang-current">Follow system</span>
+          </span>
+          <svg class="row-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+        </button>
       </section>
 
       <section class="card flush" aria-labelledby="h-diag">
@@ -302,6 +310,27 @@
       </button>
     </div>
   </nav>
+
+  <div id="lang-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="lang-modal-title" hidden>
+    <div class="modal-backdrop" data-close-modal="true"></div>
+    <div class="modal-card">
+      <svg class="cat-ears" viewBox="0 0 56 16" aria-hidden="true">
+        <path class="ear-fill" d="M2 16 L7.5 3.5 C8.4 1.6 10.9 1.6 12.1 3.3 L18.5 12.5 H37.5 L43.9 3.3 C45.1 1.6 47.6 1.6 48.5 3.5 L54 16 Z"/>
+        <path class="ear-stroke" d="M2 15.2 L7.5 3.5 C8.4 1.6 10.9 1.6 12.1 3.3 L18.5 12.5 H37.5 L43.9 3.3 C45.1 1.6 47.6 1.6 48.5 3.5 L54 15.2"/>
+        <path class="ear-inner" d="M7.6 13.5 L9.8 7.4 C10.2 6.5 11.4 6.5 12 7.3 L15 12.2 Z"/>
+        <path class="ear-inner" d="M48.4 13.5 L46.2 7.4 C45.8 6.5 44.6 6.5 44 7.3 L41 12.2 Z"/>
+      </svg>
+      <div class="modal-head">
+        <h3 class="modal-title" id="lang-modal-title" data-i18n="lang_choose">Choose language</h3>
+        <button id="btn-lang-close" class="modal-close" type="button" data-i18n-aria="close" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="lang-list" class="lang-grid" role="radiogroup" aria-labelledby="lang-modal-title"></div>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 

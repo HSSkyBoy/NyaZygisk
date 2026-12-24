@@ -150,6 +150,49 @@ jobs:
           for f in module/src/webroot/*.js; do
             node --check "$f"
           done
+          python3 -B - << 'EOF'
+          from pathlib import Path
+          import json
+          import re
+          import sys
+
+          loc_dir = Path("module/src/webroot/locales")
+          en_path = loc_dir / "en.json"
+          if not en_path.is_file():
+              print("Missing module/src/webroot/locales/en.json", file=sys.stderr)
+              sys.exit(1)
+          en_data = json.loads(en_path.read_text(encoding="utf-8"))
+          en_keys = set(en_data.keys())
+          files = sorted(loc_dir.glob("*.json"))
+          if not files:
+              print("No locale JSON files found", file=sys.stderr)
+              sys.exit(1)
+          for p in files:
+              data = json.loads(p.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  print(f"{p}: root must be an object", file=sys.stderr)
+                  sys.exit(1)
+              keys = set(data.keys())
+              missing = sorted(en_keys - keys)
+              extra = sorted(keys - en_keys)
+              if missing or extra:
+                  print(f"{p}: key mismatch missing={missing} extra={extra}", file=sys.stderr)
+                  sys.exit(1)
+              for k, v in data.items():
+                  if not isinstance(v, str) or not v.strip():
+                      print(f"{p}: key {k!r} must be a non-empty string", file=sys.stderr)
+                      sys.exit(1)
+              if "{n}" not in data.get("shared_uid", ""):
+                  print(f"{p}: shared_uid must contain '{{n}}'", file=sys.stderr)
+                  sys.exit(1)
+          html = Path("module/src/webroot/index.html").read_text(encoding="utf-8")
+          refs = set(re.findall(r'data-i18n(?:-(?:placeholder|aria))?="([^"]+)"', html))
+          missing_html = sorted(refs - en_keys)
+          if missing_html:
+              print(f"index.html references missing i18n keys: {missing_html}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {len(files)} WebUI locale JSON files ({len(en_keys)} keys, {len(refs)} HTML refs).")
+          EOF
           if grep -nE '[;*]' module/src/sepolicy.rule; then
             echo "::error::module/src/sepolicy.rule must not contain ';' or '*'"
             exit 1
