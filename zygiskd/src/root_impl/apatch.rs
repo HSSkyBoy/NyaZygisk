@@ -12,6 +12,7 @@
 use crate::constants::MIN_APATCH_VERSION;
 use log::{debug, warn};
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
@@ -27,6 +28,7 @@ const APD_FALLBACK_BIN: &str = "/data/adb/apd";
 const PER_USER_RANGE: u32 = 100_000;
 
 /// Represents the detected version status of APatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Version {
     Supported,
     TooOld,
@@ -77,14 +79,31 @@ fn query_apd_version(bin: &str) -> Option<i32> {
     version_str.split_whitespace().nth(1)?.parse::<i32>().ok()
 }
 
-/// Detects if APatch is installed and if its version is supported.
-pub fn detect_version() -> Option<Version> {
-    let version = query_apd_version("apd").or_else(|| query_apd_version(APD_FALLBACK_BIN))?;
+fn has_apatch_env() -> bool {
+    env::var_os("APATCH").is_some_and(|v| !v.is_empty())
+}
+
+fn detect_version_with<F>(apatch_env_active: bool, mut query: F) -> Option<Version>
+where
+    F: FnMut(&str) -> Option<i32>,
+{
+    let version = query("apd").or_else(|| {
+        if apatch_env_active {
+            query(APD_FALLBACK_BIN)
+        } else {
+            None
+        }
+    })?;
     if version >= MIN_APATCH_VERSION {
         Some(Version::Supported)
     } else {
         Some(Version::TooOld)
     }
+}
+
+/// Detects if APatch is installed and if its version is supported.
+pub fn detect_version() -> Option<Version> {
+    detect_version_with(has_apatch_env(), query_apd_version)
 }
 
 /// Parses APatch `package_config` CSV (`pkg,exclude,allow,uid,to_uid,sctx`).
@@ -249,5 +268,43 @@ com.example.neg_uid,0,1,-5,0,u:r:magisk:s0
         let parsed = parse_package_config(sample);
         assert_eq!(parsed.granted_uids, HashSet::from([10100, 10102]));
         assert_eq!(parsed.excluded_uids, HashSet::from([10101, 10102]));
+    }
+
+    #[test]
+    fn skips_hardcoded_apd_fallback_without_apatch_env() {
+        let mut queried = Vec::new();
+        let res = detect_version_with(false, |bin| {
+            queried.push(bin.to_string());
+            (bin == APD_FALLBACK_BIN).then_some(MIN_APATCH_VERSION)
+        });
+        assert_eq!(res, None);
+        assert_eq!(queried, vec!["apd"]);
+    }
+
+    #[test]
+    fn uses_hardcoded_apd_fallback_when_apatch_env_is_set() {
+        let mut queried = Vec::new();
+        let supported = detect_version_with(true, |bin| {
+            queried.push(bin.to_string());
+            (bin == APD_FALLBACK_BIN).then_some(MIN_APATCH_VERSION)
+        });
+        assert_eq!(supported, Some(Version::Supported));
+        assert_eq!(queried, vec!["apd", APD_FALLBACK_BIN]);
+
+        let too_old = detect_version_with(true, |bin| {
+            (bin == APD_FALLBACK_BIN).then_some(MIN_APATCH_VERSION - 1)
+        });
+        assert_eq!(too_old, Some(Version::TooOld));
+    }
+
+    #[test]
+    fn prefers_path_apd_without_probing_fallback() {
+        let mut queried = Vec::new();
+        let res = detect_version_with(true, |bin| {
+            queried.push(bin.to_string());
+            (bin == "apd").then_some(MIN_APATCH_VERSION)
+        });
+        assert_eq!(res, Some(Version::Supported));
+        assert_eq!(queried, vec!["apd"]);
     }
 }

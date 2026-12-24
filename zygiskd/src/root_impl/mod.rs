@@ -39,14 +39,19 @@ fn detect_root() -> RootImpl {
     let ksu_version = kernelsu::detect_version();
     let magisk_version = magisk::detect_version();
 
-    let detections = [
-        apatch_version.is_some(),
-        ksu_version.is_some(),
-        magisk_version.is_some(),
-    ];
-    let detection_count = detections.iter().filter(|&&x| x).count();
+    let mut found = Vec::new();
+    if apatch_version.is_some() {
+        found.push("APatch");
+    }
+    if ksu_version.is_some() {
+        found.push("KernelSU");
+    }
+    if magisk_version.is_some() {
+        found.push("Magisk");
+    }
 
-    if detection_count > 1 {
+    if found.len() > 1 {
+        log::warn!("Multiple root implementations detected: {}", found.join(", "));
         return RootImpl::Multiple;
     }
 
