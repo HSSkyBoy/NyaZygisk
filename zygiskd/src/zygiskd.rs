@@ -964,7 +964,7 @@ fn create_unlinked_backing_files(
         };
         let _unlink = UnlinkOnDrop(path.clone());
         rw_file.set_permissions(fs::Permissions::from_mode(0o644))?;
-        set_system_file_xattr(&path);
+        set_system_lib_file_xattr(&path);
         populate(&mut rw_file)?;
         rw_file.flush()?;
         let ro_file = fs::File::open(&path).with_context(|| {
@@ -1950,26 +1950,48 @@ fn is_elf_matching_arch(path: &Path) -> bool {
     e_machine == expected_machine
 }
 
-fn set_system_file_xattr(path: &Path) {
+fn try_set_selinux_xattr(path: &Path, ctx: &[u8]) -> std::io::Result<()> {
     let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return;
+        return Ok(());
     };
-    const CTX: &[u8] = b"u:object_r:system_file:s0\0";
     let rc = unsafe {
         libc::lsetxattr(
             c_path.as_ptr(),
             c"security.selinux".as_ptr(),
-            CTX.as_ptr() as *const libc::c_void,
-            CTX.len(),
+            ctx.as_ptr() as *const libc::c_void,
+            ctx.len(),
             0,
         )
     };
     if rc != 0 {
         let err = Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ENOTSUP)
-            && err.raw_os_error() != Some(libc::EOPNOTSUPP)
-        {
-            warn!("lsetxattr {} failed: {}", path.display(), err);
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn set_system_file_xattr(path: &Path) {
+    const CTX: &[u8] = b"u:object_r:system_file:s0\0";
+    if let Err(err) = try_set_selinux_xattr(path, CTX) {
+        warn!("lsetxattr {} failed: {}", path.display(), err);
+    }
+}
+
+fn set_system_lib_file_xattr(path: &Path) {
+    const CTX: &[u8] = b"u:object_r:system_lib_file:s0\0";
+    if let Err(err) = try_set_selinux_xattr(path, CTX) {
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            // Pre-Android 10 policies may not define `system_lib_file`.
+            set_system_file_xattr(path);
+        } else {
+            warn!(
+                "lsetxattr {} -> system_lib_file failed: {}",
+                path.display(),
+                err
+            );
         }
     }
 }
@@ -2012,13 +2034,13 @@ fn create_staged_library_fd_in(dir: &Path, so_path: &Path) -> Result<OwnedFd> {
         if let Ok(c_staging) = CString::new(staging.to_string_lossy().as_bytes()) {
             unsafe { libc::chmod(c_staging.as_ptr(), 0o644) };
         }
-        set_system_file_xattr(&staging);
+        set_system_lib_file_xattr(&staging);
         // Open before rename so concurrent staging for the same module cannot
         // swap or unlink the inode out from under our handle.
         let file = fs::File::open(&staging)?;
         fs::rename(&staging, &dst)?;
         // Re-apply context after rename for filesystems that evaluate parent rules on link/rename.
-        set_system_file_xattr(&dst);
+        set_system_lib_file_xattr(&dst);
         Ok(OwnedFd::from(file))
     })();
 

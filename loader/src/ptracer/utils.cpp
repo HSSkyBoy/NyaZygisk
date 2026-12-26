@@ -932,6 +932,19 @@ static void *find_func_addr_from_loaded_module(const std::vector<MapInfo> &local
     return reinterpret_cast<void *>(remote_addr);
 }
 
+void *find_linker_func_addr(int pid, const std::vector<MapInfo> &remote_info,
+                            std::string_view func) {
+#if defined(__LP64__)
+    constexpr std::string_view kLinkerName = "linker64";
+#else
+    constexpr std::string_view kLinkerName = "linker";
+#endif
+    if (const auto *remote_linker = find_module_map(remote_info, kLinkerName)) {
+        return resolve_remote_module_symbol(pid, *remote_linker, func);
+    }
+    return nullptr;
+}
+
 void *find_func_addr(int pid, const std::vector<MapInfo> &local_info,
                      const std::vector<MapInfo> &remote_info, std::string_view module,
                      std::string_view func) {
@@ -958,16 +971,10 @@ void *find_func_addr(int pid, const std::vector<MapInfo> &local_info,
             linker_symbol = "__dl_android_dlopen_ext";
         }
         if (linker_symbol != nullptr) {
-#if defined(__LP64__)
-            constexpr std::string_view kLinkerName = "linker64";
-#else
-            constexpr std::string_view kLinkerName = "linker";
-#endif
-            if (const auto *remote_linker = find_module_map(remote_info, kLinkerName)) {
-                LOGV("falling back to remote linker (%s) symbol %s for libdl.so!%.*s",
-                     remote_linker->path.c_str(), linker_symbol,
+            if (auto *addr = find_linker_func_addr(pid, remote_info, linker_symbol)) {
+                LOGV("falling back to remote linker symbol %s for libdl.so!%.*s", linker_symbol,
                      static_cast<int>(func.size()), func.data());
-                return resolve_remote_module_symbol(pid, *remote_linker, linker_symbol);
+                return addr;
             }
         }
     }

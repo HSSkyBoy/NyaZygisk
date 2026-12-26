@@ -35,8 +35,10 @@ use std::time::Duration;
 const AID_ROOT: libc::uid_t = 0;
 const GID_ROOT: libc::gid_t = 0;
 const GID_SYSTEM: libc::gid_t = 1000;
-/// SELinux label of the work directory and its libraries.
+/// SELinux label of the work directory and its private files.
 const SYSTEM_FILE_CONTEXT: &[u8] = b"u:object_r:system_file:s0\0";
+/// SELinux label for shared libraries loaded across domains (including Treble vendor HALs).
+const SYSTEM_LIB_FILE_CONTEXT: &[u8] = b"u:object_r:system_lib_file:s0\0";
 
 fn caller_fans_out() -> bool {
     env::var_os("KSU").is_some_and(|v| !v.is_empty())
@@ -94,28 +96,51 @@ fn should_stand_down() -> bool {
         && on_path("magisk")
 }
 
-fn set_selinux_context(path: &Path) {
+fn try_set_selinux_context(path: &Path, ctx: &[u8]) -> Result<(), io::Error> {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return;
+        return Ok(());
     };
     let Ok(attr_name) = CString::new("security.selinux") else {
-        return;
+        return Ok(());
     };
-    // SAFETY: `c_path`, `attr_name`, and `SYSTEM_FILE_CONTEXT` (NUL-terminated) are valid buffers.
+    // SAFETY: `c_path`, `attr_name`, and `ctx` (NUL-terminated) are valid buffers.
     let rc = unsafe {
         libc::lsetxattr(
             c_path.as_ptr(),
             attr_name.as_ptr(),
-            SYSTEM_FILE_CONTEXT.as_ptr().cast::<libc::c_void>(),
-            SYSTEM_FILE_CONTEXT.len(),
+            ctx.as_ptr().cast::<libc::c_void>(),
+            ctx.len(),
             0,
         )
     };
     if rc == -1 {
         let err = io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn set_selinux_context(path: &Path) {
+    if let Err(err) = try_set_selinux_context(path, SYSTEM_FILE_CONTEXT) {
+        log::warn!(
+            "stage: lsetxattr {} -> system_file failed: {}",
+            path.display(),
+            err
+        );
+    }
+}
+
+fn set_lib_selinux_context(path: &Path) {
+    if let Err(err) = try_set_selinux_context(path, SYSTEM_LIB_FILE_CONTEXT) {
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            // Pre-Android 10 policies may not define `system_lib_file`.
+            set_selinux_context(path);
+        } else {
             log::warn!(
-                "stage: lsetxattr {} -> system_file failed: {}",
+                "stage: lsetxattr {} -> system_lib_file failed: {}",
                 path.display(),
                 err
             );
@@ -189,8 +214,10 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
     tmp_os.push(".new");
     let tmp = PathBuf::from(tmp_os);
 
-    // During late load, system_server opens libzygisk.so with its own credentials.
-    let (mode, gid) = if dst.ends_with("libzygisk.so") {
+    // During late load, system_server opens libzygisk.so with its own credentials,
+    // and Treble vendor HALs receive it as an FD requiring `system_lib_file`.
+    let is_zygisk_lib = dst.ends_with("libzygisk.so");
+    let (mode, gid) = if is_zygisk_lib {
         (0o640, GID_SYSTEM)
     } else {
         (0o600, GID_ROOT)
@@ -198,7 +225,11 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
     if !copy_file_mode(src, &tmp, mode) {
         return false;
     }
-    set_selinux_context(&tmp);
+    if is_zygisk_lib {
+        set_lib_selinux_context(&tmp);
+    } else {
+        set_selinux_context(&tmp);
+    }
     chown_path(&tmp, AID_ROOT, gid);
     if let Err(e) = fs::rename(&tmp, dst) {
         log::error!(
@@ -209,6 +240,10 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
         );
         let _ = fs::remove_file(&tmp);
         return false;
+    }
+    if is_zygisk_lib {
+        // Re-apply context after rename for filesystems evaluating parent rules on rename.
+        set_lib_selinux_context(dst);
     }
     true
 }
@@ -942,5 +977,30 @@ mod tests {
         assert_eq!(read_monitor_lock_identity(&dir), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_lib_sets_expected_modes() {
+        let base = env::temp_dir().join(format!("nyazygisk_install_lib_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst/lib64");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let src_zygisk = src_dir.join("libzygisk.so");
+        let dst_zygisk = dst_dir.join("libzygisk.so");
+        fs::write(&src_zygisk, b"zygisk").unwrap();
+        assert!(install_lib(&src_zygisk, &dst_zygisk));
+        let zygisk_mode = fs::metadata(&dst_zygisk).unwrap().permissions().mode() & 0o777;
+        assert_eq!(zygisk_mode, 0o640);
+
+        let src_bridge = src_dir.join(BRIDGE_LIB_NAME);
+        let dst_bridge = dst_dir.join(BRIDGE_LIB_NAME);
+        fs::write(&src_bridge, b"bridge").unwrap();
+        assert!(install_lib(&src_bridge, &dst_bridge));
+        let bridge_mode = fs::metadata(&dst_bridge).unwrap().permissions().mode() & 0o777;
+        assert_eq!(bridge_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

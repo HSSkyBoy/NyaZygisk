@@ -232,6 +232,66 @@ bool create_socketpair_in_ctx(int domain, int type, int sv[2], const std::string
     return false;
 }
 
+#ifndef ANDROID_DLEXT_USE_NAMESPACE
+#define ANDROID_DLEXT_USE_NAMESPACE 0x200
+#endif
+constexpr uint64_t kAndroidNamespaceTypeShared = 0x2;
+
+// Builds the argument vector for bionic's:
+//   android_namespace_t *__loader_android_create_namespace(
+//       const char *name,
+//       const char *ld_library_path,
+//       const char *default_library_path,
+//       uint64_t type,
+//       const char *permitted_when_isolated_path,
+//       android_namespace_t *parent_namespace,
+//       const void *caller_addr);
+std::vector<long> build_create_namespace_args(uintptr_t remote_name, uint64_t ns_type,
+                                              uintptr_t caller_addr) {
+#if defined(__aarch64__) || defined(__x86_64__) || (defined(__riscv) && __riscv_xlen == 64)
+    return {
+        static_cast<long>(remote_name),
+        0,
+        0,
+        static_cast<long>(ns_type),
+        0,
+        0,
+        static_cast<long>(caller_addr),
+    };
+#elif defined(__arm__)
+    // 32-bit AAPCS aligns the 64-bit `type` parameter on an 8-byte boundary (skipping r3).
+    const auto lo = static_cast<long>(static_cast<uint32_t>(ns_type & 0xffffffffu));
+    const auto hi = static_cast<long>(static_cast<uint32_t>(ns_type >> 32));
+    return {
+        static_cast<long>(remote_name),
+        0,
+        0,
+        0,
+        lo,
+        hi,
+        0,
+        0,
+        static_cast<long>(caller_addr),
+    };
+#elif defined(__i386__)
+    // 32-bit System V passes all arguments on the stack with 4-byte alignment.
+    const auto lo = static_cast<long>(static_cast<uint32_t>(ns_type & 0xffffffffu));
+    const auto hi = static_cast<long>(static_cast<uint32_t>(ns_type >> 32));
+    return {
+        static_cast<long>(remote_name),
+        0,
+        0,
+        lo,
+        hi,
+        0,
+        0,
+        static_cast<long>(caller_addr),
+    };
+#else
+#error "Unsupported architecture for __loader_android_create_namespace"
+#endif
+}
+
 class ScopedThreadQuiesce {
 public:
     explicit ScopedThreadQuiesce(pid_t leader) : leader_(leader) {
@@ -739,6 +799,61 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         if (!dlopen_ext_ok) {
             LOGE("ZN_OTHER: android_dlopen_ext did not return cleanly in pid %d", pid);
             return false;
+        }
+        if (remote_handle == 0) {
+            // Isolated Treble/APEX namespaces (e.g. [vendor] default) reject FD-backed loads
+            // whose realpath lives under /data. Retry in a non-isolated SHARED clone of somain's
+            // default namespace so DT_NEEDED lookup and vendor links stay intact, and subsequent
+            // DlopenMem calls from libzygisk.so inherit the same namespace.
+            if (auto create_ns_fn =
+                    find_linker_func_addr(pid, map, "__loader_android_create_namespace")) {
+                auto remote_ns_name = stack_cleaner.push(regs, "default");
+                if (remote_ns_name != 0) {
+                    auto ns_args = build_create_namespace_args(
+                        remote_ns_name, kAndroidNamespaceTypeShared,
+                        reinterpret_cast<uintptr_t>(dlopen_return_addr));
+                    bool create_ns_ok = false;
+                    auto remote_ns =
+                        remote_call(pid, regs, reinterpret_cast<uintptr_t>(create_ns_fn), ret_addr,
+                                    ns_args, &create_ns_ok);
+                    if (!create_ns_ok) {
+                        LOGE("ZN_OTHER: __loader_android_create_namespace did not return cleanly "
+                             "in pid %d",
+                             pid);
+                        return false;
+                    }
+                    if (remote_ns != 0) {
+                        LOGI("ZN_OTHER: retrying android_dlopen_ext in shared non-isolated "
+                             "namespace 0x%" PRIxPTR " for pid %d",
+                             remote_ns, pid);
+                        android_dlextinfo ns_dlext{};
+                        ns_dlext.flags = ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_USE_NAMESPACE;
+                        ns_dlext.library_fd = remote_lib_fd.get();
+                        ns_dlext.library_namespace =
+                            reinterpret_cast<android_namespace_t *>(remote_ns);
+                        auto remote_ns_dlext =
+                            stack_cleaner.push_raw(regs, &ns_dlext, sizeof(ns_dlext));
+                        if (!remote_ns_dlext) return false;
+                        std::vector<long> retry_args{static_cast<long>(remote_lib_name), RTLD_NOW,
+                                                     static_cast<long>(remote_ns_dlext)};
+                        bool retry_ok = false;
+                        remote_handle = remote_call(
+                            pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
+                            reinterpret_cast<uintptr_t>(dlopen_return_addr), retry_args, &retry_ok);
+                        if (!retry_ok) {
+                            LOGE("ZN_OTHER: retry android_dlopen_ext did not return cleanly in pid "
+                                 "%d",
+                                 pid);
+                            return false;
+                        }
+                    } else {
+                        LOGW("ZN_OTHER: __loader_android_create_namespace returned null in pid %d",
+                             pid);
+                    }
+                }
+            } else {
+                LOGW("ZN_OTHER: __loader_android_create_namespace not found for pid %d", pid);
+            }
         }
         remote_lib_fd.reset();
         if (remote_handle == 0) {

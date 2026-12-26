@@ -167,9 +167,9 @@ pub enum DaemonSocketAction {
     /// without connecting to `cp64.sock`.
     RegisterZnCompanionBroker,
     /// Same target plan as `GetZnPlan`, but backed by regular files labeled
-    /// `u:object_r:system_file:s0` under `<TMP_PATH>/zn_libs` (passed to the target
-    /// as an open fd, never by path) for non-zygote services whose SELinux domain
-    /// forbids `su:memfd_file`.
+    /// `u:object_r:system_lib_file:s0` (with `u:object_r:system_file:s0` fallback) under
+    /// `<TMP_PATH>/zn_libs` (passed to the target as an open fd, never by path) for
+    /// non-zygote services whose SELinux domain forbids `su:memfd_file`.
     GetZnFilePlan,
     /// Acquires an exclusive cross-zygote `flock` on `<TMP_PATH>/.ul` held for the
     /// lifetime of the connection. Must stay last to match `SocketAction` in `daemon.hpp`.

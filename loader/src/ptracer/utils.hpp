@@ -76,6 +76,9 @@ std::string get_addr_mem_region(std::vector<MapInfo> &info, uintptr_t addr);
 
 void *find_module_base(const std::vector<MapInfo> &info, std::string_view suffix);
 
+void *find_linker_func_addr(int pid, const std::vector<MapInfo> &remote_info,
+                            std::string_view func);
+
 void *find_func_addr(int pid, const std::vector<MapInfo> &local_info,
                      const std::vector<MapInfo> &remote_info, std::string_view module,
                      std::string_view func);
