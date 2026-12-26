@@ -30,7 +30,7 @@ pub const MAX_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MAX_KS
 /// The minimum compatible version of Magisk.
 pub const MIN_MAGISK_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_MAGISK_VERSION") {
     Some(v) => v,
-    None => "26402",
+    None => "26400",
 }));
 /// The version of the NeoZygisk daemon itself.
 pub const ZKSU_VERSION: &str = match option_env!("ZKSU_VERSION") {

@@ -132,7 +132,7 @@ See the [Architecture & Implementation Comparison](https://nkbe.top/posts/zygisk
 | Kernel | Linux 3.4 to 6.12 (legacy paths for `< 3.17` without `memfd_create` and `< 5.3` without `pidfd_open`) |
 | APatch | 10762 or newer |
 | KernelSU | Kernel 20000 or newer and `ksud` 20000 or newer (v2.0+), including LKM late-load and emulated soft reboot |
-| Magisk | 26402 or newer, with built-in Zygisk disabled |
+| Magisk | 26400 or newer, with built-in Zygisk disabled |
 | OEM runtime | Xiaomi HyperOS `hyos_spawner` |
 
 > **32-bit apps**: on 64-bit devices NyaZygisk injects only the 64-bit Zygote, so 32-bit apps load no Zygisk modules. The `armeabi-v7a` build is for 32-bit-only devices.

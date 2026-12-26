@@ -132,7 +132,7 @@ flowchart TD
 | 内核 | Linux 3.4 至 6.12（`< 3.17` 无 `memfd_create` 与 `< 5.3` 无 `pidfd_open` 时走旧内核兼容路径） |
 | APatch | 10762 及以上 |
 | KernelSU | 内核 20000 及以上，且 `ksud` 20000 及以上（v2.0+）；支持 LKM late-load 与模拟软重启 |
-| Magisk | 26402 及以上，并关闭内置 Zygisk |
+| Magisk | 26400 及以上，并关闭内置 Zygisk |
 | 厂商运行时 | 小米 HyperOS `hyos_spawner` |
 
 > **关于 32 位应用**：在 64 位设备上，NyaZygisk 只注入 64 位 Zygote，因此 32 位应用不会加载任何 Zygisk 模块。`armeabi-v7a` 版本用于纯 32 位设备。

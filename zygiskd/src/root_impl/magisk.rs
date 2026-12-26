@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 const MAGISK_OFFICIAL_PKG: &str = "com.topjohnwu.magisk";
@@ -47,6 +47,8 @@ static MAGISK_VARIANT_PKG: OnceLock<&'static str> = OnceLock::new();
 static MAGISK_BIN: OnceLock<String> = OnceLock::new();
 /// True while `inotify` holds active watches on both `/data/adb` and `/data/system`.
 static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Cached Headless System User Mode flag (`ro.fw.mu.headless_system_user`).
+static IS_HSUM: OnceLock<bool> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct FileStamp {
@@ -61,7 +63,10 @@ struct MagiskState {
     db_loaded: bool,
     db_stamp: DbStamp,
     requester_pkg: Option<String>,
-    granted_uids: HashSet<i32>,
+    /// Granted root policies: `uid -> until` (`0` = permanent, `> 0` = Unix epoch seconds).
+    granted_policies: HashMap<i32, u64>,
+    /// Magisk `settings.multiuser_mode` (`0` Owner Only, `1` Owner Managed, `2` User Independent).
+    multiuser_mode: u32,
     denylist_pkgs: HashSet<String>,
     pkg_loaded: bool,
     pkg_stamp: Option<FileStamp>,
@@ -164,11 +169,30 @@ pub fn detect_version() -> Option<Version> {
     }
 }
 
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_hsum() -> bool {
+    *IS_HSUM.get_or_init(|| {
+        let val = crate::utils::get_property("ro.fw.mu.headless_system_user").unwrap_or_default();
+        matches!(val.trim(), "1" | "true")
+    })
+}
+
+fn policy_is_active(until: u64, now_secs: u64) -> bool {
+    until == 0 || until > now_secs
+}
+
 fn parse_sqlite_snapshot(
     requester_out: &str,
     policies_out: &str,
     denylist_out: Option<&str>,
-) -> (Option<String>, HashSet<i32>, HashSet<String>) {
+    multiuser_out: Option<&str>,
+) -> (Option<String>, HashMap<i32, u64>, HashSet<String>, u32) {
     let requester_pkg = requester_out
         .lines()
         .find_map(|line| line.trim().strip_prefix("value="))
@@ -176,11 +200,31 @@ fn parse_sqlite_snapshot(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let granted_uids = policies_out
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("uid="))
-        .filter_map(|s| s.trim().parse::<i32>().ok())
-        .collect();
+    let mut granted_policies: HashMap<i32, u64> = HashMap::new();
+    for line in policies_out.lines() {
+        let mut uid = None;
+        let mut until = 0u64;
+        for part in line.trim().split('|') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("uid=") {
+                uid = v.trim().parse::<i32>().ok();
+            } else if let Some(v) = part.strip_prefix("until=") {
+                until = v.trim().parse::<u64>().unwrap_or(0);
+            }
+        }
+        if let Some(uid) = uid {
+            granted_policies
+                .entry(uid)
+                .and_modify(|cur| {
+                    if *cur == 0 || until == 0 {
+                        *cur = 0;
+                    } else if until > *cur {
+                        *cur = until;
+                    }
+                })
+                .or_insert(until);
+        }
+    }
 
     let denylist_pkgs = denylist_out
         .unwrap_or_default()
@@ -191,7 +235,14 @@ fn parse_sqlite_snapshot(
         .map(str::to_owned)
         .collect();
 
-    (requester_pkg, granted_uids, denylist_pkgs)
+    let multiuser_mode = multiuser_out
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("value="))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    (requester_pkg, granted_policies, denylist_pkgs, multiuser_mode)
 }
 
 fn parse_packages_list(text: &str) -> (HashMap<u32, Vec<String>>, HashMap<String, u32>) {
@@ -228,33 +279,43 @@ fn reload_db_unconditional(state: &mut MagiskState) -> bool {
     let stamp = current_db_stamp();
     let requester_out =
         run_magisk(&["--sqlite", "SELECT value FROM strings WHERE key=\"requester\" LIMIT 1"]);
-    let policies_out = run_magisk(&["--sqlite", "SELECT uid FROM policies WHERE policy=2"]);
+    let policies_out =
+        run_magisk(&["--sqlite", "SELECT uid, until FROM policies WHERE policy=2"]);
 
     let (Some(requester_out), Some(policies_out)) = (requester_out, policies_out) else {
         warn!("magisk: failed to query magisk.db via `magisk --sqlite`; keeping previous state");
         return false;
     };
 
-    // Keep `denylist` independent so forks without a `denylist` table still load
-    // `requester` and `policies` cleanly.
+    // Keep `denylist` and `multiuser_mode` independent so forks without those rows
+    // still load `requester` and `policies` cleanly.
     let denylist_out = run_magisk(&["--sqlite", "SELECT package_name FROM denylist"]);
-    let (requester_pkg, granted_uids, denylist_pkgs) =
-        parse_sqlite_snapshot(&requester_out, &policies_out, denylist_out.as_deref());
+    let multiuser_out =
+        run_magisk(&["--sqlite", "SELECT value FROM settings WHERE key=\"multiuser_mode\" LIMIT 1"]);
+    let (requester_pkg, granted_policies, denylist_pkgs, multiuser_mode) = parse_sqlite_snapshot(
+        &requester_out,
+        &policies_out,
+        denylist_out.as_deref(),
+        multiuser_out.as_deref(),
+    );
 
     let changed = !state.db_loaded
         || state.requester_pkg != requester_pkg
-        || state.granted_uids != granted_uids
+        || state.granted_policies != granted_policies
+        || state.multiuser_mode != multiuser_mode
         || state.denylist_pkgs != denylist_pkgs;
 
     state.requester_pkg = requester_pkg;
-    state.granted_uids = granted_uids;
+    state.granted_policies = granted_policies;
+    state.multiuser_mode = multiuser_mode;
     state.denylist_pkgs = denylist_pkgs;
     state.db_stamp = stamp;
     state.db_loaded = true;
     debug!(
-        "magisk: db loaded (requester={:?}, root_uids={}, denylist={}, changed={})",
+        "magisk: db loaded (requester={:?}, root_policies={}, multiuser_mode={}, denylist={}, changed={})",
         state.requester_pkg,
-        state.granted_uids.len(),
+        state.granted_policies.len(),
+        state.multiuser_mode,
         state.denylist_pkgs.len(),
         changed
     );
@@ -363,23 +424,18 @@ fn resolve_installed_pkg_uid(pkg: &str, state: &MagiskState) -> Option<u32> {
     state.uid_by_pkg.get(pkg).copied()
 }
 
-fn uid_is_manager_with_state(uid: i32, state: &MagiskState) -> bool {
-    let Ok(target_uid) = u32::try_from(uid) else {
-        return false;
-    };
-    let target_app_id = target_uid % PER_USER_RANGE;
-
+fn resolve_manager_uid_with_state(state: &MagiskState) -> Option<u32> {
     // 1. Prefer the `requester` package recorded in `magisk.db` when that package is still installed.
     if let Some(requester) = state.requester_pkg.as_deref() {
         if let Some(mgr_uid) = resolve_installed_pkg_uid(requester, state) {
-            return (mgr_uid % PER_USER_RANGE) == target_app_id;
+            return Some(mgr_uid);
         }
     }
 
     // 2. Check the detected variant's default package name when installed.
     if let Some(&variant_pkg) = MAGISK_VARIANT_PKG.get() {
         if let Some(mgr_uid) = resolve_installed_pkg_uid(variant_pkg, state) {
-            return (mgr_uid % PER_USER_RANGE) == target_app_id;
+            return Some(mgr_uid);
         }
     }
 
@@ -387,22 +443,117 @@ fn uid_is_manager_with_state(uid: i32, state: &MagiskState) -> bool {
     //    that omit variant keywords from `magisk -v` before `requester` is populated).
     for &pkg in ALL_KNOWN_MANAGER_PKGS {
         if let Some(mgr_uid) = resolve_installed_pkg_uid(pkg, state) {
-            if (mgr_uid % PER_USER_RANGE) == target_app_id {
-                return true;
-            }
+            return Some(mgr_uid);
         }
     }
 
     debug!("Could not determine Magisk manager UID.");
-    false
+    None
 }
 
-/// Checks if a UID has been granted root by querying the cached Magisk policy table.
+fn uid_is_manager_with_state(uid: i32, state: &MagiskState) -> bool {
+    let Ok(target_uid) = u32::try_from(uid) else {
+        return false;
+    };
+    let target_app_id = target_uid % PER_USER_RANGE;
+    resolve_manager_uid_with_state(state)
+        .is_some_and(|mgr_uid| (mgr_uid % PER_USER_RANGE) == target_app_id)
+}
+
+fn uid_granted_root_with_state(
+    uid: i32,
+    now_secs: u64,
+    is_hsum: bool,
+    owner_user_id: Option<u32>,
+    state: &MagiskState,
+) -> bool {
+    let Ok(u) = u32::try_from(uid) else {
+        return false;
+    };
+    let user_id = u / PER_USER_RANGE;
+    let app_id = u % PER_USER_RANGE;
+    let is_active = |target: i32| {
+        state
+            .granted_policies
+            .get(&target)
+            .is_some_and(|&until| policy_is_active(until, now_secs))
+    };
+
+    match state.multiuser_mode {
+        // Owner Managed: grants on the app_id or owner user apply to secondary users/profiles.
+        1 => {
+            is_active(uid)
+                || is_active(app_id as i32)
+                || owner_user_id
+                    .and_then(|o| o.checked_mul(PER_USER_RANGE)?.checked_add(app_id))
+                    .and_then(|v| i32::try_from(v).ok())
+                    .is_some_and(is_active)
+        }
+        // User Independent: exact UID match only.
+        2 => is_active(uid),
+        // Owner Only (default 0).
+        _ => {
+            if is_hsum {
+                match owner_user_id {
+                    Some(owner) => (user_id == 0 || user_id == owner) && is_active(uid),
+                    None => is_active(uid),
+                }
+            } else {
+                user_id == 0 && is_active(uid)
+            }
+        }
+    }
+}
+
+fn next_policy_expiry_ms_at(granted_policies: &HashMap<i32, u64>, now_secs: u64) -> Option<i32> {
+    let mut soonest: Option<u64> = None;
+    for &until in granted_policies.values() {
+        if until == 0 {
+            continue;
+        }
+        if until <= now_secs {
+            return Some(0);
+        }
+        let delta = until - now_secs;
+        soonest = Some(soonest.map_or(delta, |cur| cur.min(delta)));
+    }
+    soonest.map(|secs| secs.saturating_mul(1000).clamp(1, i32::MAX as u64) as i32)
+}
+
+fn prune_expired_at(granted_policies: &mut HashMap<i32, u64>, now_secs: u64) -> bool {
+    let before = granted_policies.len();
+    granted_policies.retain(|_, &mut until| policy_is_active(until, now_secs));
+    granted_policies.len() != before
+}
+
+/// Returns milliseconds until the next timed Magisk root policy expires, or `None` if none exist.
+pub fn next_policy_expiry_ms() -> Option<i32> {
+    let guard = STATE.lock().unwrap();
+    let state = guard.as_ref()?;
+    next_policy_expiry_ms_at(&state.granted_policies, now_epoch_secs())
+}
+
+/// Removes expired timed Magisk root policies from cache, returning `true` if any were dropped.
+pub fn prune_expired() -> bool {
+    let mut guard = STATE.lock().unwrap();
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    prune_expired_at(&mut state.granted_policies, now_epoch_secs())
+}
+
+/// Checks if a UID has been granted an active root policy under the current Magisk multiuser mode.
 pub fn uid_granted_root(uid: i32) -> bool {
     let mut guard = STATE.lock().unwrap();
     let state = guard.get_or_insert_with(MagiskState::default);
     ensure_fresh(state);
-    state.granted_uids.contains(&uid)
+    let hsum = is_hsum();
+    let owner_user_id = if hsum {
+        resolve_manager_uid_with_state(state).map(|u| u / PER_USER_RANGE)
+    } else {
+        Some(0)
+    };
+    uid_granted_root_with_state(uid, now_epoch_secs(), hsum, owner_user_id, state)
 }
 
 /// Checks if a UID is on the denylist using cached `packages.list` and `magisk.db` tables
@@ -438,14 +589,16 @@ mod tests {
 
     #[test]
     fn parses_sqlite_and_packages_list_without_pm() {
-        let (req, policies, deny) = parse_sqlite_snapshot(
+        let (req, policies, deny, multiuser) = parse_sqlite_snapshot(
             "value=com.repackaged.stub\n",
-            "uid=10155\nuid=2000\n",
+            "uid=10155|until=0\nuid=2000|until=500\n",
             Some("package_name=com.target.bank\npackage_name=com.peer.one\n"),
+            Some("value=1\n"),
         );
         assert_eq!(req.as_deref(), Some("com.repackaged.stub"));
-        assert!(policies.contains(&10155));
-        assert!(policies.contains(&2000));
+        assert_eq!(policies.get(&10155), Some(&0));
+        assert_eq!(policies.get(&2000), Some(&500));
+        assert_eq!(multiuser, 1);
         assert!(deny.contains("com.target.bank"));
 
         let pkg_list = "\
@@ -458,7 +611,8 @@ com.peer.one 10220 0 /data/user/0/com.peer.one default none
         let state = MagiskState {
             db_loaded: true,
             requester_pkg: req, // stale uninstalled stub -> falls back to installed official pkg
-            granted_uids: policies,
+            granted_policies: policies,
+            multiuser_mode: multiuser,
             denylist_pkgs: deny,
             pkg_loaded: true,
             pkgs_by_app_id,
@@ -489,5 +643,59 @@ com.peer.one 10220 0 /data/user/0/com.peer.one default none
                 .iter()
                 .any(|p| state.denylist_pkgs.contains(p))
         );
+    }
+
+    #[test]
+    fn enforces_policy_expiry_and_multiuser_modes() {
+        let (_, mut policies, _, _) = parse_sqlite_snapshot(
+            "",
+            "uid=10155|until=100\nuid=10155|until=250\nuid=10160|until=0\nuid=10160|until=300\nuid=1010155|until=400\nuid=2000\n",
+            None,
+            None,
+        );
+        // Duplicate UID rows: max timed until wins; permanent 0 always wins.
+        assert_eq!(policies.get(&10155), Some(&250));
+        assert_eq!(policies.get(&10160), Some(&0));
+        assert_eq!(policies.get(&2000), Some(&0));
+
+        assert_eq!(next_policy_expiry_ms_at(&policies, 200), Some(50_000));
+        assert_eq!(next_policy_expiry_ms_at(&policies, 250), Some(0));
+        assert!(!prune_expired_at(&mut policies, 249));
+        assert!(prune_expired_at(&mut policies, 250));
+        assert!(!policies.contains_key(&10155));
+        assert!(policies.contains_key(&10160));
+        assert_eq!(next_policy_expiry_ms_at(&policies, 250), Some(150_000));
+
+        let mut state = MagiskState {
+            db_loaded: true,
+            granted_policies: HashMap::from([(10155, 500), (1010160, 0), (1010170, 0)]),
+            multiuser_mode: 0,
+            ..MagiskState::default()
+        };
+
+        // Mode 0 (Owner Only), non-HSUM: only user 0 allowed, respecting expiry.
+        assert!(uid_granted_root_with_state(10155, 499, false, Some(0), &state));
+        assert!(!uid_granted_root_with_state(10155, 500, false, Some(0), &state));
+        assert!(!uid_granted_root_with_state(1010160, 100, false, Some(0), &state));
+        assert!(!uid_granted_root_with_state(1010155, 100, false, Some(0), &state));
+
+        // Mode 0 (Owner Only), HSUM with owner user 10: user 0 and user 10 allowed; user 11 denied.
+        assert!(uid_granted_root_with_state(10155, 100, true, Some(10), &state));
+        assert!(uid_granted_root_with_state(1010160, 100, true, Some(10), &state));
+        assert!(!uid_granted_root_with_state(1110160, 100, true, Some(10), &state));
+
+        // Mode 1 (Owner Managed): secondary user 11 inherits owner user 10 / app_id grant.
+        state.multiuser_mode = 1;
+        assert!(uid_granted_root_with_state(1110155, 100, false, Some(0), &state));
+        assert!(!uid_granted_root_with_state(1110155, 500, false, Some(0), &state));
+        assert!(uid_granted_root_with_state(1110170, 100, true, Some(10), &state));
+
+        // Mode 2 (User Independent): exact UID match only.
+        state.multiuser_mode = 2;
+        assert!(uid_granted_root_with_state(10155, 100, false, Some(0), &state));
+        assert!(!uid_granted_root_with_state(1110155, 100, false, Some(0), &state));
+        assert!(uid_granted_root_with_state(1010170, 100, true, Some(10), &state));
+        assert!(!uid_granted_root_with_state(1110170, 100, true, Some(10), &state));
+        assert!(!uid_granted_root_with_state(-1, 100, false, Some(0), &state));
     }
 }

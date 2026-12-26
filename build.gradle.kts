@@ -22,7 +22,7 @@ val minAPatchVersion by extra(10762)
 val minKsuVersion by extra(20000)
 val minKsudVersion by extra(20000)
 val maxKsuVersion by extra(50000)
-val minMagiskVersion by extra(26402)
+val minMagiskVersion by extra(26400)
 val workDirectory by extra("/data/system_de/0/.nz")
 val updateJson by extra("https://nkbe.top/nyazygisk/zygisk.json")
 

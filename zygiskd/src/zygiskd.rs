@@ -2644,7 +2644,14 @@ fn spawn_config_watcher(work_dir: String) {
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let timeout_ms = if all_armed { -1 } else { 2000 };
+                let mut timeout_ms = if all_armed { -1 } else { 2000 };
+                if is_magisk && let Some(exp_ms) = root_impl::magisk::next_policy_expiry_ms() {
+                    timeout_ms = if timeout_ms < 0 {
+                        exp_ms
+                    } else {
+                        timeout_ms.min(exp_ms)
+                    };
+                }
                 let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
                 if ret < 0 {
                     let err = Error::last_os_error();
@@ -2654,6 +2661,10 @@ fn spawn_config_watcher(work_dir: String) {
                     warn!("inotify poll failed: {}", err);
                     thread::sleep(Duration::from_secs(2));
                     continue;
+                }
+                if is_magisk && root_impl::magisk::prune_expired() {
+                    invalidate_process_flag_cache();
+                    debug!("magisk timed root policy expired, process flag cache flushed");
                 }
                 if ret == 0 {
                     continue;
