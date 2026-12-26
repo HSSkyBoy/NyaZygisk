@@ -20,7 +20,7 @@ pub const MIN_APATCH_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN
 /// The minimum compatible version of KernelSU.
 pub const MIN_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_KSU_VERSION") {
     Some(v) => v,
-    None => "10940",
+    None => "20000",
 }));
 /// The maximum compatible version of KernelSU.
 pub const MAX_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MAX_KSU_VERSION") {

@@ -131,7 +131,7 @@ flowchart TD
 | 架构 | `arm64-v8a`、`armeabi-v7a`、`x86_64`、`riscv64`，支持 16 KB 页大小与 ARM64 BTI/PAC |
 | 内核 | Linux 3.4 至 6.12（`< 3.17` 无 `memfd_create` 与 `< 5.3` 无 `pidfd_open` 时走旧内核兼容路径） |
 | APatch | 10762 及以上 |
-| KernelSU | 内核 10940 及以上，且 `ksud` 11425 及以上；支持 LKM late-load 与模拟软重启 |
+| KernelSU | 内核 20000 及以上，且 `ksud` 20000 及以上（v2.0+）；支持 LKM late-load 与模拟软重启 |
 | Magisk | 26402 及以上，并关闭内置 Zygisk |
 | 厂商运行时 | 小米 HyperOS `hyos_spawner` |
 

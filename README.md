@@ -131,7 +131,7 @@ See the [Architecture & Implementation Comparison](https://nkbe.top/posts/zygisk
 | Architectures | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `riscv64`, with 16 KB pages and ARM64 BTI/PAC |
 | Kernel | Linux 3.4 to 6.12 (legacy paths for `< 3.17` without `memfd_create` and `< 5.3` without `pidfd_open`) |
 | APatch | 10762 or newer |
-| KernelSU | Kernel 10940 or newer and `ksud` 11425 or newer, including LKM late-load and emulated soft reboot |
+| KernelSU | Kernel 20000 or newer and `ksud` 20000 or newer (v2.0+), including LKM late-load and emulated soft reboot |
 | Magisk | 26402 or newer, with built-in Zygisk disabled |
 | OEM runtime | Xiaomi HyperOS `hyos_spawner` |
 
