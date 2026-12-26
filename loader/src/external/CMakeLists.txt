@@ -18,7 +18,6 @@ if(NOT ANDROID_ABI STREQUAL "riscv64")
         PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/yukiplt/include"
         PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/yukiplt/src")
     target_compile_options(yukiplt_static PRIVATE
-        -fexceptions -funwind-tables -fasynchronous-unwind-tables
         -fvisibility=hidden -fvisibility-inlines-hidden
         -Wno-unused-parameter)
     target_link_libraries(yukiplt_static PRIVATE dl)

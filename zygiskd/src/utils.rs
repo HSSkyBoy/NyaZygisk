@@ -756,6 +756,67 @@ pub fn is_socket_alive(stream: &UnixStream) -> bool {
     }
 }
 
+/// Sends a single file descriptor accompanied by a 4-byte `c_int` dummy payload via `SCM_RIGHTS`.
+///
+/// Matches C++ `socket_utils::send_fd`/`recv_fds` and [`recv_fd_cloexec`] framing without pulling
+/// in the external `passfd` crate.
+pub fn send_fd(sockfd: RawFd, fd: RawFd) -> std::io::Result<()> {
+    if fd < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    let mut dummy: libc::c_int = 1;
+    let mut iov = libc::iovec {
+        iov_base: (&raw mut dummy) as *mut libc::c_void,
+        iov_len: std::mem::size_of::<libc::c_int>(),
+    };
+    #[repr(C)]
+    union ControlBuf {
+        _align: libc::cmsghdr,
+        buf: [u8; 64],
+    }
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    assert!(cmsg_space <= 64);
+    let mut control = ControlBuf { buf: [0u8; 64] };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = unsafe { control.buf.as_mut_ptr() as *mut libc::c_void };
+    msg.msg_controllen = cmsg_space as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const fd) as *const u8,
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+        msg.msg_controllen = (*cmsg).cmsg_len;
+    }
+    let sent = loop {
+        let ret = unsafe { libc::sendmsg(sockfd, &msg, libc::MSG_NOSIGNAL) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        break ret;
+    };
+    if sent != std::mem::size_of::<libc::c_int>() as isize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "short sendmsg while passing fd",
+        ));
+    }
+    Ok(())
+}
+
 /// Receives a single file descriptor accompanied by a 1..=4 byte payload via `SCM_RIGHTS`,
 /// setting `FD_CLOEXEC` atomically. Works on both `SOCK_STREAM` and `SOCK_DGRAM` Unix sockets,
 /// consuming C++ `socket_utils::send_fd`'s 4-byte `int` frame without leftover bytes while
@@ -1061,6 +1122,46 @@ mod tests {
         std::fs::File::from(r2).read_exact(&mut b2).unwrap();
         assert_eq!(b1[0], 0x11);
         assert_eq!(b2[0], 0x22);
+    }
+
+    #[test]
+    fn send_fd_roundtrips_with_recv_fd_cloexec_stream_and_dgram() {
+        for sock_type in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
+            let (tx, rx) = make_socketpair(sock_type);
+            let p1 = make_pipe_with_byte(0x42);
+            let p2 = make_pipe_with_byte(0x7E);
+
+            assert!(send_fd(tx.as_raw_fd(), -1).is_err());
+            send_fd(tx.as_raw_fd(), p1.as_raw_fd()).expect("send_fd p1");
+            if sock_type == libc::SOCK_STREAM {
+                let marker = [0x99u8];
+                assert_eq!(
+                    unsafe { libc::write(tx.as_raw_fd(), marker.as_ptr() as *const _, 1) },
+                    1
+                );
+            }
+            send_fd(tx.as_raw_fd(), p2.as_raw_fd()).expect("send_fd p2");
+
+            let r1 = recv_fd_cloexec(rx.as_raw_fd()).expect("recv r1");
+            assert_cloexec(r1.as_raw_fd());
+            if sock_type == libc::SOCK_STREAM {
+                let mut tag = [0u8; 1];
+                assert_eq!(
+                    unsafe { libc::read(rx.as_raw_fd(), tag.as_mut_ptr() as *mut _, 1) },
+                    1
+                );
+                assert_eq!(tag[0], 0x99);
+            }
+            let r2 = recv_fd_cloexec(rx.as_raw_fd()).expect("recv r2");
+            assert_cloexec(r2.as_raw_fd());
+
+            let mut b1 = [0u8; 1];
+            let mut b2 = [0u8; 1];
+            std::fs::File::from(r1).read_exact(&mut b1).unwrap();
+            std::fs::File::from(r2).read_exact(&mut b2).unwrap();
+            assert_eq!(b1[0], 0x42);
+            assert_eq!(b2[0], 0x7E);
+        }
     }
 
     #[test]

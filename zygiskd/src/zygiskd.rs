@@ -17,7 +17,6 @@ use crate::{lp_select, root_impl};
 use anyhow::{Context as AnyhowContext, Result, bail};
 use log::{debug, error, info, trace, warn};
 use serde_json;
-use passfd::FdPassingExt;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
@@ -1098,7 +1097,7 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 
     let handshake_res = (|| -> Result<u8> {
         daemon_sock.write_string(name)?;
-        daemon_sock.send_fd(lib_fd)?;
+        utils::send_fd(daemon_sock.as_raw_fd(), lib_fd)?;
         daemon_sock.read_u8()
     })();
 
@@ -1215,7 +1214,7 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
         // Namespace is already cached, send the FD to the client while keeping Arc<OwnedFd> alive.
         // SUCCESS: Send Status '1', then the FD.
         stream.write_u8(1)?;
-        stream.send_fd(fd.as_raw_fd())?;
+        utils::send_fd(stream.as_raw_fd(), fd.as_raw_fd())?;
     } else {
         // FAILURE: Send Status '0'.
         // Do NOT send an FD or random u32 bytes, just stop here.
@@ -1375,7 +1374,7 @@ fn handle_read_modules(stream: &mut UnixStream, context: &AppContext) -> Result<
     stream.write_usize(modules.len())?;
     for module in modules.iter() {
         stream.write_string(&module.name)?;
-        stream.send_fd(module.lib_fd.as_raw_fd())?;
+        utils::send_fd(stream.as_raw_fd(), module.lib_fd.as_raw_fd())?;
     }
     Ok(())
 }
@@ -1440,7 +1439,7 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
         // Clear daemon IPC timeouts before handing the socket off to a long-lived companion.
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
-        if let Err(e) = sock.send_fd(stream.as_raw_fd()) {
+        if let Err(e) = utils::send_fd(sock.as_raw_fd(), stream.as_raw_fd()) {
             error!(
                 "Failed to send companion socket FD for module `{}`: {}",
                 module.name, e
@@ -1562,7 +1561,7 @@ fn dispatch_zn_companion_fd(context: &AppContext, canonical_lib: &Path, client_f
     }
 
     if let Some(sock) = companion.as_ref() {
-        match sock.send_fd(client_fd) {
+        match utils::send_fd(sock.as_raw_fd(), client_fd) {
             Ok(()) => return true,
             Err(e) => {
                 error!(
@@ -1898,7 +1897,7 @@ fn handle_get_module_dir(stream: &mut UnixStream, context: &AppContext) -> Resul
     let module = module_at(&modules, index)?;
     let dir_path = format!("{}/{}", constants::PATH_MODULES_DIR, module.name);
     let dir = fs::File::open(dir_path)?;
-    stream.send_fd(dir.as_raw_fd())?;
+    utils::send_fd(stream.as_raw_fd(), dir.as_raw_fd())?;
     Ok(())
 }
 
@@ -2160,7 +2159,7 @@ fn handle_get_zn_plan(
     for m in matching {
         stream.write_string(&m.lib_path)?;
         stream.write_u8(if m.companion { 1 } else { 0 })?;
-        stream.send_fd(m.lib_fd.as_raw_fd())?;
+        utils::send_fd(stream.as_raw_fd(), m.lib_fd.as_raw_fd())?;
     }
     Ok(())
 }
@@ -2218,7 +2217,7 @@ fn handle_report_zn_module(stream: &mut UnixStream, context: &AppContext) -> Res
 fn handle_get_shared_memory_fd(stream: &mut UnixStream) -> Result<()> {
     if let Some(shm) = SHARED_MEMORY.get() {
         stream.write_u8(1)?;
-        stream.send_fd(shm.ro_fd.as_raw_fd())?;
+        utils::send_fd(stream.as_raw_fd(), shm.ro_fd.as_raw_fd())?;
     } else {
         stream.write_u8(0)?;
     }
