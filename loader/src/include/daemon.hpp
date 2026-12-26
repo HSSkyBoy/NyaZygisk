@@ -102,7 +102,25 @@ size_t GetTmpPath(char* out, size_t out_cap);
 
 int Connect(uint8_t retry);
 
-bool PingHeartbeat();
+// 64-bit domain-separated FNV-1a build ID: hashes "nyabld" || '\0' || version.
+// Must match constants::fnv1a64_build_id in zygiskd/src/constants.rs bit-for-bit.
+constexpr uint64_t Fnv1a64BuildId(std::string_view version) noexcept {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    constexpr std::string_view kDomain = "nyabld";
+    for (const char c : kDomain) {
+        hash ^= static_cast<unsigned char>(c);
+        hash *= 0x100000001b3ULL;
+    }
+    hash ^= 0U;
+    hash *= 0x100000001b3ULL;
+    for (const char c : version) {
+        hash ^= static_cast<unsigned char>(c);
+        hash *= 0x100000001b3ULL;
+    }
+    return hash;
+}
+
+bool PingHeartbeat(uint64_t build_id);
 
 std::vector<Module> ReadModules();
 

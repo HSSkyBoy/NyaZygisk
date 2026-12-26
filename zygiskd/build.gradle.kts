@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.agp.lib)
 }
@@ -37,7 +39,37 @@ listOf("Debug", "Release").forEach { variantCap ->
 
     tasks.register("buildAndStrip$variantCap") {
         group = "rust"
+        dependsOn(":loader:assemble$variantCap")
         doLast {
+            val loaderLibsDir = project(":loader").layout.buildDirectory
+                .dir("intermediates/stripped_native_libs/$profileName/strip${variantCap}DebugSymbols/out/lib")
+                .get().asFile
+            val abiToEnvPrefix = mapOf(
+                "arm64-v8a" to "ARM64",
+                "armeabi-v7a" to "ARM32",
+                "x86_64" to "X86_64",
+                "riscv64" to "RISCV64",
+            )
+            val companionFiles = mapOf(
+                "LIBZYGISK" to "libzygisk.so",
+                "LIBSYS_BRIDGE" to "libsys_bridge.so",
+                "PTRACER" to "libzygisk_ptrace.so",
+            )
+            fun sha256Hex(file: File): String {
+                val md = MessageDigest.getInstance("SHA-256")
+                file.forEachBlock(4096) { bytes, size -> md.update(bytes, 0, size) }
+                return md.digest().joinToString("") { "%02x".format(it) }
+            }
+            val companionShaEnv = buildMap {
+                abiToEnvPrefix.forEach { (abi, prefix) ->
+                    companionFiles.forEach { (role, fileName) ->
+                        val f = File(loaderLibsDir, "$abi/$fileName")
+                        if (!f.isFile) error("Missing companion binary for SHA-256 embedding: $f")
+                        put("SHA256_${prefix}_${role}", sha256Hex(f))
+                    }
+                }
+            }
+
             val ndkFile = ndkDirProvider.get().asFile
             val prebuilt = File(ndkFile, "toolchains/llvm/prebuilt").listFiles()?.firstOrNull()
                 ?: error("NDK LLVM toolchain not found under $ndkFile")
@@ -63,6 +95,7 @@ listOf("Debug", "Release").forEach { variantCap ->
                     environment("MIN_MAGISK_VERSION", minMagiskVersion.toString())
                     environment("ZKSU_VERSION", "$verName-$verCode-$commitHash-$profileName")
                     environment("WORK_DIRECTORY", workDirectory)
+                    companionShaEnv.forEach { (k, v) -> environment(k, v) }
                     extraEnv.forEach { (k, v) -> environment(k, v) }
                     commandLine(cargoArgs)
                     isIgnoreExitValue = true

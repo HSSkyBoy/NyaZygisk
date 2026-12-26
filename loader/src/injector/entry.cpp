@@ -65,8 +65,9 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         return 1;
     }
 
-    if (!zygiskd::PingHeartbeat()) {
-        LOGE("zygisk daemon is not running");
+    constexpr uint64_t kBuildId = zygiskd::Fnv1a64BuildId(ZKSU_VERSION);
+    if (!zygiskd::PingHeartbeat(kBuildId)) {
+        LOGE("zygisk daemon is not running or build_id mismatched");
         return 0;
     }
 

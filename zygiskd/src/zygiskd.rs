@@ -415,10 +415,22 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
         DaemonSocketAction::PingHeartbeat => {
             if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
                 warn!("PingHeartbeat: rejecting request from untrusted peer {:?}", peer);
+                let _ = stream.write_u8(0);
+                return Ok(());
+            }
+            let client_build_id = stream.read_u64()?;
+            if client_build_id != constants::BUILD_ID {
+                error!(
+                    "PingHeartbeat: build_id mismatch (client={:#018x}, daemon={:#018x}); reboot required",
+                    client_build_id,
+                    constants::BUILD_ID
+                );
+                stream.write_u8(0)?;
                 return Ok(());
             }
             let value = constants::ZYGOTE_INJECTED;
             utils::unix_datagram_sendto(CONTROLLER_SOCKET.get().unwrap(), &value.to_le_bytes())?;
+            stream.write_u8(1)?;
         }
         DaemonSocketAction::ZygoteRestart => {
             if peer != Some(0) {

@@ -5,7 +5,8 @@ Verifies:
 1. Every packaged file in a Release ZIP (or unpacked artifact dir) has a valid `.sha256` sidecar.
 2. `sepolicy.rule` contains zero semicolons (`;`), zero `*` wildcards, and zero `#` comment lines.
 3. All 4 ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `riscv64`) ship `zygiskd`, `libzygisk.so`,
-   `libsys_bridge.so`, and `libzygisk_ptrace.so`.
+   `libsys_bridge.so`, and `libzygisk_ptrace.so`, and each `zygiskd` embeds the raw 32-byte
+   SHA-256 digests of its companion binaries for that ABI.
 4. All 64-bit ELF binaries (`arm64-v8a`, `x86_64`, `riscv64`) have `PT_LOAD` alignment >= 0x4000
    (Android 15+ 16 KiB page compliance).
 5. All 4 binaries across all 4 ABIs expose both `DT_HASH` and `DT_GNU_HASH` (`--hash-style=both`).
@@ -289,6 +290,19 @@ def audit_release_dir(root: Path, readelf: str, skip_sha256: bool) -> list[str]:
             )
             if is_libzygisk:
                 errors.extend(check_libzygisk_stealth(readelf, bin_path))
+
+        zygiskd_path = root / "bin" / abi / "zygiskd"
+        if zygiskd_path.is_file():
+            zygiskd_bytes = zygiskd_path.read_bytes()
+            for companion_name in ("libzygisk.so", "libsys_bridge.so", "libzygisk_ptrace.so"):
+                companion_path = root / "lib" / abi / companion_name
+                if companion_path.is_file():
+                    digest = hashlib.sha256(companion_path.read_bytes()).digest()
+                    if digest not in zygiskd_bytes:
+                        errors.append(
+                            f"{zygiskd_path.relative_to(root)}: missing embedded SHA-256 digest "
+                            f"for {companion_name} ({digest.hex()[:16]}...)"
+                        )
 
     return errors
 

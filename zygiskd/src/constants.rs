@@ -38,6 +38,31 @@ pub const ZKSU_VERSION: &str = match option_env!("ZKSU_VERSION") {
     None => "v2.7.0-dev",
 };
 
+/// 64-bit domain-separated FNV-1a build ID: hashes `"nyabld" || '\0' || version`.
+/// Must match `zygiskd::Fnv1a64BuildId` in `loader/src/include/daemon.hpp` bit-for-bit.
+pub const fn fnv1a64_build_id(version: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    let domain = b"nyabld";
+    while i < domain.len() {
+        hash ^= domain[i] as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    hash = hash.wrapping_mul(0x100000001b3);
+    let bytes = version.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        hash ^= bytes[j] as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        j += 1;
+    }
+    hash
+}
+
+/// Compile-time build identity shared between `zygiskd` and `libzygisk.so`.
+pub const BUILD_ID: u64 = fnv1a64_build_id(ZKSU_VERSION);
+
 // --- Configuration Constants ---
 
 /// The maximum log level for the daemon. Set to `Trace` for debug builds and `Info` for release builds.

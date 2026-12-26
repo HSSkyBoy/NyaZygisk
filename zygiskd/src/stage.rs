@@ -448,6 +448,9 @@ fn fan_out_modules(moddir: &Path, script_name: &str, async_exec: bool) {
 }
 
 fn bootstrap_monitor(moddir: &Path, work_dir: &Path) -> bool {
+    if !crate::integrity::verify_companion_binaries(moddir) {
+        return false;
+    }
     let first_init = !work_dir.is_dir();
     if !create_workdir_perm(work_dir) {
         return false;

@@ -21,6 +21,8 @@ namespace socket_utils {
 
     bool write_u32(int fd, uint32_t val);
 
+    bool write_u64(int fd, uint64_t val);
+
     int recv_fd(int fd);
 
     bool send_fd(int sockfd, int fd);

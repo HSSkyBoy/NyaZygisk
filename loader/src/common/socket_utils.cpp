@@ -176,6 +176,8 @@ bool write_u8(int fd, uint8_t val) { return write_exact<uint8_t>(fd, val); }
 
 bool write_u32(int fd, uint32_t val) { return write_exact<uint32_t>(fd, val); }
 
+bool write_u64(int fd, uint64_t val) { return write_exact<uint64_t>(fd, val); }
+
 bool write_string(int fd, std::string_view str) {
     return write_usize(fd, str.size()) && str.size() == xwrite(fd, str.data(), str.size());
 }

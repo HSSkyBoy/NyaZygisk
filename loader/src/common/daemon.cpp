@@ -252,14 +252,18 @@ int Connect(uint8_t retry) {
     return -1;
 }
 
-bool PingHeartbeat() {
+bool PingHeartbeat(uint64_t build_id) {
     UniqueFd fd{Connect(5)};
     if (!fd) {
         PLOGE("connecting to zygiskd");
         return false;
     }
-    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::PingHeartbeat));
-    return true;
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::PingHeartbeat)) ||
+        !socket_utils::write_u64(fd.get(), build_id)) {
+        PLOGE("PingHeartbeat: write");
+        return false;
+    }
+    return socket_utils::read_u8(fd.get()) == 1;
 }
 
 bool InitSharedMemory() {

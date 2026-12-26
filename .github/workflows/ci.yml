@@ -56,6 +56,7 @@ jobs:
           #include <vector>
 
           #include "cfi.hpp"
+          #include "daemon.hpp"
           #include "init_bridge_protocol.hpp"
           #include "obfuscated_string.hpp"
           #include "relocate.hpp"
@@ -127,6 +128,7 @@ jobs:
               init_bridge::format_abstract_socket_name(kWork, kSalt, sock_name);
               assert(sock_name[0] == '\0');
               assert(std::string_view(sock_name + 1, 32) == "5fc64b7f5a92fdac5eb33bb080992757");
+              assert(zygiskd::Fnv1a64BuildId("v2.7.2-524-abcdef0-release") == 0x73a0a01676f393beULL);
               return 0;
           }
           EOF

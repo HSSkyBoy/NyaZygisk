@@ -78,6 +78,7 @@ mod constants;
 mod ctl;
 mod dl;
 mod exclude;
+mod integrity;
 mod monitor;
 mod mount;
 mod root_impl;
