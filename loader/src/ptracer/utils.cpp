@@ -63,13 +63,13 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
     while (getline(&line, &len, maps.get()) > 0) {
         // Line format: start-end perms offset dev:minor inode pathname
         uintptr_t start, end, off;
-        ino_t inode;
+        uint64_t inode_raw = 0;
         unsigned int dev_major, dev_minor;
         std::array<char, 5> perm{};  // rwxp\0
         int path_off;
 
-        if (sscanf(line, "%" PRIxPTR "-%" PRIxPTR " %4s %" PRIxPTR " %x:%x %lu %n", &start, &end,
-                   perm.data(), &off, &dev_major, &dev_minor, &inode, &path_off) != 7) {
+        if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s %" SCNxPTR " %x:%x %" SCNu64 " %n", &start,
+                   &end, perm.data(), &off, &dev_major, &dev_minor, &inode_raw, &path_off) != 7) {
             continue;
         }
 
@@ -85,7 +85,7 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
 
         auto &ref = info.emplace_back(MapInfo{start, end, 0, perm[3] == 'p', off,
                                               static_cast<dev_t>(makedev(dev_major, dev_minor)),
-                                              inode, line + path_off});
+                                              static_cast<ino_t>(inode_raw), line + path_off});
         if (perm[0] == 'r') ref.perms |= PROT_READ;
         if (perm[1] == 'w') ref.perms |= PROT_WRITE;
         if (perm[2] == 'x') ref.perms |= PROT_EXEC;

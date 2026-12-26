@@ -429,12 +429,12 @@ std::vector<MapEntry> parseMapsPath(const std::string& path) {
     while (getline(&line, &cap, f) > 0) {
         uintptr_t start = 0, end = 0, offset = 0;
         unsigned int devmaj = 0, devmin = 0;
-        unsigned long inode = 0;
+        uint64_t inode = 0;
         char perms[8] = {0};
         char mpath[512] = {0};
         // 7f000000-7f001000 r--p 00000000 fe:01 123 /path/to/lib.so
-        int n = sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %lu %511[^\n]", &start,
-                       &end, perms, &offset, &devmaj, &devmin, &inode, mpath);
+        int n = sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %" SCNu64 " %511[^\n]",
+                       &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath);
         if (n < 7) continue;
 
         MapEntry e;
