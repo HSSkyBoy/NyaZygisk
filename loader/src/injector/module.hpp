@@ -380,7 +380,7 @@ struct HookContext {
     [[nodiscard]] bool in_zygote_mount_init() const noexcept {
         return zygote_mount_init_depth > 0;
     }
-    [[nodiscard]] bool cache_clean_mount_namespace();
+    [[nodiscard]] bool cache_clean_mount_namespace(bool force_recheck = false);
     void acquire_unshare_lock();
     void release_unshare_lock();
 

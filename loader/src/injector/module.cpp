@@ -710,7 +710,7 @@ void ZygiskContext::nativeForkSystemServer_pre() {
             }
         }
 
-        static_cast<void>(g_hook->cache_clean_mount_namespace());
+        static_cast<void>(g_hook->cache_clean_mount_namespace(/*force_recheck=*/true));
     }
 
     fork_pre();
@@ -793,8 +793,8 @@ void HookContext::acquire_unshare_lock() {
 
 void HookContext::release_unshare_lock() { unshare_lock_fd.reset(); }
 
-bool HookContext::cache_clean_mount_namespace() {
-    if (mount_ns_cached) return true;
+bool HookContext::cache_clean_mount_namespace(bool force_recheck) {
+    if (mount_ns_cached && !force_recheck) return true;
     auto clean_mounts = zygiskd::CacheMountNamespace(getpid());
     if (!clean_mounts) {
         return false;

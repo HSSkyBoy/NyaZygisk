@@ -132,11 +132,104 @@ impl Drop for ChildReapGuard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MountEntry {
     mnt_id: i32,
+    dev: (u32, u32),
     root: String,
     mount_point: String,
     fs_type: String,
     mount_source: Option<String>,
     super_options: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ZygoteMappedFile {
+    dev: (u32, u32),
+    path: String,
+}
+
+fn parse_dev_pair(raw: &str, radix: u32) -> Option<(u32, u32)> {
+    let (maj, min) = raw.split_once(':')?;
+    Some((
+        u32::from_str_radix(maj, radix).ok()?,
+        u32::from_str_radix(min, radix).ok()?,
+    ))
+}
+
+fn parse_decimal_dev(raw: &str) -> Option<(u32, u32)> {
+    parse_dev_pair(raw, 10)
+}
+
+fn parse_proc_maps_line(line: &str) -> Option<ZygoteMappedFile> {
+    let mut rest = line.trim_end_matches(['\n', '\r']);
+    let mut fields = [""; 5];
+    for slot in &mut fields {
+        rest = rest.trim_start_matches([' ', '\t']);
+        let end = rest.find([' ', '\t'])?;
+        *slot = &rest[..end];
+        rest = &rest[end..];
+    }
+    let dev = parse_dev_pair(fields[3], 16)?;
+    let inode = fields[4].parse::<u64>().ok()?;
+    let path = rest.trim_start_matches([' ', '\t']).trim_end();
+    if dev == (0, 0) || inode == 0 || !path.starts_with('/') || path.ends_with(" (deleted)") {
+        return None;
+    }
+    Some(ZygoteMappedFile {
+        dev,
+        path: path.to_owned(),
+    })
+}
+
+fn parse_proc_maps_reader<R: BufRead>(reader: R) -> std::io::Result<Vec<ZygoteMappedFile>> {
+    let mut files = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(mapped) = parse_proc_maps_line(&line) {
+            files.push(mapped);
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn read_process_mapped_files(pid: i32) -> std::io::Result<Vec<ZygoteMappedFile>> {
+    let task_path = format!("/proc/{}/task/{}/maps", pid, pid);
+    match fs::File::open(&task_path) {
+        Ok(file) => parse_proc_maps_reader(BufReader::new(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let file = fs::File::open(format!("/proc/{}/maps", pid))?;
+            parse_proc_maps_reader(BufReader::new(file))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn collect_live_zygote_mapped_files() -> Option<Vec<ZygoteMappedFile>> {
+    let zygotes = crate::monitor::proc_utils::find_zygotes();
+    if zygotes.is_empty() {
+        return None;
+    }
+    let mut all = Vec::new();
+    let mut read_any = false;
+    for zpid in zygotes {
+        match read_process_mapped_files(zpid) {
+            Ok(mut files) => {
+                read_any = true;
+                all.append(&mut files);
+            }
+            Err(e) if is_process_gone_error(&e) => continue,
+            Err(e) => {
+                debug!("failed to read maps for zygote pid {}: {}", zpid, e);
+                return None;
+            }
+        }
+    }
+    if !read_any {
+        return None;
+    }
+    all.sort();
+    all.dedup();
+    Some(all)
 }
 
 fn unescape_mountinfo_path(raw: &str) -> String {
@@ -245,7 +338,7 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     let mut parts = line.split(' ');
     let mnt_id = parts.next()?.parse::<i32>().ok()?;
     let _parent_id = parts.next()?;
-    let _majmin = parts.next()?;
+    let dev = parse_decimal_dev(parts.next()?)?;
     let root = unescape_mountinfo_path(parts.next()?);
     let mount_point = unescape_mountinfo_path(parts.next()?);
     let _mount_options = parts.next()?;
@@ -266,6 +359,7 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
 
     Some(MountEntry {
         mnt_id,
+        dev,
         root,
         mount_point,
         fs_type,
@@ -345,20 +439,54 @@ fn mount_component_depth(path: &str) -> usize {
     path.split('/').filter(|seg| !seg.is_empty()).count()
 }
 
-fn collect_unmount_targets_from_entries(
-    entries: &[MountEntry],
-    init_loop_sources: &[String],
-) -> Vec<CString> {
+fn is_preserved_zygote_mount(entry: &MountEntry, zygote_maps: &[ZygoteMappedFile]) -> bool {
+    if entry.dev.0 == 0
+        || matches!(
+            entry.fs_type.as_str(),
+            "overlay" | "overlayfs" | "tmpfs" | "rootfs"
+        )
+        || is_adb_path(&entry.mount_point)
+    {
+        return false;
+    }
+    let mp = entry.mount_point.as_bytes();
+    zygote_maps
+        .iter()
+        .any(|m| m.dev == entry.dev && is_same_or_subpath_bytes(m.path.as_bytes(), mp))
+}
+
+fn merge_loop_sources(entries: &[MountEntry], init_loop_sources: &[String]) -> Vec<String> {
     let mut effective_loop_sources = find_adb_loop_sources(entries);
     for src in init_loop_sources {
         if !effective_loop_sources.iter().any(|existing| existing == src) {
             effective_loop_sources.push(src.clone());
         }
     }
+    effective_loop_sources
+}
+
+fn collect_unmount_targets_from_entries(
+    entries: &[MountEntry],
+    init_loop_sources: &[String],
+    zygote_maps: &[ZygoteMappedFile],
+) -> Vec<CString> {
+    let effective_loop_sources = merge_loop_sources(entries, init_loop_sources);
 
     let mut unmount_targets: Vec<&MountEntry> = entries
         .iter()
-        .filter(|info| is_root_mount(info, &effective_loop_sources))
+        .filter(|info| {
+            if !is_root_mount(info, &effective_loop_sources) {
+                return false;
+            }
+            if is_preserved_zygote_mount(info, zygote_maps) {
+                debug!(
+                    "Preserving zygote-mapped mount {} ({}:{}, mnt_id: {})",
+                    info.mount_point, info.dev.0, info.dev.1, info.mnt_id
+                );
+                return false;
+            }
+            true
+        })
         .collect();
 
     // Unmount deepest paths first, breaking ties by reverse mnt_id so nested mounts
@@ -381,6 +509,86 @@ fn collect_unmount_targets_from_entries(
         }
     }
     cpaths
+}
+
+fn find_missing_preserved_mounts<'a>(
+    source_entries: &'a [MountEntry],
+    clean_entries: &[MountEntry],
+    init_loop_sources: &[String],
+    zygote_maps: &[ZygoteMappedFile],
+) -> Vec<&'a MountEntry> {
+    let effective_loop_sources = merge_loop_sources(source_entries, init_loop_sources);
+    source_entries
+        .iter()
+        .filter(|entry| {
+            is_root_mount(entry, &effective_loop_sources)
+                && is_preserved_zygote_mount(entry, zygote_maps)
+                && !clean_entries
+                    .iter()
+                    .any(|c| c.mount_point == entry.mount_point && c.dev == entry.dev)
+        })
+        .collect()
+}
+
+fn clean_ns_missing_preserved_mounts(clean_daemon_pid: libc::pid_t, source_pid: i32) -> bool {
+    let Some(zygote_maps) = collect_live_zygote_mapped_files() else {
+        return false;
+    };
+    if zygote_maps.is_empty() {
+        return false;
+    }
+    let init_loop_sources = match read_process_mount_entries(1) {
+        Ok(entries) => find_adb_loop_sources(&entries),
+        Err(e) => {
+            debug!(
+                "post-preload CleanNs recheck skipped: failed to read init mountinfo: {}",
+                e
+            );
+            return false;
+        }
+    };
+    let source_entries = match read_process_mount_entries(source_pid) {
+        Ok(entries) => entries,
+        Err(e) => {
+            debug!(
+                "post-preload CleanNs recheck skipped: failed to read pid {} mountinfo: {}",
+                source_pid, e
+            );
+            return false;
+        }
+    };
+    let effective_loop_sources = merge_loop_sources(&source_entries, &init_loop_sources);
+    let has_any_preserved = source_entries.iter().any(|entry| {
+        is_root_mount(entry, &effective_loop_sources)
+            && is_preserved_zygote_mount(entry, &zygote_maps)
+    });
+    if !has_any_preserved {
+        return false;
+    }
+    let clean_entries = match read_process_mount_entries(clean_daemon_pid) {
+        Ok(entries) => entries,
+        Err(e) => {
+            debug!(
+                "post-preload CleanNs recheck skipped: failed to read nsdaemon {} mountinfo: {}",
+                clean_daemon_pid, e
+            );
+            return false;
+        }
+    };
+    let missing = find_missing_preserved_mounts(
+        &source_entries,
+        &clean_entries,
+        &init_loop_sources,
+        &zygote_maps,
+    );
+    if !missing.is_empty() {
+        debug!(
+            "post-preload CleanNs recheck found {} missing preserved zygote mount(s)",
+            missing.len()
+        );
+        return true;
+    }
+    false
 }
 
 fn is_same_or_subpath_bytes(path: &[u8], root: &[u8]) -> bool {
@@ -459,8 +667,9 @@ pub fn process_has_conflicting_fd(pid: i32) -> bool {
             return true;
         }
     };
+    let zygote_maps = collect_live_zygote_mapped_files().unwrap_or_default();
     let mount_targets: Vec<Vec<u8>> =
-        collect_unmount_targets_from_entries(&entries, &init_loop_sources)
+        collect_unmount_targets_from_entries(&entries, &init_loop_sources, &zygote_maps)
             .into_iter()
             .map(CString::into_bytes)
             .collect();
@@ -634,7 +843,7 @@ fn open_self_mountinfo() -> Option<OwnedFd> {
     }
 }
 
-fn clean_current_namespace() {
+fn clean_current_namespace(last_zygote_maps: &mut Vec<ZygoteMappedFile>) {
     let init_loop_sources = match read_process_mount_entries(1) {
         Ok(entries) => find_adb_loop_sources(&entries),
         Err(err) => {
@@ -649,7 +858,11 @@ fn clean_current_namespace() {
             return;
         }
     };
-    let targets = collect_unmount_targets_from_entries(&entries, &init_loop_sources);
+    if let Some(fresh) = collect_live_zygote_mapped_files() {
+        *last_zygote_maps = fresh;
+    }
+    let targets =
+        collect_unmount_targets_from_entries(&entries, &init_loop_sources, last_zygote_maps);
     if targets.is_empty() {
         return;
     }
@@ -778,18 +991,19 @@ fn reclone_clean_namespace_once() {
 pub fn run_nsdaemon(ctrl_fd: RawFd, mode: NsDaemonMode) -> ! {
     set_cloexec(ctrl_fd);
     let ctrl = unsafe { OwnedFd::from_raw_fd(ctrl_fd) };
+    let mut last_zygote_maps = Vec::new();
 
     if mode.should_reclone_once() {
         // Detach root/module mounts first, then perform a one-time re-unshare so the
         // pinned Clean namespace starts with fresh contiguous `mnt_id`s.
-        clean_current_namespace();
+        clean_current_namespace(&mut last_zygote_maps);
         reclone_clean_namespace_once();
     }
 
     // Open mountinfo in the final Clean namespace before the clean/snapshot pass so any
     // mount arriving during startup advances the kernel poll event counter and wakes poll().
     let mut mountinfo_fd = open_self_mountinfo();
-    clean_current_namespace();
+    clean_current_namespace(&mut last_zygote_maps);
     let clean_mounts = read_clean_mounts_snapshot();
 
     let len_u32 = u32::try_from(clean_mounts.len()).unwrap_or(0);
@@ -847,7 +1061,7 @@ pub fn run_nsdaemon(ctrl_fd: RawFd, mode: NsDaemonMode) -> ! {
         if pret == 0 {
             mountinfo_fd = open_self_mountinfo();
             if mountinfo_fd.is_some() {
-                clean_current_namespace();
+                clean_current_namespace(&mut last_zygote_maps);
             }
             continue;
         }
@@ -861,11 +1075,11 @@ pub fn run_nsdaemon(ctrl_fd: RawFd, mode: NsDaemonMode) -> ! {
         if (pfds[0].revents & libc::POLLNVAL) != 0 {
             mountinfo_fd = open_self_mountinfo();
             if mountinfo_fd.is_some() {
-                clean_current_namespace();
+                clean_current_namespace(&mut last_zygote_maps);
             }
         } else if (pfds[0].revents & (libc::POLLERR | libc::POLLPRI)) != 0 {
             // Linux `mounts_poll()` tracks `m->poll_event` across `open()`/`poll()`, not `read()`.
-            clean_current_namespace();
+            clean_current_namespace(&mut last_zygote_maps);
         }
     }
 }
@@ -882,6 +1096,10 @@ struct CleanDaemon {
 }
 
 impl CleanDaemon {
+    fn child_pid(&self) -> libc::pid_t {
+        self._reap_guard.pid
+    }
+
     fn is_alive(&self) -> bool {
         let mut pfd = libc::pollfd {
             fd: self.ctrl_sock.as_raw_fd(),
@@ -1479,18 +1697,26 @@ impl MountNamespaceManager {
 
     /// Ensures the `Clean` mount namespace and its persistent `nsdaemon` are running,
     /// returning the sanitized `/proc/self/mounts` snapshot for scrubbing bionic's `mntbuf`.
-    pub fn ensure_clean_namespace(&self, pid: i32) -> Result<Vec<u8>> {
-        {
+    ///
+    /// When `recheck_preserved` is true (used once post-preload by `zygote`), rebuilds
+    /// `CleanNs` only if a zygote-mapped block-device root mount is missing from the
+    /// existing `Clean` namespace.
+    pub fn ensure_clean_namespace(&self, pid: i32, recheck_preserved: bool) -> Result<Vec<u8>> {
+        let fast_snapshot = {
             let guard = self
                 .inner
                 .clean_daemon
                 .read()
                 .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-            if let Some(daemon) = guard.as_ref() {
-                if daemon.is_alive() {
-                    return Ok(daemon.clean_mounts.clone());
-                }
-            }
+            guard
+                .as_ref()
+                .filter(|d| d.is_alive())
+                .map(|d| (d.child_pid(), d.clean_mounts.clone()))
+        };
+        if let Some((child_pid, clean_mounts)) = fast_snapshot
+            && (!recheck_preserved || !clean_ns_missing_preserved_mounts(child_pid, pid))
+        {
+            return Ok(clean_mounts);
         }
 
         enum InstallOutcome {
@@ -1499,6 +1725,7 @@ impl MountNamespaceManager {
                 ret_mounts: Vec<u8>,
                 old_daemon: Option<CleanDaemon>,
                 child_pid: libc::pid_t,
+                rebuilt_post_preload: bool,
             },
             ResetDuringStart(CleanDaemon),
         }
@@ -1510,20 +1737,38 @@ impl MountNamespaceManager {
                 .lock()
                 .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
 
-            {
+            let existing = {
                 let guard = self
                     .inner
                     .clean_daemon
                     .read()
                     .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-                if let Some(daemon) = guard.as_ref() {
-                    if daemon.is_alive() {
-                        return Ok(InstallOutcome::AlreadyAlive(daemon.clean_mounts.clone()));
-                    }
-                }
-            }
+                guard
+                    .as_ref()
+                    .filter(|d| d.is_alive())
+                    .map(|d| (d.generation, d.child_pid(), d.clean_mounts.clone()))
+            };
 
-            let generation = self.inner.generation.load(Ordering::Acquire);
+            let (generation, rebuilt_post_preload) = match existing {
+                Some((cur_gen, child_pid, clean_mounts)) => {
+                    if !recheck_preserved || !clean_ns_missing_preserved_mounts(child_pid, pid) {
+                        return Ok(InstallOutcome::AlreadyAlive(clean_mounts));
+                    }
+                    let next_gen = cur_gen.wrapping_add(1);
+                    if self
+                        .inner
+                        .generation
+                        .compare_exchange(cur_gen, next_gen, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        bail!("MountNamespaceManager was reset while rebuilding Clean namespace");
+                    }
+                    self.inner.respawn_gate.reset_cooldown();
+                    (next_gen, true)
+                }
+                None => (self.inner.generation.load(Ordering::Acquire), false),
+            };
+
             let spawned = spawn_nsdaemon(&self.inner.self_exe, NsSeed::Pid(pid))?;
             let child_pid = spawned.child_pid;
             let ret_mounts = spawned.clean_mounts.clone();
@@ -1547,6 +1792,7 @@ impl MountNamespaceManager {
                 ret_mounts,
                 old_daemon,
                 child_pid,
+                rebuilt_post_preload,
             })
         })()?;
 
@@ -1556,8 +1802,14 @@ impl MountNamespaceManager {
                 ret_mounts,
                 old_daemon,
                 child_pid,
+                rebuilt_post_preload,
             } => {
                 drop(old_daemon);
+                if rebuilt_post_preload {
+                    info!(
+                        "Rebuilt Clean namespace post-preload to preserve newly mapped zygote bind mount(s)"
+                    );
+                }
                 trace!(
                     "Clean namespace maintained by nsdaemon pid {} ({} bytes clean mounts)",
                     child_pid,
@@ -1611,9 +1863,9 @@ mod tests {
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
 
-        assert!(collect_unmount_targets_from_entries(&clean_entries, &[]).is_empty());
+        assert!(collect_unmount_targets_from_entries(&clean_entries, &[], &[]).is_empty());
 
-        let targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources);
+        let targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[]);
         assert_eq!(
             targets,
             vec![CString::new("/apex/com.android.art/bin/dex2oat64").unwrap()]
@@ -1643,7 +1895,7 @@ mod tests {
             vec!["/dev/block/loop42", "/dev/block/loop43"]
         );
 
-        let targets = collect_unmount_targets_from_entries(&init_entries, &[]);
+        let targets = collect_unmount_targets_from_entries(&init_entries, &[], &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
         assert_eq!(
             paths,
@@ -1665,7 +1917,8 @@ mod tests {
 311 35 7:43 /mod/bin/b /vendor/bin/b ro,relatime master:89 - ext4 /dev/block/loop43 ro,seclabel
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
-        let late_targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources);
+        let late_targets =
+            collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[]);
         let late_paths: Vec<&str> = late_targets.iter().map(|c| c.to_str().unwrap()).collect();
         assert_eq!(late_paths, vec!["/apex/com.android.art/bin/a", "/vendor/bin/b"]);
     }
@@ -1682,7 +1935,7 @@ mod tests {
 183 35 0:81 / /vendor/bin ro,relatime shared:1 - tmpfs kpatch rw,seclabel
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[]);
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
 
         assert_eq!(
@@ -1704,7 +1957,7 @@ mod tests {
 80 75 254:55 /adb/modules/c /system/etc/My\\040Dir/sub ro,relatime - f2fs /dev/block/dm-55 ro
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[]);
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
 
         assert_eq!(
@@ -1723,7 +1976,7 @@ mod tests {
 1 0 0:20 / / ro,relatime - overlay overlay ro,lowerdir=/data/adb/weird:/
 ";
         let entries = parse_fixture(mountinfo);
-        assert!(collect_unmount_targets_from_entries(&entries, &[]).is_empty());
+        assert!(collect_unmount_targets_from_entries(&entries, &[], &[]).is_empty());
     }
 
     #[test]
@@ -1734,7 +1987,7 @@ mod tests {
 202 35 0:84 / /system/media ro,relatime - overlay overlay ro,lowerdir=/system/foo\\:bar:/system/media
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[]);
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
 
         assert_eq!(paths, vec!["/system/fonts", "/vendor/app"]);
@@ -1748,7 +2001,7 @@ mod tests {
 410 35 254:55 /adb/modules/c /system/etc/pkg ro,relatime - f2fs /dev/block/dm-55 ro
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[]);
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
         let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
         assert_eq!(
             paths,
@@ -1839,7 +2092,8 @@ mod tests {
 311 35 7:12 /mod/bin/bar /vendor/bin/bar ro,relatime master:89 - ext4 /dev/loop12p1 ro,seclabel
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
-        let late_targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources);
+        let late_targets =
+            collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[]);
         let late_paths: Vec<&str> = late_targets.iter().map(|c| c.to_str().unwrap()).collect();
         assert_eq!(
             late_paths,
@@ -2021,5 +2275,125 @@ mod tests {
         assert!(mgr.get_clean_namespace_fd().is_none());
         mgr.reset();
         assert_eq!(mgr.inner.generation.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn parses_decimal_mountinfo_dev_and_hex_proc_maps_with_spaces_and_wide_minor() {
+        let entry = parse_mountinfo_line(
+            "179 2 254:62 /adb/modules/aaudio_samefile_test/libaaudio_internal_builder.so /system/lib64/libaaudio_internal_builder.so rw,nosuid,nodev,noatime - f2fs /dev/block/dm-62 rw",
+        )
+        .expect("mountinfo line should parse");
+        assert_eq!(entry.dev, (254, 62));
+
+        let maps = "\
+7123400000-7123410000 r-xp 00000000 fe:3e 712056 /system/lib64/libaaudio_internal_builder.so
+7123420000-7123430000 r--p 00000000 fe:10a 12345 /system/lib64/My Lib.so
+7123440000-7123450000 r--p 00000000 00:00 0 [anon:libc_malloc]
+7123460000-7123470000 r--p 00000000 fe:3e 0 /system/lib64/zero_inode.so
+7123480000-7123490000 r--p 00000000 fe:3e 999 /system/lib64/gone.so (deleted)
+71234a0000-71234b0000 r--p 00000000 fe:3e 777 [vdso]
+71234c0000-71234d0000 r--p 00000000 fe:3e 712056 /system/lib64/libaaudio_internal_builder.so
+";
+        let parsed = parse_proc_maps_reader(Cursor::new(maps)).expect("maps should parse");
+        assert_eq!(
+            parsed,
+            vec![
+                ZygoteMappedFile {
+                    dev: (254, 62),
+                    path: "/system/lib64/libaaudio_internal_builder.so".to_owned(),
+                },
+                ZygoteMappedFile {
+                    dev: (254, 0x10a),
+                    path: "/system/lib64/My Lib.so".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_zygote_mapped_bind_mount_while_unmounting_other_adb_mounts() {
+        let mountinfo = "\
+1 0 254:10 / / ro,relatime - erofs /dev/block/dm-10 ro
+179 2 254:62 /adb/modules/aaudio_samefile_test/libaaudio_internal_builder.so /system/lib64/libaaudio_internal_builder.so rw,nosuid,nodev,noatime - f2fs /dev/block/dm-62 rw
+180 2 254:62 /adb/modules/mi17audio/audio_effects.xml /vendor/etc/audio/audio_effects.xml ro,noatime - f2fs /dev/block/dm-62 ro
+181 2 254:62 /adb/modules/other/libfoo.so /system/lib64/libfoo.so ro,noatime - f2fs /dev/block/dm-62 ro
+182 2 0:60 / /system/lib64/tmpfs_dir rw,relatime - tmpfs KSU rw
+183 2 0:78 / /system/lib64/ovl_dir ro,relatime - overlay overlay ro,lowerdir=/data/adb/modules/m/system/lib64/ovl_dir:/system/lib64/ovl_dir
+184 2 254:62 /adb/modules/m/secret.so /data/adb/modules/m/secret.so ro,relatime - f2fs /dev/block/dm-62 ro
+";
+        let entries = parse_fixture(mountinfo);
+        let zygote_maps = vec![
+            // Matches issue #114 bind mount (254:62 == 0xfe:0x3e).
+            ZygoteMappedFile {
+                dev: (254, 62),
+                path: "/system/lib64/libaaudio_internal_builder.so".to_owned(),
+            },
+            // Same path as libfoo.so, but underlying erofs dev (fe:0a != fe:3e) -> must NOT preserve.
+            ZygoteMappedFile {
+                dev: (254, 10),
+                path: "/system/lib64/libfoo.so".to_owned(),
+            },
+            // Anonymous major=0 tmpfs/overlay and /data/adb/* must NEVER be preserved.
+            ZygoteMappedFile {
+                dev: (0, 60),
+                path: "/system/lib64/tmpfs_dir/a.so".to_owned(),
+            },
+            ZygoteMappedFile {
+                dev: (0, 78),
+                path: "/system/lib64/ovl_dir/b.so".to_owned(),
+            },
+            ZygoteMappedFile {
+                dev: (254, 62),
+                path: "/data/adb/modules/m/secret.so".to_owned(),
+            },
+        ];
+
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &zygote_maps);
+        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/data/adb/modules/m/secret.so",
+                "/vendor/etc/audio/audio_effects.xml",
+                "/system/lib64/libfoo.so",
+                "/system/lib64/ovl_dir",
+                "/system/lib64/tmpfs_dir",
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_missing_preserved_mounts_after_preload() {
+        let source_mountinfo = "\
+179 2 254:62 /adb/modules/aaudio/libaaudio_internal_builder.so /system/lib64/libaaudio_internal_builder.so ro - f2fs /dev/block/dm-62 ro
+180 2 254:62 /adb/modules/preload/libpreload.so /system/lib64/libpreload.so ro - f2fs /dev/block/dm-62 ro
+181 2 254:62 /adb/modules/cfg/audio.xml /vendor/etc/audio.xml ro - f2fs /dev/block/dm-62 ro
+";
+        let clean_mountinfo_missing = "\
+179 2 254:62 /adb/modules/aaudio/libaaudio_internal_builder.so /system/lib64/libaaudio_internal_builder.so ro - f2fs /dev/block/dm-62 ro
+";
+        let clean_mountinfo_complete = "\
+179 2 254:62 /adb/modules/aaudio/libaaudio_internal_builder.so /system/lib64/libaaudio_internal_builder.so ro - f2fs /dev/block/dm-62 ro
+180 2 254:62 /adb/modules/preload/libpreload.so /system/lib64/libpreload.so ro - f2fs /dev/block/dm-62 ro
+";
+        let source = parse_fixture(source_mountinfo);
+        let clean_missing = parse_fixture(clean_mountinfo_missing);
+        let clean_complete = parse_fixture(clean_mountinfo_complete);
+        let maps = vec![
+            ZygoteMappedFile {
+                dev: (254, 62),
+                path: "/system/lib64/libaaudio_internal_builder.so".to_owned(),
+            },
+            ZygoteMappedFile {
+                dev: (254, 62),
+                path: "/system/lib64/libpreload.so".to_owned(),
+            },
+        ];
+
+        let missing = find_missing_preserved_mounts(&source, &clean_missing, &[], &maps);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].mount_point, "/system/lib64/libpreload.so");
+
+        assert!(find_missing_preserved_mounts(&source, &clean_complete, &[], &maps).is_empty());
     }
 }

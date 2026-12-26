@@ -393,7 +393,9 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
                 // Re-assert unmount ownership before caching mount namespaces in case
                 // late boot stages or manager settings re-enabled KernelSU kernel_umount.
                 root_impl::take_over_umount();
-                let res = context.mount_manager.ensure_clean_namespace(pid);
+                let res = context
+                    .mount_manager
+                    .ensure_clean_namespace(pid, peer == Some(0));
                 match res {
                     Ok(clean_mounts) => {
                         let len = u32::try_from(clean_mounts.len()).unwrap_or(0);
