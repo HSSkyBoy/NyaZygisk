@@ -2355,9 +2355,9 @@ mod tests {
             vec![
                 "/data/adb/modules/m/secret.so",
                 "/vendor/etc/audio/audio_effects.xml",
-                "/system/lib64/libfoo.so",
                 "/system/lib64/ovl_dir",
                 "/system/lib64/tmpfs_dir",
+                "/system/lib64/libfoo.so",
             ]
         );
     }
