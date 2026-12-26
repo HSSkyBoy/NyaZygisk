@@ -75,7 +75,7 @@
   "app_exclude": "應用排除",
   "app_exclude_hint": "勾選的使用者應用不載入 Zygisk 模組（下次啟動生效）。",
   "exclude_unmount": "同時卸載模組掛載",
-  "exclude_unmount_hint": "隱藏模組掛載。KSU / SukiSU 建議關閉「預設解除掛載」，改由此處管理。",
+  "exclude_unmount_hint": "透過乾淨命名空間隱藏已排除應用的模組掛載；此開關優先於 Root 管理器的 DenyList / 預設解除掛載設定。",
   "search_apps": "搜尋名稱或套件名",
   "clear_search": "清除搜尋",
   "user_apps": "使用者應用",

@@ -75,7 +75,7 @@
   "app_exclude": "Loại trừ ứng dụng",
   "app_exclude_hint": "Ứng dụng người dùng đã chọn sẽ không tải mô-đun Zygisk (áp dụng ở lần mở tiếp theo).",
   "exclude_unmount": "Gỡ gắn kết cho ứng dụng đã loại trừ",
-  "exclude_unmount_hint": "Ẩn điểm gắn kết bằng namespace sạch. KSU / SukiSU: tắt \"Gỡ gắn kết mặc định\" và quản lý tại đây.",
+  "exclude_unmount_hint": "Ẩn điểm gắn kết bằng namespace sạch cho ứng dụng đã loại trừ; ghi đè cài đặt DenyList / gỡ gắn kết mặc định của trình quản lý root.",
   "search_apps": "Tìm tên hoặc gói",
   "clear_search": "Xóa tìm kiếm",
   "user_apps": "Ứng dụng người dùng",

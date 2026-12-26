@@ -75,7 +75,7 @@
   "app_exclude": "Exclusion d’apps",
   "app_exclude_hint": "Ignore les modules Zygisk pour les apps cochées (au prochain lancement).",
   "exclude_unmount": "Démonter pour les apps exclues",
-  "exclude_unmount_hint": "Masque les montages via namespace propre. KSU / SukiSU : désactivez « Démonter par défaut » et gérez ici.",
+  "exclude_unmount_hint": "Masque les montages via namespace propre pour les apps exclues ; remplace la DenyList et le démontage par défaut du gestionnaire root.",
   "search_apps": "Rechercher nom ou paquet",
   "clear_search": "Effacer la recherche",
   "user_apps": "Apps utilisateur",

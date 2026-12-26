@@ -75,7 +75,7 @@
   "app_exclude": "Exclusión de apps",
   "app_exclude_hint": "Omite módulos Zygisk en las apps marcadas (al próximo inicio).",
   "exclude_unmount": "Desmontar en apps excluidas",
-  "exclude_unmount_hint": "Oculta montajes mediante namespace limpio. KSU / SukiSU: desactiva «Desmontar por defecto» y gestiona aquí.",
+  "exclude_unmount_hint": "Oculta montajes mediante namespace limpio para apps excluidas; anula la DenyList o el desmontaje predeterminado del gestor root.",
   "search_apps": "Buscar nombre o paquete",
   "clear_search": "Borrar búsqueda",
   "user_apps": "Apps de usuario",

@@ -75,7 +75,7 @@
   "app_exclude": "App-Ausschluss",
   "app_exclude_hint": "Zygisk-Module für gewählte Nutzer-Apps überspringen (ab nächstem Start).",
   "exclude_unmount": "Mounts für Ausnahmen aufheben",
-  "exclude_unmount_hint": "Modul-Mounts per sauberem Namespace verbergen. KSU / SukiSU: „Standardmäßig unmounten“ deaktivieren und hier verwalten.",
+  "exclude_unmount_hint": "Modul-Mounts für ausgeschlossene Apps per sauberem Namespace verbergen; überschreibt die DenyList- / Standard-Unmount-Einstellung des Root-Managers.",
   "search_apps": "Name oder Paket suchen",
   "clear_search": "Suche löschen",
   "user_apps": "Nutzer-Apps",

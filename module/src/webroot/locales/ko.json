@@ -75,7 +75,7 @@
   "app_exclude": "앱 제외",
   "app_exclude_hint": "선택한 사용자 앱에서 Zygisk 모듈을 로드하지 않습니다(다음 실행 시 적용).",
   "exclude_unmount": "제외된 앱 마운트 해제",
-  "exclude_unmount_hint": "클린 네임스페이스로 모듈 마운트 숨김. KSU / SukiSU는 '기본 마운트 해제'를 끄고 여기서 관리하세요.",
+  "exclude_unmount_hint": "제외된 앱의 모듈 마운트를 클린 네임스페이스로 숨깁니다. 루트 관리자의 DenyList / 기본 마운트 해제 설정보다 우선합니다.",
   "search_apps": "이름 또는 패키지 검색",
   "clear_search": "검색 지우기",
   "user_apps": "사용자 앱",

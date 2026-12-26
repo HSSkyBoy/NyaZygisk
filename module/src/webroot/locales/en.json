@@ -75,7 +75,7 @@
   "app_exclude": "App exclusion",
   "app_exclude_hint": "Skip Zygisk modules for checked user apps (takes effect on next launch).",
   "exclude_unmount": "Unmount for excluded apps",
-  "exclude_unmount_hint": "Hide module mounts via clean namespace. KSU / SukiSU: turn off \"Unmount by default\" and manage here.",
+  "exclude_unmount_hint": "Hide module mounts via clean namespace for excluded apps; overrides the root manager's DenyList / default unmount setting.",
   "search_apps": "Search name or package",
   "clear_search": "Clear search",
   "user_apps": "User apps",

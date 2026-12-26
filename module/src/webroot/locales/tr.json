@@ -75,7 +75,7 @@
   "app_exclude": "Uygulama hariç tutma",
   "app_exclude_hint": "Seçilen kullanıcı uygulamalarında Zygisk modüllerini atla (sonraki açılışta geçerli).",
   "exclude_unmount": "Hariç tutulanlarda bağlantıları kaldır",
-  "exclude_unmount_hint": "Modül bağlamalarını temiz ad alanıyla gizle. KSU / SukiSU: \"Varsayılan olarak kaldır\" ayarını kapatıp buradan yönetin.",
+  "exclude_unmount_hint": "Hariç tutulan uygulamalar için modül bağlamalarını temiz ad alanıyla gizler; root yöneticisinin DenyList / varsayılan kaldırma ayarını geçersiz kılar.",
   "search_apps": "Ad veya paket ara",
   "clear_search": "Aramayı temizle",
   "user_apps": "Kullanıcı uygulamaları",

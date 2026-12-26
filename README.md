@@ -179,9 +179,11 @@ The names are similar, but DenyList hides mounts while app exclusion stops modul
 | :--- | :---: | :---: |
 | DenyList only | Yes | Yes |
 | App exclusion (unmount on by default) | Yes | No |
-| App exclusion with **Unmount for excluded apps** off | Depends on DenyList | No |
+| App exclusion with **Unmount for excluded apps** off | No | No |
 
 Use DenyList when an app still needs a module but should not see the mounts. Use exclusion when no module should touch the app.
+
+`exclude_unmount` applies globally to all apps in `exclude_apps` and overrides the root manager's DenyList / default unmount policy for Clean namespace selection. On Android 17+ (`/system/bin/zygote_next`), KernelSU's preserved `kernel_umount` still runs independently unless turned off in the KernelSU manager or app profile.
 
 Exclusion also covers apps sharing a UID and isolated services. System apps, and apps sharing a UID with a system package, cannot be excluded.
 
@@ -200,7 +202,7 @@ WebUI settings are saved in `/data/system_de/0/.nz/config.prop`, which you can a
 | `anonymous_memory` | `0` | After reboot | Experimental: anonymize module mappings |
 | `custom_linker` | `0` | After reboot | Experimental: load modules with the built-in ELF linker |
 | `exclude_apps` | empty | Next app launch | Comma-separated package names to exclude |
-| `exclude_unmount` | `1` | Next app launch | Whether excluded apps also have module mounts hidden |
+| `exclude_unmount` | `1` | Next app launch | Whether excluded apps also have module mounts hidden (overrides root manager DenyList / default unmount) |
 
 ### Property spoofing
 

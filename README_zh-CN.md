@@ -179,9 +179,11 @@ KernelSU 与 SukiSU 的全局默认卸载会把所有非 Root 应用都标记为
 | :--- | :---: | :---: |
 | 仅 DenyList | 是 | 是 |
 | 应用排除（默认同时卸载模块挂载） | 是 | 否 |
-| 应用排除，关闭「同时卸载模块挂载」 | 由 DenyList 决定 | 否 |
+| 应用排除，关闭「同时卸载模块挂载」 | 否 | 否 |
 
 如果应用需要继续使用某个模块，只是不该看到挂载，请用 DenyList。如果应用与任何模块都不需要打交道，请用应用排除。
+
+`exclude_unmount` 对 `exclude_apps` 中的所有应用全局生效，并覆盖 Root 管理器的 DenyList / 默认卸载策略（决定是否切入 Clean 命名空间）。在 Android 17+（存在 `/system/bin/zygote_next`）下，保留的 KernelSU `kernel_umount` 仍会独立运行，如需关闭请在 KernelSU 管理器或应用配置中调整。
 
 应用排除会连同共用 UID 的应用与孤立服务一起处理。系统应用，以及与系统应用包共用 UID 的应用无法排除。
 
@@ -200,7 +202,7 @@ WebUI 中的设置保存在 `/data/system_de/0/.nz/config.prop`，也可以手�
 | `anonymous_memory` | `0` | 重启后 | 实验性。将模块映射转为匿名内存 |
 | `custom_linker` | `0` | 重启后 | 实验性。用内置 ELF 链接器加载模块 |
 | `exclude_apps` | 空 | 应用下次启动 | 要排除的应用包名，以逗号分隔 |
-| `exclude_unmount` | `1` | 应用下次启动 | 排除的应用是否同时隐藏模块挂载 |
+| `exclude_unmount` | `1` | 应用下次启动 | 排除的应用是否同时隐藏模块挂载（覆盖 Root 管理器的 DenyList / 默认卸载设置） |
 
 ### 属性伪装
 

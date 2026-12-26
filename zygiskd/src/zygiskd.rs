@@ -1136,6 +1136,39 @@ fn is_shm_cacheable_uid(uid: i32) -> bool {
     uid >= 0 && ((uid as u32) % AID_USER_OFFSET) < AID_ISOLATED_START
 }
 
+fn compute_process_flags(
+    is_manager: bool,
+    granted_root: bool,
+    root_should_umount: bool,
+    exclude_unmount: Option<bool>,
+    root_impl: root_impl::RootImpl,
+) -> ProcessFlags {
+    let mut flags = ProcessFlags::empty();
+
+    if is_manager {
+        flags |= ProcessFlags::PROCESS_IS_MANAGER;
+    } else {
+        if granted_root {
+            flags |= ProcessFlags::PROCESS_GRANTED_ROOT;
+        }
+        if let Some(unmount) = exclude_unmount {
+            flags |= ProcessFlags::PROCESS_EXCLUDED;
+            flags.set(ProcessFlags::PROCESS_ON_DENYLIST, unmount);
+        } else if root_should_umount {
+            flags |= ProcessFlags::PROCESS_ON_DENYLIST;
+        }
+    }
+
+    match root_impl {
+        root_impl::RootImpl::APatch => flags |= ProcessFlags::PROCESS_ROOT_IS_APATCH,
+        root_impl::RootImpl::KernelSU => flags |= ProcessFlags::PROCESS_ROOT_IS_KSU,
+        root_impl::RootImpl::Magisk => flags |= ProcessFlags::PROCESS_ROOT_IS_MAGISK,
+        _ => (), // No flag for None, TooOld, or Multiple
+    }
+
+    flags
+}
+
 fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
     let uid = stream.read_u32()? as i32;
 
@@ -1149,33 +1182,27 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
         return Ok(());
     }
 
-    let mut flags = ProcessFlags::empty();
-
-    if root_impl::uid_is_manager(uid) {
-        flags |= ProcessFlags::PROCESS_IS_MANAGER;
+    let is_manager = root_impl::uid_is_manager(uid);
+    let granted_root = !is_manager && root_impl::uid_granted_root(uid);
+    let exclude_unmount = if is_manager {
+        None
     } else {
-        if root_impl::uid_granted_root(uid) {
-            flags |= ProcessFlags::PROCESS_GRANTED_ROOT;
-        }
-        if root_impl::uid_should_umount(uid) {
-            flags |= ProcessFlags::PROCESS_ON_DENYLIST;
-        }
-        if let Some(unmount) = u32::try_from(uid).ok().and_then(exclude::lookup) {
-            flags |= ProcessFlags::PROCESS_EXCLUDED;
-            if unmount {
-                flags |= ProcessFlags::PROCESS_ON_DENYLIST;
-            }
-        }
-    }
+        u32::try_from(uid).ok().and_then(exclude::lookup)
+    };
+    let root_should_umount =
+        !is_manager && exclude_unmount.is_none() && root_impl::uid_should_umount(uid);
+    let flags = compute_process_flags(
+        is_manager,
+        granted_root,
+        root_should_umount,
+        exclude_unmount,
+        *root_impl::get(),
+    );
 
-    match root_impl::get() {
-        root_impl::RootImpl::APatch => flags |= ProcessFlags::PROCESS_ROOT_IS_APATCH,
-        root_impl::RootImpl::KernelSU => flags |= ProcessFlags::PROCESS_ROOT_IS_KSU,
-        root_impl::RootImpl::Magisk => flags |= ProcessFlags::PROCESS_ROOT_IS_MAGISK,
-        _ => (), // No flag for None, TooOld, or Multiple
-    }
-
-    trace!("Flags for UID {}: {:?}", uid, flags);
+    debug!(
+        "Flags for UID {}: {:?} (manager={}, root={}, exclude_unmount={:?}, root_umount={})",
+        uid, flags, is_manager, granted_root, exclude_unmount, root_should_umount
+    );
     stream.write_u32(flags.bits())?;
     if is_shm_cacheable_uid(uid) && root_impl::is_cacheable() {
         cache_process_flags(uid as u32, flags.bits());
@@ -3228,6 +3255,87 @@ mod memfd_fallback_tests {
         assert!(table.contains("fresh", &lib_a));
         table.clear();
         assert!(!table.contains("fresh", &lib_a));
+    }
+
+    #[test]
+    fn compute_process_flags_gives_exclude_unmount_precedence() {
+        // exclude_unmount=Some(false) clears PROCESS_ON_DENYLIST even when root says unmount.
+        let opt_out = compute_process_flags(
+            false,
+            false,
+            true,
+            Some(false),
+            root_impl::RootImpl::KernelSU,
+        );
+        assert_eq!(
+            opt_out,
+            ProcessFlags::PROCESS_EXCLUDED | ProcessFlags::PROCESS_ROOT_IS_KSU
+        );
+
+        // exclude_unmount=Some(true) forces PROCESS_ON_DENYLIST even when root does not unmount.
+        let opt_in = compute_process_flags(
+            false,
+            false,
+            false,
+            Some(true),
+            root_impl::RootImpl::Magisk,
+        );
+        assert_eq!(
+            opt_in,
+            ProcessFlags::PROCESS_EXCLUDED
+                | ProcessFlags::PROCESS_ON_DENYLIST
+                | ProcessFlags::PROCESS_ROOT_IS_MAGISK
+        );
+
+        // Granted root is preserved alongside PROCESS_EXCLUDED.
+        let excluded_root = compute_process_flags(
+            false,
+            true,
+            true,
+            Some(false),
+            root_impl::RootImpl::APatch,
+        );
+        assert_eq!(
+            excluded_root,
+            ProcessFlags::PROCESS_GRANTED_ROOT
+                | ProcessFlags::PROCESS_EXCLUDED
+                | ProcessFlags::PROCESS_ROOT_IS_APATCH
+        );
+
+        // Non-excluded apps preserve root_should_umount verbatim.
+        let deny_only = compute_process_flags(
+            false,
+            false,
+            true,
+            None,
+            root_impl::RootImpl::KernelSU,
+        );
+        assert_eq!(
+            deny_only,
+            ProcessFlags::PROCESS_ON_DENYLIST | ProcessFlags::PROCESS_ROOT_IS_KSU
+        );
+
+        let clean = compute_process_flags(
+            false,
+            false,
+            false,
+            None,
+            root_impl::RootImpl::KernelSU,
+        );
+        assert_eq!(clean, ProcessFlags::PROCESS_ROOT_IS_KSU);
+
+        // Manager ignores root grant, denylist, and exclusion.
+        let manager = compute_process_flags(
+            true,
+            true,
+            true,
+            Some(true),
+            root_impl::RootImpl::Magisk,
+        );
+        assert_eq!(
+            manager,
+            ProcessFlags::PROCESS_IS_MANAGER | ProcessFlags::PROCESS_ROOT_IS_MAGISK
+        );
     }
 }
 

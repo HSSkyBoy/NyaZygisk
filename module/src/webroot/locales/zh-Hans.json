@@ -75,7 +75,7 @@
   "app_exclude": "应用排除",
   "app_exclude_hint": "勾选的用户应用不加载 Zygisk 模块（下次启动生效）。",
   "exclude_unmount": "同时卸载模块挂载",
-  "exclude_unmount_hint": "隐藏模块挂载。KSU / SukiSU 建议关闭「默认卸载模块」，改由此处管理。",
+  "exclude_unmount_hint": "通过干净命名空间隐藏已排除应用的模块挂载；此开关优先于 Root 管理器的 DenyList / 默认卸载设置。",
   "search_apps": "搜索名称或包名",
   "clear_search": "清除搜索",
   "user_apps": "用户应用",

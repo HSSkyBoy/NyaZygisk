@@ -75,7 +75,7 @@
   "app_exclude": "アプリ除外",
   "app_exclude_hint": "選択したユーザーアプリでは Zygisk モジュールを読み込みません（次回起動時に反映）。",
   "exclude_unmount": "除外アプリのマウントを解除",
-  "exclude_unmount_hint": "クリーン名前空間でモジュールマウントを隠蔽。KSU / SukiSU では「既定でアンマウント」をオフにしてここで管理してください。",
+  "exclude_unmount_hint": "除外アプリのモジュールマウントをクリーン名前空間で隠蔽します。Root マネージャーの DenyList／既定のアンマウント設定より優先されます。",
   "search_apps": "名前またはパッケージ名で検索",
   "clear_search": "検索をクリア",
   "user_apps": "ユーザーアプリ",

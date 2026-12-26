@@ -12,7 +12,8 @@
 //! The WebUI stores two keys in `config.prop`:
 //! - `exclude_apps=<pkg>,<pkg>,...`: packages that must not load any Zygisk module.
 //! - `exclude_unmount=0|1`: whether excluded apps also get their module mounts reverted
-//!   (defaults to enabled when the key is absent).
+//!   (defaults to enabled when the key is absent). For apps in `exclude_apps`, this overrides
+//!   the root manager's default/DenyList unmount flag.
 //!
 //! Only regular application uids can ever match, so system_server and the system uids
 //! are never affected, whatever the file contains.
