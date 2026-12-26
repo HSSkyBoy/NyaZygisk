@@ -34,7 +34,8 @@ use std::time::Duration;
 
 const AID_ROOT: libc::uid_t = 0;
 const GID_ROOT: libc::gid_t = 0;
-/// SELinux label of the root-only work directory (stock AOSP type, same as the old layout).
+const GID_SYSTEM: libc::gid_t = 1000;
+/// SELinux label of the work directory and its libraries.
 const SYSTEM_FILE_CONTEXT: &[u8] = b"u:object_r:system_file:s0\0";
 
 fn caller_fans_out() -> bool {
@@ -142,19 +143,17 @@ fn chown_path(path: &Path, uid: libc::uid_t, gid: libc::gid_t) {
     }
 }
 
-/// Ensures `dir` exists with `0700`, `u:object_r:system_file:s0`, and `root:root`.
-/// The work directory lives under the app-untraversable `/data/system_de/0`, so apps
-/// can never stat or open anything inside it.
+/// Let system_server traverse the library path without listing or writing the directories.
 fn create_workdir_perm(dir: &Path) -> bool {
     if let Err(e) = fs::create_dir_all(dir) {
         log::error!("stage: mkdir {}: {}", dir.display(), e);
         return false;
     }
-    if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
-        log::warn!("stage: chmod 0700 {} failed: {}", dir.display(), e);
+    if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o710)) {
+        log::warn!("stage: chmod 0710 {} failed: {}", dir.display(), e);
     }
     set_selinux_context(dir);
-    chown_path(dir, AID_ROOT, GID_ROOT);
+    chown_path(dir, AID_ROOT, GID_SYSTEM);
     dir.is_dir()
 }
 
@@ -175,7 +174,7 @@ fn copy_file_mode(src: &Path, dst: &Path, mode: u32) -> bool {
     true
 }
 
-/// Atomically installs `src` over `dst` (`0600`, `system_file`, `root:root`) via `<dst>.new`.
+/// Atomically installs `src` over `dst` via `<dst>.new`.
 fn install_lib(src: &Path, dst: &Path) -> bool {
     if !src.is_file() {
         return true;
@@ -190,11 +189,17 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
     tmp_os.push(".new");
     let tmp = PathBuf::from(tmp_os);
 
-    if !copy_file_mode(src, &tmp, 0o600) {
+    // During late load, system_server opens libzygisk.so with its own credentials.
+    let (mode, gid) = if dst.ends_with("libzygisk.so") {
+        (0o640, GID_SYSTEM)
+    } else {
+        (0o600, GID_ROOT)
+    };
+    if !copy_file_mode(src, &tmp, mode) {
         return false;
     }
     set_selinux_context(&tmp);
-    chown_path(&tmp, AID_ROOT, GID_ROOT);
+    chown_path(&tmp, AID_ROOT, gid);
     if let Err(e) = fs::rename(&tmp, dst) {
         log::error!(
             "stage: rename {} -> {} failed: {}",
