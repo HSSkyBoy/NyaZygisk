@@ -2,9 +2,12 @@
 
 #include <regex.h>
 
+#include <array>
 #include <bitset>
+#include <initializer_list>
 #include <list>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -331,6 +334,10 @@ struct ZygiskContext {
 };
 
 std::vector<lsplt::MapInfo> scan_map_infos();
+void wipe_map_infos(std::vector<lsplt::MapInfo> &maps) noexcept;
+std::vector<lsplt::MapInfo> scan_target_map_infos(
+    std::initializer_list<std::string_view> path_suffixes);
+bool find_main_stack_bounds(uintptr_t *out_start, uintptr_t *out_end);
 bool is_samsung_b_zygote() noexcept;
 
 #undef DCL_PRE_POST
@@ -365,12 +372,20 @@ struct HookContext {
     bool anonymous_memory_enabled = false;
     bool should_unmap = false;
     bool linker_trace_cleaned = false;
+    bool cfi_shadow_cleared = false;
     bool skip_hooking_unloader = false;
     bool unloader_hooked = false;
     bool unloader_attempted = false;
     bool mount_ns_cached = false;
+    bool zygote_text_hooked = false;
     uint32_t zygote_mount_init_depth = 0;
     UniqueFd unshare_lock_fd;
+    uintptr_t zygote_text_orig = 0;
+    uintptr_t zygote_text_backup = 0;
+    size_t zygote_text_size = 0;
+    int zygote_text_orig_prot = 0;
+    std::array<uintptr_t, 8> zygote_text_patch_addrs{};
+    size_t zygote_text_patch_count = 0;
     std::vector<lsplt::MapInfo> cached_map_infos = {};
     std::vector<std::tuple<dev_t, ino_t, const char *, void **>> plt_backup;
 
@@ -390,6 +405,7 @@ struct HookContext {
     void restore_android_runtime_plt_hooks();
     void hook_zygote_jni();
     void restore_zygote_hook(JNIEnv *env);
+    bool restore_zygote_text_hook() noexcept;
     void hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods methods);
 
 private:

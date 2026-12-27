@@ -33,11 +33,23 @@
 #include "elf_util.h"
 #include "linker.hpp"
 #include "logging.hpp"
+#include "obfuscated_string.hpp"
 #include "zygisk.hpp"
 
 namespace zn::hook {
 
 namespace {
+
+struct ScopedWipeMapEntries {
+    std::vector<znn::MapEntry>& maps;
+    ~ScopedWipeMapEntries() noexcept {
+        for (auto& m : maps) {
+            wipe_buffer(m.path);
+        }
+        maps.clear();
+        maps.shrink_to_fit();
+    }
+};
 
 // Heap-allocate hook mutexes via lock-free atomic CAS so anonymous_memory mremap
 // of libzygisk.so's .data/.bss VMA can never tear a live FUTEX_PRIVATE word.
@@ -375,6 +387,7 @@ DsoIdentity identifyDso(const void* ptr, const std::vector<znn::MapEntry>* cache
     }
 
     std::vector<znn::MapEntry> local_maps;
+    ScopedWipeMapEntries wipe_local_maps{local_maps};
     const auto& maps = cached_maps ? *cached_maps : (local_maps = znn::parseMaps("self"));
     for (const auto& m : maps) {
         if (addr >= m.start && addr < m.end) {
@@ -451,7 +464,8 @@ bool canDiscardCodeCowPagesLocked(uintptr_t patch_start_page, uintptr_t patch_en
         if (overlaps(other_key)) return false;
     }
 
-    const auto maps = znn::parseMaps("self");
+    auto maps = znn::parseMaps("self");
+    ScopedWipeMapEntries wipe_maps{maps};
     uintptr_t cursor = patch_start_page;
     while (cursor < patch_end_page) {
         bool covered = false;
@@ -1182,7 +1196,8 @@ bool inlineUnhook(void* target, void* caller_addr) {
 
     size_t remove_idx = 0;
     if (chain.nodes.size() > 1 && caller_addr != nullptr) {
-        const auto maps = znn::parseMaps("self");
+        auto maps = znn::parseMaps("self");
+        ScopedWipeMapEntries wipe_maps{maps};
         const DsoIdentity caller_dso = identifyDso(caller_addr, &maps);
         if (caller_dso.valid()) {
             for (size_t i = 0; i < chain.nodes.size(); ++i) {
@@ -1238,7 +1253,8 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
     if (!base || !symbol || !hook) return false;
 
     const uintptr_t b = reinterpret_cast<uintptr_t>(base);
-    const auto maps = znn::parseMaps("self");
+    auto maps = znn::parseMaps("self");
+    ScopedWipeMapEntries wipe_maps{maps};
     const znn::MapEntry* entry = findTargetEntry(maps, b);
     if (!entry) {
         LOGE("ZN pltHook %s: base %p not found in maps", symbol, base);

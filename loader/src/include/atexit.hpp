@@ -14,7 +14,11 @@
 
 #include <atomic>
 #include <memory>
+#if !defined(ZYGISK_INJECTOR_NO_LOG) && !defined(LOG_DISABLED) && !defined(NDEBUG)
 #include <sstream>
+#else
+#include <string>
+#endif
 
 namespace Atexit {
 
@@ -85,6 +89,9 @@ public:
           total_appends_(initial_total_appends) {}
 
     std::string format_state_string() const {
+#if defined(ZYGISK_INJECTOR_NO_LOG) || defined(LOG_DISABLED) || defined(NDEBUG)
+        return {};
+#else
         std::stringstream ss;
 
         // Use the << operator to stream text and variables into the stringstream.
@@ -106,6 +113,7 @@ public:
 
         // The .str() method returns the complete, concatenated string.
         return ss.str();
+#endif
     }
 
     size_t size() const { return size_; }

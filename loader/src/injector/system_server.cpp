@@ -36,7 +36,8 @@ public:
             reinterpret_cast<JNI_GetCreatedJavaVMs_t>(dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
 
         if (!get_vms) {
-            for (const auto& map : lsplt::MapInfo::Scan()) {
+            auto nativehelper_maps = scan_target_map_infos({"/libnativehelper.so"});
+            for (const auto& map : nativehelper_maps) {
                 if (!map.path.ends_with("/libnativehelper.so")) continue;
                 void* h = dlopen(map.path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
                 if (!h) h = dlopen(map.path.c_str(), RTLD_LAZY);
@@ -49,6 +50,7 @@ public:
                 dlclose(h);
                 break;
             }
+            wipe_map_infos(nativehelper_maps);
         }
 
         if (!get_vms) {
