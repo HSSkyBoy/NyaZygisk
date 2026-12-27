@@ -530,11 +530,12 @@ function buildDiagnosticSummary() {
   if (live.monitor_socket) liveDetails.push(`monitor_socket=${live.monitor_socket}`);
   if (live.init_tracer_pid) liveDetails.push(`init_tracer_pid=${live.init_tracer_pid}`);
   if (live.zygote_next === "1") liveDetails.push("zygote_next=present");
+  if (data.ksu_policy_cache) liveDetails.push(`ksu_policy_cache=${data.ksu_policy_cache}`);
 
   const lines = [
     "### NyaZygisk Diagnostics",
     `- Version: ${data.version || "unknown"}${data.versionCode ? ` (${data.versionCode})` : ""}`,
-    `- Root: ${rootText}`,
+    `- Root: ${rootText}${formatKsuUapiSuffix(data)}`,
   ];
   if (romText) {
     lines.push(`- System: ${romText}`);
@@ -728,6 +729,11 @@ function formatRootInfo(rootData, dataOrFallback) {
     return daemonRaw || "-";
   }
   return probeVersion ? `${probeName} ${probeVersion}` : probeName;
+}
+
+function formatKsuUapiSuffix(data) {
+  const uapi = data && String(data.ksu_uapi_version || "").trim();
+  return /^[1-9][0-9]*$/.test(uapi) ? ` (UAPI v${uapi})` : "";
 }
 
 // Vendor skins report their version through their own properties; show whichever is set.
@@ -1121,7 +1127,7 @@ function renderOverview() {
   const { data, root, rom, modules } = snapshot;
 
   const rootText = formatRootInfo(root, data);
-  $("v-root").textContent = rootText;
+  $("v-root").textContent = rootText !== "-" ? `${rootText}${formatKsuUapiSuffix(data)}` : "-";
   const romText = formatRomInfo(rom);
   $("v-rom").textContent = romText || "-";
   $("t-rom").hidden = !romText;

@@ -697,14 +697,22 @@ fn send_startup_info(modules: &[Module]) -> Result<()> {
 
             let modules_json =
                 serde_json::to_string(&module_entries).unwrap_or_else(|_| "[]".to_string());
+            let mut extra = String::new();
+            if let Some(uapi) = root_impl::ksu_uapi_version() {
+                extra.push_str(&format!("\nksu_uapi_version={}", uapi));
+                if root_impl::ksu_policy_cache_active() {
+                    extra.push_str("\nksu_policy_cache=uapi_v7");
+                }
+            }
             format!(
-                "root_implementation={:?}\nmodules_count={}\nmodules_list={}\ndevice_kernel={}\ndevice_sdk={}\ndevice_abi={}",
+                "root_implementation={:?}\nmodules_count={}\nmodules_list={}\ndevice_kernel={}\ndevice_sdk={}\ndevice_abi={}{}",
                 root_impl::get(),
                 module_entries.len(),
                 modules_json,
                 get_kernel_version(),
                 get_device_sdk(),
-                get_device_abi()
+                get_device_abi(),
+                extra
             )
         }
         _ => {
@@ -1218,7 +1226,8 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
         uid, flags, is_manager, granted_root, exclude_unmount, root_should_umount
     );
     stream.write_u32(flags.bits())?;
-    if is_shm_cacheable_uid(uid) && root_impl::is_cacheable() {
+    let ksu_shell_bypass = matches!(root_impl::get(), root_impl::RootImpl::KernelSU) && uid == 2000;
+    if is_shm_cacheable_uid(uid) && !ksu_shell_bypass && root_impl::is_cacheable() {
         cache_process_flags(uid as u32, flags.bits());
     }
     Ok(())
@@ -2553,6 +2562,12 @@ fn spawn_config_watcher(work_dir: String) {
     };
     let is_magisk = matches!(root_impl::get(), root_impl::RootImpl::Magisk);
     let is_apatch = matches!(root_impl::get(), root_impl::RootImpl::APatch);
+    let is_ksu = matches!(root_impl::get(), root_impl::RootImpl::KernelSU);
+    let mut ksu_event_fd = if is_ksu {
+        root_impl::kernelsu::take_policy_event_fd()
+    } else {
+        None
+    };
 
     let spawn_res = thread::Builder::new()
         .stack_size(WORKER_STACK_SIZE)
@@ -2569,6 +2584,10 @@ fn spawn_config_watcher(work_dir: String) {
                 }
                 if is_apatch {
                     root_impl::apatch::set_watcher_active(false);
+                }
+                if is_ksu {
+                    root_impl::kernelsu::set_watcher_active(false);
+                    drop(ksu_event_fd.take());
                 }
                 loop {
                     thread::sleep(Duration::from_secs(2));
@@ -2647,6 +2666,9 @@ fn spawn_config_watcher(work_dir: String) {
                 if is_apatch {
                     root_impl::apatch::set_watcher_active(apatch_armed);
                 }
+                if is_ksu {
+                    root_impl::kernelsu::set_watcher_active(ksu_event_fd.is_some());
+                }
 
                 if rearmed {
                     // Close the TOCTOU window between init (or watch loss) and
@@ -2680,11 +2702,19 @@ fn spawn_config_watcher(work_dir: String) {
                 }
                 initial_pass = false;
 
-                let mut pfd = libc::pollfd {
-                    fd: inotify_fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: inotify_fd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: ksu_event_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds: libc::nfds_t = if ksu_event_fd.is_some() { 2 } else { 1 };
                 let mut timeout_ms = if all_armed { -1 } else { 2000 };
                 if is_magisk && let Some(exp_ms) = root_impl::magisk::next_policy_expiry_ms() {
                     timeout_ms = if timeout_ms < 0 {
@@ -2693,7 +2723,7 @@ fn spawn_config_watcher(work_dir: String) {
                         timeout_ms.min(exp_ms)
                     };
                 }
-                let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
                 if ret < 0 {
                     let err = Error::last_os_error();
                     if err.raw_os_error() == Some(libc::EINTR) {
@@ -2711,7 +2741,44 @@ fn spawn_config_watcher(work_dir: String) {
                     continue;
                 }
 
-                if (pfd.revents & libc::POLLIN) != 0 {
+                if nfds == 2 && pfds[1].revents != 0 {
+                    let rev = pfds[1].revents;
+                    let mut disable_ksu_cache =
+                        (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+                    let mut ksu_need_reload = false;
+                    if !disable_ksu_cache
+                        && (rev & libc::POLLIN) != 0
+                        && let Some(ref efd) = ksu_event_fd
+                    {
+                        match root_impl::kernelsu::drain_policy_events(efd.as_raw_fd()) {
+                            Ok(_) => ksu_need_reload = true,
+                            Err(err) => {
+                                warn!("KSU policy event fd read failed ({}), falling back to live ioctl", err);
+                                disable_ksu_cache = true;
+                            }
+                        }
+                    }
+                    if ksu_need_reload {
+                        match root_impl::kernelsu::force_reload() {
+                            Some(true) => {
+                                invalidate_process_flag_cache();
+                                debug!("KSU UAPI v7 policy changed, process flag cache flushed");
+                            }
+                            Some(false) => {}
+                            None => {
+                                warn!("KSU UAPI v7 policy reload failed, falling back to live ioctl");
+                                disable_ksu_cache = true;
+                            }
+                        }
+                    }
+                    if disable_ksu_cache {
+                        root_impl::kernelsu::set_watcher_active(false);
+                        ksu_event_fd = None;
+                        invalidate_process_flag_cache();
+                    }
+                }
+
+                if (pfds[0].revents & libc::POLLIN) != 0 {
                     let outcome = drain_inotify_events(
                         inotify_fd.as_raw_fd(),
                         &mut config_wd,

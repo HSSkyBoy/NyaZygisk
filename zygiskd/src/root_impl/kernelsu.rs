@@ -11,12 +11,13 @@
 //! KernelSU kernel (`Version::TooOld`) from no KernelSU at all.
 
 use crate::constants::{MAX_KSU_VERSION, MIN_KSU_VERSION};
-use log::{info, warn};
+use log::{debug, info, warn};
+use std::collections::HashMap;
 use std::fs;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::{
-    Once, OnceLock,
+    Mutex, Once, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -58,14 +59,34 @@ enum KsuState {
         driver: DriverFd,
         #[allow(dead_code)]
         version: i32,
-        #[allow(dead_code)]
         uapi_version: Option<u32>,
     },
     TooOld,
 }
 
+/// Cached snapshot from KernelSU UAPI v7 `KSU_IOCTL_GET_UID_POLICY_SNAPSHOT`.
+#[derive(Debug, Clone)]
+struct KsuPolicySnapshot {
+    generation: u64,
+    manager_appid: u32,
+    default_umount_modules: bool,
+    /// `uid -> (allow_su, umount_modules)`
+    entries: HashMap<u32, (bool, bool)>,
+}
+
+impl KsuPolicySnapshot {
+    fn effective_eq(&self, other: &Self) -> bool {
+        self.manager_appid == other.manager_appid
+            && self.default_umount_modules == other.default_umount_modules
+            && self.entries == other.entries
+    }
+}
+
 /// Lazily initialized detection result cached for the lifetime of the process.
 static KSU_RESULT: OnceLock<Option<KsuState>> = OnceLock::new();
+static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static POLICY_STATE: Mutex<Option<KsuPolicySnapshot>> = Mutex::new(None);
+static POLICY_EVENT_FD: Mutex<Option<OwnedFd>> = Mutex::new(None);
 
 /// Path to the Android 17 (API 37+) Rust native isolated-service zygote binary.
 const ZYGOTE_NEXT_PATH: &str = "/system/bin/zygote_next";
@@ -108,6 +129,12 @@ const KSU_IOCTL_UID_SHOULD_UMOUNT: u32 = 0xC0004B09; // nr=9, dir=RW
 const KSU_IOCTL_GET_MANAGER_UID: u32 = 0x80004B0A;   // nr=10, dir=R
 const KSU_IOCTL_GET_FEATURE: u32 = 0xC0004B0D;       // nr=13, dir=RW
 const KSU_IOCTL_SET_FEATURE: u32 = 0x40004B0E;       // nr=14, dir=W
+const KSU_IOCTL_GET_UID_POLICY_SNAPSHOT: u32 = 0xC0204B18; // _IOWR('K', 24, 32)
+const KSU_IOCTL_GET_UID_POLICY_EVENT_FD: u32 = 0x40104B19; // _IOW('K', 25, 16)
+
+const KSU_UAPI_V7: u32 = 7;
+const SYSTEM_UID: i32 = 1000;
+const SHELL_UID: i32 = 2000;
 
 /// KernelSU feature identifier for in-kernel per-app module unmounting.
 const KSU_FEATURE_KERNEL_UMOUNT: u32 = 1;
@@ -168,6 +195,49 @@ struct KsuSetFeatureCmd {
     feature_id: u32,
     value: u64,
 }
+
+/// Mirrors `struct ksu_uid_policy` from KernelSU UAPI v7.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KsuUidPolicyEntry {
+    uid: u32,
+    allow_su: u8,
+    umount_modules: u8,
+    reserved: u16,
+}
+
+/// Mirrors `struct ksu_get_uid_policy_snapshot_cmd` from KernelSU UAPI v7.
+#[repr(C)]
+struct KsuGetUidPolicySnapshotCmd {
+    entries: u64,
+    generation: u64,
+    capacity: u32,
+    count: u32,
+    manager_appid: u32,
+    default_umount_modules: u8,
+    reserved: [u8; 3],
+}
+
+/// Mirrors `struct ksu_get_uid_policy_event_fd_cmd` from KernelSU UAPI v7.
+#[repr(C)]
+struct KsuGetUidPolicyEventFdCmd {
+    generation: u64,
+    flags: u32,
+    reserved: u32,
+}
+
+/// Mirrors `struct ksu_uid_policy_event` from KernelSU UAPI v7.
+#[repr(C)]
+struct KsuUidPolicyEvent {
+    generation: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<KsuUidPolicyEntry>() == 8);
+    assert!(std::mem::size_of::<KsuGetUidPolicySnapshotCmd>() == 32);
+    assert!(std::mem::size_of::<KsuGetUidPolicyEventFdCmd>() == 16);
+    assert!(std::mem::size_of::<KsuUidPolicyEvent>() == 8);
+};
 
 // --- Legacy `prctl` Constants (TooOld detection only) ---
 
@@ -286,18 +356,209 @@ fn supported_driver_fd() -> Option<RawFd> {
     }
 }
 
+pub(crate) fn uapi_version() -> Option<u32> {
+    match KSU_RESULT.get().and_then(|opt| opt.as_ref()) {
+        Some(KsuState::Supported { uapi_version, .. }) => *uapi_version,
+        _ => None,
+    }
+}
+
+pub(crate) fn has_policy_snapshot() -> bool {
+    POLICY_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+pub(crate) fn policy_cache_ready() -> bool {
+    if is_cacheable() {
+        return true;
+    }
+    has_policy_snapshot()
+        && POLICY_EVENT_FD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+}
+
+pub(crate) fn is_cacheable() -> bool {
+    WATCHER_ACTIVE.load(Ordering::Acquire) && has_policy_snapshot()
+}
+
+pub(crate) fn set_watcher_active(active: bool) {
+    WATCHER_ACTIVE.store(active, Ordering::Release);
+    if !active {
+        *POLICY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub(crate) fn take_policy_event_fd() -> Option<OwnedFd> {
+    POLICY_EVENT_FD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+fn eval_snapshot_is_manager(snap: &KsuPolicySnapshot, uid: i32) -> bool {
+    is_same_app_id(uid, snap.manager_appid)
+}
+
+fn eval_snapshot_granted_root(snap: &KsuPolicySnapshot, uid: i32) -> Option<bool> {
+    if uid == SHELL_UID {
+        // `allow_shell` is not included in the UAPI v7 snapshot; query the kernel live.
+        return None;
+    }
+    if uid < 0 || (uid < SHELL_UID && uid != SYSTEM_UID) {
+        return Some(false);
+    }
+    if is_same_app_id(uid, snap.manager_appid) {
+        return Some(true);
+    }
+    Some(
+        snap.entries
+            .get(&(uid as u32))
+            .is_some_and(|&(allow, _)| allow),
+    )
+}
+
+fn eval_snapshot_should_umount(snap: &KsuPolicySnapshot, uid: i32) -> Option<bool> {
+    if uid == SHELL_UID {
+        return None;
+    }
+    if uid < 0 || is_same_app_id(uid, snap.manager_appid) {
+        return Some(false);
+    }
+    Some(
+        snap.entries
+            .get(&(uid as u32))
+            .map_or(snap.default_umount_modules, |&(_, umount)| umount),
+    )
+}
+
+fn with_active_snapshot<R>(f: impl FnOnce(&KsuPolicySnapshot) -> Option<R>) -> Option<R> {
+    if !WATCHER_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = POLICY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(f)
+}
+
+/// Initializes opportunistic KernelSU UAPI v7 snapshot and event-fd policy tracking.
+/// Leaves snapshot state empty on older kernels or ioctl errors so queries fall back cleanly.
+pub(crate) fn init() {
+    let Some(uapi) = uapi_version() else {
+        return;
+    };
+    if uapi < KSU_UAPI_V7 {
+        return;
+    }
+    let Some(fd) = supported_driver_fd() else {
+        return;
+    };
+
+    let snap = match fetch_uid_policy_snapshot(fd) {
+        Ok(s) => s,
+        Err(err) => {
+            debug!("KSU UAPI v{} policy snapshot unavailable: {}", uapi, err);
+            return;
+        }
+    };
+    let event_fd = match open_uid_policy_event_fd(fd, snap.generation) {
+        Ok(efd) => efd,
+        Err(err) => {
+            debug!("KSU UAPI v{} policy event fd unavailable: {}", uapi, err);
+            return;
+        }
+    };
+    info!(
+        "KSU UAPI v{} policy snapshot active (gen={}, entries={}, default_umount={})",
+        uapi,
+        snap.generation,
+        snap.entries.len(),
+        snap.default_umount_modules
+    );
+    *POLICY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+    *POLICY_EVENT_FD.lock().unwrap_or_else(|e| e.into_inner()) = Some(event_fd);
+}
+
+/// Fetches a fresh UAPI v7 policy snapshot and updates `POLICY_STATE`.
+/// Returns `Some(true)` when effective policy changed, `Some(false)` when unchanged,
+/// or `None` if the snapshot ioctl failed.
+pub(crate) fn force_reload() -> Option<bool> {
+    let fd = supported_driver_fd()?;
+    let next = match fetch_uid_policy_snapshot(fd) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!("KSU policy snapshot reload failed: {}", err);
+            return None;
+        }
+    };
+    let mut guard = POLICY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = guard.as_ref().is_none_or(|prev| !prev.effective_eq(&next));
+    *guard = Some(next);
+    Some(changed)
+}
+
+/// Non-blockingly drains queued `KsuUidPolicyEvent` records from the event fd.
+/// Returns `Ok(last_generation)` until `EAGAIN`/`EWOULDBLOCK`, or `Err` on EOF/partial/fatal error.
+pub(crate) fn drain_policy_events(fd: RawFd) -> std::io::Result<Option<u64>> {
+    let mut last_gen = None;
+    let mut event = KsuUidPolicyEvent { generation: 0 };
+    let event_size = std::mem::size_of::<KsuUidPolicyEvent>();
+    loop {
+        // SAFETY: `event` is a valid writable `#[repr(C)]` buffer of `event_size` bytes.
+        let n = unsafe {
+            libc::read(
+                fd,
+                (&raw mut event).cast::<libc::c_void>(),
+                event_size,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return Ok(last_gen),
+                _ => return Err(err),
+            }
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "KSU policy event fd closed",
+            ));
+        }
+        if (n as usize) != event_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("short KSU policy event read: {} bytes", n),
+            ));
+        }
+        last_gen = Some(event.generation);
+    }
+}
+
 /// Checks if a UID has been granted root by KernelSU.
 pub fn uid_granted_root(uid: i32) -> bool {
+    if let Some(cached) = with_active_snapshot(|s| eval_snapshot_granted_root(s, uid)) {
+        return cached;
+    }
     supported_driver_fd().is_some_and(|fd| uid_granted_root_ioctl(fd, uid))
 }
 
 /// Checks if a UID is on the unmount list in KernelSU.
 pub fn uid_should_umount(uid: i32) -> bool {
+    if let Some(cached) = with_active_snapshot(|s| eval_snapshot_should_umount(s, uid)) {
+        return cached;
+    }
     supported_driver_fd().is_some_and(|fd| uid_should_umount_ioctl(fd, uid))
 }
 
 /// Checks if a UID belongs to the KernelSU manager app.
 pub fn uid_is_manager(uid: i32) -> bool {
+    if let Some(cached) = with_active_snapshot(|s| Some(eval_snapshot_is_manager(s, uid))) {
+        return cached;
+    }
     supported_driver_fd().is_some_and(|fd| uid_is_manager_ioctl(fd, uid))
 }
 
@@ -487,6 +748,89 @@ fn ksuctl_ioctl<T>(fd: RawFd, request: u32, arg: *mut T) -> std::io::Result<()> 
 }
 
 /// Queries a KernelSU feature's value and support flags through the modern ioctl interface.
+fn fetch_uid_policy_snapshot(fd: RawFd) -> std::io::Result<KsuPolicySnapshot> {
+    let mut capacity: usize = 256;
+    for _ in 0..4 {
+        let mut buf = vec![
+            KsuUidPolicyEntry {
+                uid: 0,
+                allow_su: 0,
+                umount_modules: 0,
+                reserved: 0,
+            };
+            capacity
+        ];
+        let mut cmd = KsuGetUidPolicySnapshotCmd {
+            entries: buf.as_mut_ptr() as u64,
+            generation: 0,
+            capacity: capacity as u32,
+            count: 0,
+            manager_appid: u32::MAX,
+            default_umount_modules: 0,
+            reserved: [0; 3],
+        };
+        match ksuctl_ioctl(fd, KSU_IOCTL_GET_UID_POLICY_SNAPSHOT, &mut cmd) {
+            Ok(()) => {
+                let valid_len = (cmd.count as usize).min(buf.len());
+                let mut entries = HashMap::with_capacity(valid_len);
+                for entry in buf.iter().take(valid_len) {
+                    entries.insert(
+                        entry.uid,
+                        (entry.allow_su != 0, entry.umount_modules != 0),
+                    );
+                }
+                return Ok(KsuPolicySnapshot {
+                    generation: cmd.generation,
+                    manager_appid: cmd.manager_appid,
+                    default_umount_modules: cmd.default_umount_modules != 0,
+                    entries,
+                });
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOSPC) => {
+                let next_cap = (cmd.count as usize)
+                    .clamp(capacity.saturating_mul(2), u16::MAX as usize);
+                if next_cap <= capacity {
+                    return Err(err);
+                }
+                capacity = next_cap;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+}
+
+fn open_uid_policy_event_fd(fd: RawFd, generation: u64) -> std::io::Result<OwnedFd> {
+    let mut cmd = KsuGetUidPolicyEventFdCmd {
+        generation,
+        flags: 0,
+        reserved: 0,
+    };
+    // SAFETY: `KSU_IOCTL_GET_UID_POLICY_EVENT_FD` takes a `KsuGetUidPolicyEventFdCmd` pointer
+    // and returns a newly allocated `CLOEXEC` anon-inode fd directly (or `-1` with errno).
+    let raw = unsafe {
+        libc::ioctl(
+            fd,
+            KSU_IOCTL_GET_UID_POLICY_EVENT_FD as _,
+            (&raw mut cmd).cast::<libc::c_void>(),
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly created fd owned exclusively by this caller.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    set_fd_cloexec(owned.as_raw_fd());
+    // SAFETY: Add `O_NONBLOCK` so `drain_policy_events()` never blocks the watcher loop.
+    unsafe {
+        let fl = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
+        if fl >= 0 {
+            let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+    Ok(owned)
+}
+
 fn get_feature_ioctl(fd: RawFd, feature_id: u32) -> std::io::Result<(u64, u8)> {
     let mut cmd = KsuGetFeatureCmd {
         feature_id,
@@ -602,5 +946,61 @@ mod tests {
         assert!(!has_unmanaged_zygote32_with(true, "zygote64_32", false, false));
         assert!(!has_unmanaged_zygote32_with(true, "zygote64_32", true, true));
         assert!(!has_unmanaged_zygote32_with(false, "zygote32", true, false));
+    }
+
+    #[test]
+    fn evaluates_uapi_v7_policy_snapshot_semantics() {
+        let mut entries = HashMap::new();
+        entries.insert(10100, (true, false));
+        entries.insert(10101, (false, true));
+        entries.insert(10102, (false, false));
+
+        let snap = KsuPolicySnapshot {
+            generation: 5,
+            manager_appid: 10200,
+            default_umount_modules: true,
+            entries,
+        };
+
+        // Shell UID bypasses snapshot so `allow_shell` is queried live.
+        assert_eq!(eval_snapshot_granted_root(&snap, SHELL_UID), None);
+        assert_eq!(eval_snapshot_should_umount(&snap, SHELL_UID), None);
+
+        // Forbidden system UIDs (< 2000 and != 1000) never receive root from snapshot.
+        assert_eq!(eval_snapshot_granted_root(&snap, 0), Some(false));
+        assert_eq!(eval_snapshot_granted_root(&snap, 1001), Some(false));
+        assert_eq!(eval_snapshot_granted_root(&snap, -1), Some(false));
+
+        // System UID (1000) consults the snapshot table like regular UIDs.
+        assert_eq!(eval_snapshot_granted_root(&snap, SYSTEM_UID), Some(false));
+
+        // Manager app matches across Android users and is never unmounted.
+        assert!(eval_snapshot_is_manager(&snap, 10200));
+        assert!(eval_snapshot_is_manager(&snap, 110200));
+        assert!(!eval_snapshot_is_manager(&snap, 10100));
+        assert_eq!(eval_snapshot_granted_root(&snap, 110200), Some(true));
+        assert_eq!(eval_snapshot_should_umount(&snap, 110200), Some(false));
+
+        // Explicit entries override defaults; unrecorded UIDs inherit `default_umount_modules`.
+        assert_eq!(eval_snapshot_granted_root(&snap, 10100), Some(true));
+        assert_eq!(eval_snapshot_should_umount(&snap, 10100), Some(false));
+        assert_eq!(eval_snapshot_granted_root(&snap, 10101), Some(false));
+        assert_eq!(eval_snapshot_should_umount(&snap, 10101), Some(true));
+        assert_eq!(eval_snapshot_should_umount(&snap, 10102), Some(false));
+        assert_eq!(eval_snapshot_granted_root(&snap, 10999), Some(false));
+        assert_eq!(eval_snapshot_should_umount(&snap, 10999), Some(true));
+
+        // `effective_eq` ignores generation bumps when effective policy is unchanged.
+        let same_policy = KsuPolicySnapshot {
+            generation: 6,
+            ..snap.clone()
+        };
+        assert!(snap.effective_eq(&same_policy));
+
+        let changed_default = KsuPolicySnapshot {
+            default_umount_modules: false,
+            ..snap.clone()
+        };
+        assert!(!snap.effective_eq(&changed_default));
     }
 }

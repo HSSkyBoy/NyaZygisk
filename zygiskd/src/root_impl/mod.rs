@@ -6,7 +6,7 @@
 //! once at startup and cached for all subsequent calls.
 
 pub(crate) mod apatch;
-mod kernelsu;
+pub(crate) mod kernelsu;
 pub(crate) mod magisk;
 
 use std::sync::OnceLock;
@@ -86,6 +86,7 @@ pub fn setup() {
         .expect("setup() should only be called once");
     match detected {
         RootImpl::APatch => apatch::init(),
+        RootImpl::KernelSU => kernelsu::init(),
         RootImpl::Magisk => magisk::init(),
         _ => {}
     }
@@ -104,10 +105,24 @@ pub fn get() -> &'static RootImpl {
 pub fn is_cacheable() -> bool {
     match get() {
         RootImpl::APatch => apatch::is_cacheable(),
-        RootImpl::KernelSU => false,
+        RootImpl::KernelSU => kernelsu::is_cacheable(),
         RootImpl::Magisk => magisk::is_cacheable(),
         _ => true,
     }
+}
+
+/// Returns the detected KernelSU UAPI version when exposed by the kernel driver.
+pub fn ksu_uapi_version() -> Option<u32> {
+    if matches!(get(), RootImpl::KernelSU) {
+        kernelsu::uapi_version()
+    } else {
+        None
+    }
+}
+
+/// Returns true when KernelSU UAPI v7 snapshot + eventfd policy caching is active.
+pub fn ksu_policy_cache_active() -> bool {
+    matches!(get(), RootImpl::KernelSU) && kernelsu::policy_cache_ready()
 }
 
 /// Checks if a given UID has been granted root privileges by the active root manager.
