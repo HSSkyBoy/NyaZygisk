@@ -411,6 +411,14 @@ void ZygiskContext::fork_pre() {
 
     if (!is_child()) return;
 
+    // Restore the real libandroid_runtime.so .text before any module callback runs. A
+    // module that scans /proc/self/maps for the r-xp VMA of libandroid_runtime.so (or
+    // inline-hooks it) must see the file-backed mapping, not our shadow copy, and ~ZygiskContext()
+    // would otherwise mremap the backup over whatever the module patched in.
+    if (g_hook != nullptr && g_hook->zygote_text_hooked) {
+        static_cast<void>(g_hook->restore_zygote_text_hook());
+    }
+
     // Suppress Bionic fdsan aborts in the child while closing stray FDs in fork_pre()
     // and sanitize_fds(); restore_fdsan() restores saved_fdsan_level immediately after.
     if (fdsan_saved && android_fdsan_set_error_level != nullptr) {
@@ -661,6 +669,11 @@ static void scrub_bionic_mntbuf(std::string_view clean_mounts);
 
 void ZygiskContext::nativeSpecializeAppProcess_pre() {
     child_process = true;
+    // Same early restore as the forked children: this path specializes an already-existing
+    // process, so restore before run_modules_pre() touches libandroid_runtime.so.
+    if (g_hook != nullptr && g_hook->zygote_text_hooked) {
+        static_cast<void>(g_hook->restore_zygote_text_hook());
+    }
     process = env->GetStringUTFChars(args.app->nice_name, nullptr);
     LOGV("pre specialize [%s]", process);
     if (g_hook != nullptr) {

@@ -82,6 +82,21 @@ struct FcloseDeleter {
 
 }  // namespace
 
+MountInfoEntry& MountInfoEntry::operator=(const MountInfoEntry& other) {
+    if (this != &other) {
+        wipe_buffer(source);
+        wipe_buffer(target);
+        wipe_buffer(filesystem_type);
+        wipe_buffer(mount_options);
+        source = other.source;
+        target = other.target;
+        filesystem_type = other.filesystem_type;
+        mount_options = other.mount_options;
+        is_suspicious = other.is_suspicious;
+    }
+    return *this;
+}
+
 MountInfoEntry& MountInfoEntry::operator=(MountInfoEntry&& other) noexcept {
     if (this != &other) {
         wipe_buffer(source);
@@ -103,6 +118,25 @@ MountInfoEntry::~MountInfoEntry() noexcept {
     wipe_buffer(target);
     wipe_buffer(filesystem_type);
     wipe_buffer(mount_options);
+}
+
+MountArgv& MountArgv::operator=(const MountArgv& other) {
+    if (this != &other) {
+        wipe_buffer(m_source);
+        wipe_buffer(m_target);
+        wipe_buffer(m_filesystem_type);
+        wipe_buffer(m_mount_options);
+        m_start_address = other.m_start_address;
+        m_source = other.m_source;
+        m_target = other.m_target;
+        m_filesystem_type = other.m_filesystem_type;
+        m_mount_options = other.m_mount_options;
+        m_base_flags = other.m_base_flags;
+        m_fossil_size = other.m_fossil_size;
+        m_remnant_size = other.m_remnant_size;
+        m_valid = other.m_valid;
+    }
+    return *this;
 }
 
 MountArgv& MountArgv::operator=(MountArgv&& other) noexcept {

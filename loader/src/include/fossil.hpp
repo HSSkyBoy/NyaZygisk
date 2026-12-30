@@ -22,7 +22,7 @@ struct MountInfoEntry {
     MountInfoEntry() = default;
     MountInfoEntry(const MountInfoEntry&) = default;
     MountInfoEntry(MountInfoEntry&&) noexcept = default;
-    MountInfoEntry& operator=(const MountInfoEntry&) = default;
+    MountInfoEntry& operator=(const MountInfoEntry& other);
     MountInfoEntry& operator=(MountInfoEntry&& other) noexcept;
     ~MountInfoEntry() noexcept;
 };
@@ -69,7 +69,7 @@ public:
     MountArgv(const MountInfoEntry& clean_entry, const char* target_address, uint32_t base_flags);
     MountArgv(const MountArgv&) = default;
     MountArgv(MountArgv&&) noexcept = default;
-    MountArgv& operator=(const MountArgv&) = default;
+    MountArgv& operator=(const MountArgv& other);
     MountArgv& operator=(MountArgv&& other) noexcept;
     ~MountArgv() noexcept;
 

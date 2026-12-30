@@ -18,6 +18,7 @@
  */
 
 #include "elf_util.h"
+#include "maps_parse.hpp"
 
 #include <android/log.h>
 #include <fcntl.h>
@@ -142,14 +143,9 @@ std::string resolveMapPath(const char* name) {
             while ((ch = fgetc(f)) != '\n' && ch != EOF) {
             }
         }
-        uintptr_t start = 0, end = 0, offset = 0;
-        unsigned int devmaj = 0, devmin = 0;
-        uint64_t inode = 0;
         char perms[8] = {};
-        mpath[0] = '\0';
-        const int n = sscanf(line.data(),
-                             "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %" SCNu64 " %511[^\n]",
-                             &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath.data());
+        maps_parse::Fields f{};
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
         if (n < 8 || mpath[0] == '\0' || mpath[0] == '[') continue;
 
         const char* basename = strrchr(mpath.data(), '/');
@@ -491,23 +487,18 @@ std::vector<MapEntry> parseMapsPath(const std::string& path) {
             while ((ch = fgetc(f)) != '\n' && ch != EOF) {
             }
         }
-        uintptr_t start = 0, end = 0, offset = 0;
-        unsigned int devmaj = 0, devmin = 0;
-        uint64_t inode = 0;
         char perms[8] = {0};
-        mpath[0] = '\0';
+        maps_parse::Fields f{};
         // 7f000000-7f001000 r--p 00000000 fe:01 123 /path/to/lib.so
-        int n = sscanf(line.data(),
-                       "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %" SCNu64 " %511[^\n]",
-                       &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath.data());
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
         if (n < 7) continue;
 
         MapEntry e;
-        e.start = start;
-        e.end = end;
-        e.offset = offset;
-        e.dev = static_cast<dev_t>(makedev(devmaj, devmin));
-        e.inode = static_cast<ino_t>(inode);
+        e.start = f.start;
+        e.end = f.end;
+        e.offset = f.offset;
+        e.dev = static_cast<dev_t>(makedev(f.dev_major, f.dev_minor));
+        e.inode = static_cast<ino_t>(f.inode);
         e.is_private = (perms[3] == 'p');
         if (perms[0] == 'r') e.perms |= PROT_READ;
         if (perms[1] == 'w') e.perms |= PROT_WRITE;
@@ -575,15 +566,11 @@ uintptr_t findLibraryBase(const char* name, size_t whole_size) {
             while ((ch = fgetc(f)) != '\n' && ch != EOF) {
             }
         }
-        uintptr_t start = 0, end = 0, offset = 0;
-        unsigned int devmaj = 0, devmin = 0;
-        uint64_t inode = 0;
         char perms[8] = {};
-        mpath[0] = '\0';
-        const int n = sscanf(line.data(),
-                             "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %" SCNu64 " %511[^\n]",
-                             &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath.data());
+        maps_parse::Fields f{};
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
         if (n < 8 || mpath[0] == '\0' || mpath[0] == '[') continue;
+        const uintptr_t start = f.start, end = f.end, offset = f.offset;
 
         const char* basename = strrchr(mpath.data(), '/');
         basename = basename ? basename + 1 : mpath.data();

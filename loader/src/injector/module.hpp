@@ -371,20 +371,28 @@ struct HookContext {
     bool should_spoof_maps = false;
     bool anonymous_memory_enabled = false;
     bool should_unmap = false;
+    // Set once the child teardown is due; kept independent of should_unmap ("safe to
+    // musttail munmap"), which a failed restore step can clear.
+    bool teardown_armed = false;
     bool linker_trace_cleaned = false;
-    bool cfi_shadow_cleared = false;
     bool skip_hooking_unloader = false;
     bool unloader_hooked = false;
     bool unloader_attempted = false;
     bool mount_ns_cached = false;
     bool zygote_text_hooked = false;
+    // True once the .text detour path was taken: restore must never fall back to
+    // RegisterNatives after this point.
+    bool zygote_text_hook_used = false;
     uint32_t zygote_mount_init_depth = 0;
     UniqueFd unshare_lock_fd;
     uintptr_t zygote_text_orig = 0;
     uintptr_t zygote_text_backup = 0;
     size_t zygote_text_size = 0;
     int zygote_text_orig_prot = 0;
+    uintptr_t zygote_text_tramp_base = 0;
     std::array<uintptr_t, 8> zygote_text_patch_addrs{};
+    std::array<void *, 8> zygote_text_orig_fns{};
+    std::array<uint32_t, 8> zygote_text_patch_idx{};
     size_t zygote_text_patch_count = 0;
     std::vector<lsplt::MapInfo> cached_map_infos = {};
     std::vector<std::tuple<dev_t, ino_t, const char *, void **>> plt_backup;

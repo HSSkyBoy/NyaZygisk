@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sysmacros.h>
+#include <sys/syscall.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 #include <unwind.h>
@@ -35,6 +36,7 @@
 #include "daemon.hpp"
 #include "elf_util.h"
 #include "logging.hpp"
+#include "maps_parse.hpp"
 #include "misc.hpp"
 #include "module.hpp"
 #include "module_loader.hpp"
@@ -88,14 +90,12 @@ scan_target_map_infos(std::initializer_list<std::string_view> path_suffixes) {
             while ((ch = fgetc(f)) != '\n' && ch != EOF) {
             }
         }
-        uintptr_t start = 0, end = 0, offset = 0;
-        unsigned int devmaj = 0, devmin = 0;
-        unsigned long inode = 0;
+        maps_parse::Fields f{};
         char perms[8] = {};
-        mpath[0] = '\0';
-        const int n = sscanf(line.data(),
-                             "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %lu %511[^\n]",
-                             &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath.data());
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        const uintptr_t start = f.start, end = f.end, offset = f.offset;
+        const unsigned int devmaj = f.dev_major, devmin = f.dev_minor;
+        const uint64_t inode = f.inode;
         if (n < 7) {
             cont_end = 0;
             continue;
@@ -166,14 +166,12 @@ bool find_main_stack_bounds(uintptr_t *out_start, uintptr_t *out_end) {
             while ((ch = fgetc(f)) != '\n' && ch != EOF) {
             }
         }
-        uintptr_t start = 0, end = 0, offset = 0;
-        unsigned int devmaj = 0, devmin = 0;
-        unsigned long inode = 0;
+        maps_parse::Fields f{};
         char perms[8] = {};
-        mpath[0] = '\0';
-        const int n = sscanf(line.data(),
-                             "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %lu %511[^\n]",
-                             &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath.data());
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        const uintptr_t start = f.start, end = f.end, offset = f.offset;
+        const unsigned int devmaj = f.dev_major, devmin = f.dev_minor;
+        const uint64_t inode = f.inode;
         if (n < 8) continue;
         if (devmaj != 0 || devmin != 0 || inode != 0 || offset != 0) continue;
         if (perms[3] != 'p') continue;
@@ -403,10 +401,16 @@ static int (*old_pthread_attr_setstacksize)(void *target, size_t size);
 static int new_pthread_attr_setstacksize(void *target, size_t size) {
     int res = old_pthread_attr_setstacksize(static_cast<pthread_attr_t *>(target), size);
 
-    if (g_hook != nullptr && g_hook->should_unmap && gettid() == getpid()) {
+    // teardown_armed, not should_unmap, gates this block: should_unmap means "safe to
+    // musttail munmap" and is cleared whenever a restore step fails, which must not
+    // disable the remaining cleanup or the retry of the restore below.
+    if (g_hook != nullptr && g_hook->teardown_armed && gettid() == getpid()) {
         // Only perform unloading on the main thread
         if (g_hook->zygote_text_hooked) {
-            static_cast<void>(g_hook->restore_zygote_text_hook());
+            if (!g_hook->restore_zygote_text_hook()) {
+                // .text still detours into libzygisk.so; keep the library mapped.
+                g_hook->should_unmap = false;
+            }
         }
 
         g_hook->restore_plt_hook();
@@ -440,18 +444,17 @@ static int new_pthread_attr_setstacksize(void *target, size_t size) {
         if (g_hook->should_unmap) {
             void *start_addr = g_hook->start_addr;
             size_t block_size = g_hook->block_size;
-            const bool cfi_already_cleared = g_hook->cfi_shadow_cleared;
 
             delete g_hook;
             g_hook = nullptr;
             // Release LSPlt and idle YukiPLT heap storage before musttail munmap skips .fini_array.
             static_cast<void>(lsplt::ResetState());
             zn::hook::trimIdleStorage();
-            // Clear orphaned kCfiUncheckedShadow slots for libzygisk.so if not already
-            // cleared pre-fork in hook_entry(), skipping any shared 256 KiB granule.
-            if (!cfi_already_cleared) {
-                clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(start_addr), block_size);
-            }
+            // Clear the kCfiUncheckedShadow slots for libzygisk.so right here, adjacent to
+            // the munmap and only on the path that actually unmaps: clearing pre-fork would
+            // leave zygote64 / resident processes with kCfiInvalidShadow (0) while the
+            // library is still mapped, and no resident path re-registers it.
+            clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(start_addr), block_size);
             // Because both `pthread_attr_setstacksize` and `munmap` have the same function
             // signature, we can use `musttail` to let the compiler reuse our stack frame and thus
             // `munmap` will directly return to the caller of `pthread_attr_setstacksize`.
@@ -528,6 +531,8 @@ ZygiskContext::~ZygiskContext() {
     // unloader PLT hook to act on should_unmap.
     if (g_hook == nullptr) return;
 
+    // teardown_armed decouples "child teardown is due" from "safe to musttail munmap".
+    g_hook->teardown_armed = true;
     g_hook->should_unmap = true;
     g_hook->restore_zygote_hook(env);
 
@@ -771,6 +776,16 @@ struct PendingJniHook {
 
 #if defined(__aarch64__)
 
+constexpr size_t kDetourBytes = 20;
+constexpr size_t kTrampolineBytes = 24;
+
+// mremap via the raw syscall so the two-call .text swap window carries no libc bookkeeping.
+static void *raw_mremap(void *old_addr, size_t old_size, size_t new_size, int flags,
+                        void *new_addr) noexcept {
+    return reinterpret_cast<void *>(
+        syscall(__NR_mremap, old_addr, old_size, new_size, flags, new_addr));
+}
+
 struct RuntimeTextVmaInfo {
     uintptr_t hdr_start = 0;
     uintptr_t hdr_end = 0;
@@ -844,14 +859,12 @@ static bool find_android_runtime_text_vma(RuntimeTextVmaInfo &out) noexcept {
             in_target_text = false;
             continue;
         }
-        uintptr_t start = 0, end = 0, offset = 0;
-        unsigned int devmaj = 0, devmin = 0;
-        unsigned long inode = 0;
+        maps_parse::Fields f{};
         char perms[8] = {};
-        mpath[0] = '\0';
-        const int n = sscanf(line.data(),
-                             "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %lu %511[^\n]",
-                             &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath.data());
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        const uintptr_t start = f.start, end = f.end, offset = f.offset;
+        const unsigned int devmaj = f.dev_major, devmin = f.dev_minor;
+        const uint64_t inode = f.inode;
         if (n < 7) continue;
         // A new VMA header terminates the previous smaps block.
         in_target_text = false;
@@ -934,6 +947,7 @@ static bool compute_text_slack(const RuntimeTextVmaInfo &info, uintptr_t *out_te
 
     const auto *phdrs = reinterpret_cast<const Elf64_Phdr *>(info.hdr_start + ehdr->e_phoff);
     bool found_text = false;
+    uint16_t matched_index = 0;
     uintptr_t matched_load_bias = 0;
     uintptr_t matched_text_used_end = 0;
     uintptr_t matched_tramp_base = 0;
@@ -961,6 +975,7 @@ static bool compute_text_slack(const RuntimeTextVmaInfo &info, uintptr_t *out_te
         matched_text_used_end = text_used_end;
         matched_tramp_base = tramp_base;
         matched_slack = info.text_end - tramp_base;
+        matched_index = i;
         found_text = true;
         break;
     }
@@ -969,8 +984,9 @@ static bool compute_text_slack(const RuntimeTextVmaInfo &info, uintptr_t *out_te
     for (uint16_t i = 0; i < ehdr->e_phnum; ++i) {
         const Elf64_Phdr &ph = phdrs[i];
         const bool is_relro = (ph.p_type == PT_GNU_RELRO);
-        const bool is_writable_load = (ph.p_type == PT_LOAD && (ph.p_flags & PF_W) != 0);
-        if (!is_relro && !is_writable_load) continue;
+        // Every other PT_LOAD (not only the writable ones) must stay clear of our .text.
+        const bool is_other_load = (ph.p_type == PT_LOAD && i != matched_index);
+        if (!is_relro && !is_other_load) continue;
         if (ph.p_memsz == 0 || ph.p_vaddr > UINTPTR_MAX - ph.p_memsz) return false;
         const uintptr_t raw_vend = static_cast<uintptr_t>(ph.p_vaddr + ph.p_memsz);
         if (raw_vend > UINTPTR_MAX - pg_mask) return false;
@@ -1016,9 +1032,6 @@ static bool is_aarch64_position_independent(uint32_t insn) noexcept {
 static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
                                       const vector<JNINativeMethod> &hooks,
                                       const vector<PendingJniHook> &pending) {
-    constexpr size_t kDetourBytes = 20;
-    constexpr size_t kTrampolineBytes = 24;
-
     if (ctx == nullptr || ctx->zygote_text_hooked || pending.empty() ||
         pending.size() != hooks.size() || pending.size() > ctx->zygote_text_patch_addrs.size()) {
         return false;
@@ -1043,10 +1056,11 @@ static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
     const size_t text_size = info.text_end - info.text_start;
     std::array<uintptr_t, 8> targets{};
     std::array<int32_t, 8> b_deltas{};
+    std::array<uint32_t, 8> landing_pads{};
     for (size_t k = 0; k < pending.size(); ++k) {
         const uintptr_t fn = reinterpret_cast<uintptr_t>(pending[k].original_fn);
-        if (fn == 0 || (fn & 3u) != 0 || fn < info.text_start ||
-            fn > text_used_end - kDetourBytes) {
+        if (fn == 0 || (fn & 3u) != 0 || fn < info.text_start || fn > text_used_end ||
+            text_used_end - fn < kDetourBytes) {
             LOGW("P1 text hook: target %p outside libandroid_runtime.so .text", pending[k].original_fn);
             return false;
         }
@@ -1084,6 +1098,9 @@ static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
         }
         targets[k] = fn;
         b_deltas[k] = static_cast<int32_t>(delta);
+        // Preserve the target's own bti c / bti jc so a `j` landing pad is not dropped.
+        landing_pads[k] =
+            (insns[0] == 0xd503245fu || insns[0] == 0xd50324dfu) ? insns[0] : 0xd503245fu;
     }
 
     const unsigned long hwcap2 = getauxval(AT_HWCAP2);
@@ -1110,15 +1127,15 @@ static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
             0x14000000u | (static_cast<uint32_t>(b_deltas[k] >> 2) & 0x03ffffffu);
         memcpy(tramp_dst + kDetourBytes, &b_insn, sizeof(b_insn));
 
-        // 20-byte BTI-safe absolute detour: bti c; ldr x16, #8; br x16; .quad <lambda>.
-        constexpr uint32_t kDetourStub[3] = {
-            0xd503245fu,  // bti c
-            0x58000050u,  // ldr x16, #8
-            0xd61f0200u,  // br x16
+        // 20-byte BTI-safe absolute detour: <landing pad>; ldr x16, #8; br x16; .quad <lambda>.
+        const uint32_t detour_stub[3] = {
+            landing_pads[k],  // bti c / bti jc (preserved from the target prologue)
+            0x58000050u,      // ldr x16, #8
+            0xd61f0200u,      // br x16
         };
         const uintptr_t lambda_addr = reinterpret_cast<uintptr_t>(hooks[k].fnPtr);
-        memcpy(entry_dst, kDetourStub, sizeof(kDetourStub));
-        memcpy(entry_dst + sizeof(kDetourStub), &lambda_addr, sizeof(lambda_addr));
+        memcpy(entry_dst, detour_stub, sizeof(detour_stub));
+        memcpy(entry_dst + sizeof(detour_stub), &lambda_addr, sizeof(lambda_addr));
     }
 
     __builtin___clear_cache(reinterpret_cast<char *>(patched_bytes),
@@ -1137,8 +1154,8 @@ static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
         return false;
     }
 
-    void *moved_orig = mremap(reinterpret_cast<void *>(info.text_start), text_size, text_size,
-                              MREMAP_FIXED | MREMAP_MAYMOVE, backup);
+    void *moved_orig = raw_mremap(reinterpret_cast<void *>(info.text_start), text_size, text_size,
+                                  MREMAP_FIXED | MREMAP_MAYMOVE, backup);
     if (moved_orig == MAP_FAILED || moved_orig != backup) {
         PLOGE("P1 text hook: mremap orig -> backup failed");
         munmap(backup, text_size);
@@ -1146,12 +1163,12 @@ static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
         return false;
     }
 
-    void *installed = mremap(patched, text_size, text_size, MREMAP_FIXED | MREMAP_MAYMOVE,
-                             reinterpret_cast<void *>(info.text_start));
+    void *installed = raw_mremap(patched, text_size, text_size, MREMAP_FIXED | MREMAP_MAYMOVE,
+                                 reinterpret_cast<void *>(info.text_start));
     if (installed == MAP_FAILED || reinterpret_cast<uintptr_t>(installed) != info.text_start) {
         const int saved_errno = errno;
-        void *restored = mremap(backup, text_size, text_size, MREMAP_FIXED | MREMAP_MAYMOVE,
-                                reinterpret_cast<void *>(info.text_start));
+        void *restored = raw_mremap(backup, text_size, text_size, MREMAP_FIXED | MREMAP_MAYMOVE,
+                                    reinterpret_cast<void *>(info.text_start));
         if (restored == MAP_FAILED || reinterpret_cast<uintptr_t>(restored) != info.text_start) {
             static_cast<void>(munmap(backup, text_size));
         }
@@ -1162,17 +1179,32 @@ static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
     }
     static_cast<void>(mprotect(backup, text_size, PROT_NONE));
 
+    // Flush the live VAs: the scratch copy was flushed before mremap, but on cores with
+    // VIPT I-caches and CTR_EL0.DIC == 0 the replaced VA can still hold stale lines.
+    for (size_t k = 0; k < pending.size(); ++k) {
+        const uintptr_t tramp_va = tramp_base + k * kTrampolineBytes;
+        __builtin___clear_cache(reinterpret_cast<char *>(targets[k]),
+                                reinterpret_cast<char *>(targets[k] + kDetourBytes));
+        __builtin___clear_cache(reinterpret_cast<char *>(tramp_va),
+                                reinterpret_cast<char *>(tramp_va + kTrampolineBytes));
+    }
+
     ctx->zygote_text_orig = info.text_start;
     ctx->zygote_text_backup = reinterpret_cast<uintptr_t>(backup);
     ctx->zygote_text_size = text_size;
     ctx->zygote_text_orig_prot = orig_prot;
     ctx->zygote_text_patch_count = pending.size();
+    ctx->zygote_text_tramp_base = tramp_base;
     for (size_t k = 0; k < pending.size(); ++k) {
         ctx->zygote_text_patch_addrs[k] = targets[k];
+        ctx->zygote_text_orig_fns[k] = pending[k].original_fn;
+        ctx->zygote_text_patch_idx[k] = pending[k].idx;
         methods[pending[k].idx].fnPtr =
             reinterpret_cast<void *>(tramp_base + k * kTrampolineBytes);
     }
     ctx->zygote_text_hooked = true;
+    // Once the .text path is taken we never fall back to RegisterNatives on restore.
+    ctx->zygote_text_hook_used = true;
     LOGI("P1 text hook: installed %zu detour(s) in libandroid_runtime.so .text (prot=0x%x, slack=%zu)",
          pending.size(), orig_prot, slack);
     return true;
@@ -1198,15 +1230,13 @@ bool HookContext::restore_zygote_text_hook() noexcept {
     // target .text VA range never experiences a PROT_NONE window in the child.
     if (mprotect(backup, text_size, orig_prot) != 0) {
         PLOGE("P1 text restore: mprotect backup failed");
-        should_unmap = false;
         return false;
     }
 
-    void *restored = mremap(backup, text_size, text_size, MREMAP_FIXED | MREMAP_MAYMOVE, orig);
+    void *restored = raw_mremap(backup, text_size, text_size, MREMAP_FIXED | MREMAP_MAYMOVE, orig);
     if (restored == MAP_FAILED || restored != orig) {
         PLOGE("P1 text restore: mremap backup -> orig failed");
         static_cast<void>(mprotect(backup, text_size, PROT_NONE));
-        should_unmap = false;
         return false;
     }
 
@@ -1216,10 +1246,26 @@ bool HookContext::restore_zygote_text_hook() noexcept {
             __builtin___clear_cache(reinterpret_cast<char *>(site),
                                     reinterpret_cast<char *>(site + 20));
         }
+        if (zygote_text_tramp_base != 0) {
+            const uintptr_t tramp = zygote_text_tramp_base + k * kTrampolineBytes;
+            __builtin___clear_cache(reinterpret_cast<char *>(tramp),
+                                    reinterpret_cast<char *>(tramp + kTrampolineBytes));
+        }
+        // Point the JNI table back at the genuine implementation so nothing can reach the
+        // (now restored) trampoline slot.
+        const uint32_t idx = zygote_text_patch_idx[k];
+        if (idx < zygote_methods.size() && zygote_text_orig_fns[k] != nullptr) {
+            zygote_methods[idx].fnPtr = zygote_text_orig_fns[k];
+        }
     }
 
     wipe_buffer(reinterpret_cast<char *>(zygote_text_patch_addrs.data()),
                 sizeof(zygote_text_patch_addrs));
+    wipe_buffer(reinterpret_cast<char *>(zygote_text_orig_fns.data()),
+                sizeof(zygote_text_orig_fns));
+    wipe_buffer(reinterpret_cast<char *>(zygote_text_patch_idx.data()),
+                sizeof(zygote_text_patch_idx));
+    zygote_text_tramp_base = 0;
     zygote_text_orig = 0;
     zygote_text_backup = 0;
     zygote_text_size = 0;
@@ -1411,8 +1457,11 @@ void HookContext::hook_zygote_jni() {
 }
 
 void HookContext::restore_zygote_hook(JNIEnv *env) {
-    if (zygote_text_hooked) {
-        static_cast<void>(restore_zygote_text_hook());
+    if (zygote_text_hooked || zygote_text_hook_used) {
+        if (!restore_zygote_text_hook()) {
+            // .text is still detoured into libzygisk.so: keep the library mapped.
+            should_unmap = false;
+        }
         return;
     }
     hook_jni_methods(env, kZygote, zygote_methods);
@@ -1459,14 +1508,11 @@ bool hook_entry(void *start_addr, size_t block_size) {
     }
 
     clean_libc_trace();
-    if (g_hook->linker_trace_cleaned && g_hook->start_addr != nullptr &&
-        g_hook->block_size != 0) {
-        // Clear libzygisk.so's CFI shadow slot pre-fork so forked children inherit
-        // clean zeroed shadow pages without triggering per-child COW dirty pages.
-        clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(g_hook->start_addr),
-                                   g_hook->block_size);
-        g_hook->cfi_shadow_cleared = true;
-    }
+    // libzygisk.so's CFI shadow slots keep kCfiUncheckedShadow (1) here: this process may
+    // stay resident (zygote64, system_server, any app with ZN modules) and never
+    // re-registers them, so zeroing them pre-fork would SIGILL on CFI-checked indirect
+    // calls into libzygisk.so. A child clears them only when it really unmaps, right
+    // before the musttail munmap in new_pthread_attr_setstacksize().
     return true;
 }
 

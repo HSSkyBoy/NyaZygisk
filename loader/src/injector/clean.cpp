@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -28,6 +29,7 @@
 #endif
 
 #include "atexit.hpp"
+#include "maps_parse.hpp"
 #include "cfi.hpp"
 #include "daemon.hpp"
 #include "dl.hpp"
@@ -973,22 +975,21 @@ int spoof_fd_maps(int fd, bool private_only) {
                 while ((ch = fgetc(fp)) != '\n' && ch != EOF) {
                 }
             }
-            unsigned long start = 0, end = 0;
-            unsigned int dev_major = 0, dev_minor = 0;
-            unsigned long inode = 0;
-            char perms[5] = {};
-            if (sscanf(line, "%lx-%lx %4s %*s %x:%x %lu", &start, &end, perms,
-                       &dev_major, &dev_minor, &inode) != 6)
+            maps_parse::Fields f{};
+            char perms[8] = {};
+            char maps_path[512] = {};
+            ScopedWipe wipe_maps_path(maps_path);
+            if (maps_parse::parse_line(line, f, perms, maps_path) < 7)
                 continue;
-            if (makedev(dev_major, dev_minor) != st.st_dev ||
-                static_cast<ino_t>(inode) != st.st_ino)
+            if (makedev(f.dev_major, f.dev_minor) != st.st_dev ||
+                static_cast<ino_t>(f.inode) != st.st_ino)
                 continue;
             if (private_only && perms[3] != 'p')
                 continue;
             int prot = (perms[0] == 'r' ? PROT_READ : 0) |
                        (perms[1] == 'w' ? PROT_WRITE : 0) |
                        (perms[2] == 'x' ? PROT_EXEC : 0);
-            ranges[nr++] = {start, end, prot};
+            ranges[nr++] = {f.start, f.end, prot};
         }
         fclose(fp);
     }
@@ -1074,32 +1075,11 @@ void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor)
         return;
     }
 
-    auto wipe_mount_entry = [](Fossil::MountInfoEntry &entry) noexcept {
-        wipe_buffer(entry.target);
-        wipe_buffer(entry.filesystem_type);
-        wipe_buffer(entry.source);
-        wipe_buffer(entry.mount_options);
-    };
-
+    // MountInfoEntry wipes its four fields in ~MountInfoEntry(), so plain locals are
+    // enough here: the redundant Scoped*Wipe guards are gone.
     auto mount_entries = Fossil::parseMountInfo();
-    struct ScopedMountEntriesWipe {
-        std::vector<Fossil::MountInfoEntry> &entries;
-        decltype(wipe_mount_entry) &wipe_fn;
-        ~ScopedMountEntriesWipe() noexcept {
-            for (auto &e : entries) wipe_fn(e);
-            entries.clear();
-            entries.shrink_to_fit();
-        }
-    } wipe_entries{mount_entries, wipe_mount_entry};
 
     std::optional<Fossil::MountInfoEntry> clean_template_opt;
-    struct ScopedOptEntryWipe {
-        std::optional<Fossil::MountInfoEntry> &opt;
-        decltype(wipe_mount_entry) &wipe_fn;
-        ~ScopedOptEntryWipe() noexcept {
-            if (opt) wipe_fn(*opt);
-        }
-    } wipe_template{clean_template_opt, wipe_mount_entry};
 
     for (size_t i = 1; i < mount_entries.size(); ++i) {
         if (mount_entries[i - 1].target.find(anchor) != std::string::npos &&
@@ -1116,11 +1096,6 @@ void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor)
     LOGV("using preceding entry as the clean spoof template: '%s'", clean_entry.target.c_str());
 
     Fossil::MountInfoEntry bounded_entry = clean_entry;
-    struct ScopedBoundedWipe {
-        Fossil::MountInfoEntry &entry;
-        decltype(wipe_mount_entry) &wipe_fn;
-        ~ScopedBoundedWipe() noexcept { wipe_fn(entry); }
-    } wipe_bounded{bounded_entry, wipe_mount_entry};
     const size_t available_slot = suspicious_fossil.getFossilSize() + suspicious_fossil.getRemnantSize();
     const size_t max_until_end = static_cast<size_t>(search_to - suspicious_fossil.getStartAddress());
     const size_t max_capacity = std::min(available_slot, max_until_end);
