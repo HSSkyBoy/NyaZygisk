@@ -1,4 +1,8 @@
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cstdint>
 
 #include "daemon.hpp"
 #include "logging.hpp"
@@ -7,15 +11,26 @@
 #include "obfuscated_string.hpp"
 #include "system_server.hpp"
 #include "trace.hpp"
-#include "zygisk.hpp"
-#include "zn_loader.hpp"
 #include "zn_api.hpp"
+#include "zn_hook.hpp"
+#include "zn_loader.hpp"
+#include <lsplt.hpp>
+#include "zygisk.hpp"
 
 using namespace std;
 
-#include <unistd.h>
+#if defined(__aarch64__)
+// Naked tail target for the non-resident ZN_OTHER path. entry() musttail-branches here
+// with a matching signature (no UB function-pointer cast), and this body only emits a
+// direct `b munmap`: direct branches are not BTI-checked, no stack frame is built, and
+// LR still points at entry()'s caller, so munmap() returns straight to the tracer.
+[[gnu::naked, gnu::noinline]] int zn_munmap_tail(void *, size_t, const char *, TraceMode,
+                                                uint32_t) {
+    __asm__("b munmap");
+}
+#endif
 
-extern "C" [[gnu::visibility("default")]]
+extern "C" [[gnu::visibility("default")]] [[clang::no_stack_protector]]
 int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t config_bits) {
     LOGI("zygisk library injected, version %s [mode: %d]", ZKSU_VERSION, mode);
 
@@ -33,14 +48,48 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
             zn::loadModulesFromBootstrapFd(boot_fd);
             close(boot_fd);
         }
-        clean_self_linker_trace(1, 0, true);
+        uintptr_t reserved_base = 0;
+        size_t reserved_size = 0;
+        const bool linker_cleaned =
+            clean_self_linker_trace(1, 0, true, &reserved_base, &reserved_size);
         clean_libc_trace();
+        if (zn::hasResidentState() || modloader::HasLoadedImages()) {
+            if (is_anonymous_memory_enabled()) {
+                modloader::WithImagesLocked(
+                    [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
+                    nullptr);
+            }
+            return 1;
+        }
+        if (!linker_cleaned || addr == nullptr || size == 0) {
+            if (is_anonymous_memory_enabled()) {
+                modloader::WithImagesLocked(
+                    [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
+                    nullptr);
+            }
+            return 0;
+        }
+        size_t unmap_size = size;
+        if (reserved_base == reinterpret_cast<uintptr_t>(addr) && reserved_size > size) {
+            unmap_size = reserved_size;
+        }
+        zn::hook::trimIdleStorage();
+#if defined(__aarch64__)
+        static_cast<void>(lsplt::ResetState());
+        // Only clear the CFI shadow when the munmap below really happens.
+        clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(addr), unmap_size);
+        [[clang::musttail]] return zn_munmap_tail(addr, unmap_size, path, mode, config_bits);
+#else
+        // No tail-munmap on this ABI: stay mapped and anonymize ourselves, keeping the
+        // CFI shadow (kCfiUncheckedShadow) intact for the still-reachable library.
+        (void) unmap_size;
         if (is_anonymous_memory_enabled()) {
             modloader::WithImagesLocked(
                 [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
                 nullptr);
         }
-        return zn::hasResidentState() ? 1 : 0;
+        return 0;
+#endif
     }
 
     zygiskd::Init(path);

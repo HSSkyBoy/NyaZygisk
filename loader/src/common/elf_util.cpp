@@ -18,6 +18,7 @@
  */
 
 #include "elf_util.h"
+#include "maps_parse.hpp"
 
 #include <android/log.h>
 #include <fcntl.h>
@@ -31,8 +32,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstring>
 #include <unordered_set>
+
+#include "obfuscated_string.hpp"
 
 extern "C" {
 #include "xz.h"
@@ -118,17 +122,44 @@ static bool isElf(const uint8_t* p, size_t size) {
 // Resolve a library name (a bare soname like "libc.so" or an absolute path) to
 // the path of the file mapped into this process, via /proc/self/maps.
 std::string resolveMapPath(const char* name) {
+    if (name == nullptr || name[0] == '\0') return {};
     const bool want_basename = (strchr(name, '/') == nullptr);
-    for (const auto& m : parseMaps("self")) {
-        if (m.path.empty() || m.path[0] == '[') continue;
 
-        const char* basename = strrchr(m.path.c_str(), '/');
-        basename = basename ? basename + 1 : m.path.c_str();
+    std::array<char, 4096> io_buf{};
+    ScopedWipe wipe_io(io_buf);
+    FILE* f = fopen("/proc/self/maps", "re");
+    if (!f) return {};
+    setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
 
-        const bool match = want_basename ? (strcmp(basename, name) == 0) : (m.path == name);
-        if (match) return m.path;
+    std::array<char, 1024> line{};
+    ScopedWipe wipe_line(line);
+    std::array<char, 512> mpath{};
+    ScopedWipe wipe_mpath(mpath);
+
+    std::string resolved;
+    while (fgets(line.data(), static_cast<int>(line.size()), f) != nullptr) {
+        if (strchr(line.data(), '\n') == nullptr) {
+            int ch = 0;
+            while ((ch = fgetc(f)) != '\n' && ch != EOF) {
+            }
+        }
+        char perms[8] = {};
+        maps_parse::Fields f{};
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        if (n < 8 || mpath[0] == '\0' || mpath[0] == '[') continue;
+
+        const char* basename = strrchr(mpath.data(), '/');
+        basename = basename ? basename + 1 : mpath.data();
+
+        const bool match =
+            want_basename ? (strcmp(basename, name) == 0) : (strcmp(mpath.data(), name) == 0);
+        if (match) {
+            resolved = mpath.data();
+            break;
+        }
     }
-    return {};
+    fclose(f);
+    return resolved;
 }
 
 ElfImage::ElfImage(std::string path, uintptr_t base) : path_(std::move(path)), base_(base) {
@@ -382,10 +413,28 @@ uintptr_t ElfImage::runtimeLookup(const char* name, size_t* size) const {
     // layout). A fixed cap could walk past the mapping into unmapped memory.
     const uintptr_t symtab_address = reinterpret_cast<uintptr_t>(symtab);
     size_t max_syms = 0;
-    for (const auto& map : parseMaps("self")) {
-        if (symtab_address >= map.start && symtab_address < map.end) {
-            max_syms = static_cast<size_t>(map.end - symtab_address) / sizeof(ElfW(Sym));
-            break;
+    {
+        std::array<char, 4096> io_buf{};
+        ScopedWipe wipe_io(io_buf);
+        FILE* f = fopen("/proc/self/maps", "re");
+        if (f != nullptr) {
+            setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+            std::array<char, 1024> line{};
+            ScopedWipe wipe_line(line);
+            while (fgets(line.data(), static_cast<int>(line.size()), f) != nullptr) {
+                if (strchr(line.data(), '\n') == nullptr) {
+                    int ch = 0;
+                    while ((ch = fgetc(f)) != '\n' && ch != EOF) {
+                    }
+                }
+                uintptr_t start = 0, end = 0;
+                if (sscanf(line.data(), "%" SCNxPTR "-%" SCNxPTR, &start, &end) != 2) continue;
+                if (symtab_address >= start && symtab_address < end) {
+                    max_syms = static_cast<size_t>(end - symtab_address) / sizeof(ElfW(Sym));
+                    break;
+                }
+            }
+            fclose(f);
         }
     }
     const uintptr_t strtab_address = reinterpret_cast<uintptr_t>(strtab);
@@ -421,36 +470,42 @@ std::vector<MapEntry> parseMaps(const std::string& pid) {
 
 std::vector<MapEntry> parseMapsPath(const std::string& path) {
     std::vector<MapEntry> result;
+    std::array<char, 4096> io_buf{};
+    ScopedWipe wipe_io(io_buf);
     FILE* f = fopen(path.c_str(), "re");
     if (!f) return result;
+    setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
 
-    char* line = nullptr;
-    size_t cap = 0;
-    while (getline(&line, &cap, f) > 0) {
-        uintptr_t start = 0, end = 0, offset = 0;
-        unsigned int devmaj = 0, devmin = 0;
-        uint64_t inode = 0;
+    std::array<char, 1024> line{};
+    ScopedWipe wipe_line(line);
+    std::array<char, 512> mpath{};
+    ScopedWipe wipe_mpath(mpath);
+
+    while (fgets(line.data(), static_cast<int>(line.size()), f) != nullptr) {
+        if (strchr(line.data(), '\n') == nullptr) {
+            int ch = 0;
+            while ((ch = fgetc(f)) != '\n' && ch != EOF) {
+            }
+        }
         char perms[8] = {0};
-        char mpath[512] = {0};
+        maps_parse::Fields f{};
         // 7f000000-7f001000 r--p 00000000 fe:01 123 /path/to/lib.so
-        int n = sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s %" SCNxPTR " %x:%x %" SCNu64 " %511[^\n]",
-                       &start, &end, perms, &offset, &devmaj, &devmin, &inode, mpath);
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
         if (n < 7) continue;
 
         MapEntry e;
-        e.start = start;
-        e.end = end;
-        e.offset = offset;
-        e.dev = static_cast<dev_t>(makedev(devmaj, devmin));
-        e.inode = static_cast<ino_t>(inode);
+        e.start = f.start;
+        e.end = f.end;
+        e.offset = f.offset;
+        e.dev = static_cast<dev_t>(makedev(f.dev_major, f.dev_minor));
+        e.inode = static_cast<ino_t>(f.inode);
         e.is_private = (perms[3] == 'p');
         if (perms[0] == 'r') e.perms |= PROT_READ;
         if (perms[1] == 'w') e.perms |= PROT_WRITE;
         if (perms[2] == 'x') e.perms |= PROT_EXEC;
-        e.path = mpath;
+        e.path = (n >= 8) ? mpath.data() : "";
         result.push_back(std::move(e));
     }
-    free(line);
     fclose(f);
     return result;
 }
@@ -488,7 +543,53 @@ uintptr_t findLibraryBaseInMaps(const std::vector<MapEntry>& maps, const char* n
 }
 
 uintptr_t findLibraryBase(const char* name, size_t whole_size) {
-    return findLibraryBaseInMaps(parseMaps("self"), name, whole_size);
+    if (name == nullptr || name[0] == '\0') return 0;
+    const bool want_basename = (strchr(name, '/') == nullptr);
+    const long raw_pg = sysconf(_SC_PAGESIZE);
+    const uintptr_t pg = raw_pg > 0 ? static_cast<uintptr_t>(raw_pg) : 4096u;
+
+    std::array<char, 4096> io_buf{};
+    ScopedWipe wipe_io(io_buf);
+    FILE* f = fopen("/proc/self/maps", "re");
+    if (!f) return 0;
+    setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+
+    std::array<char, 1024> line{};
+    ScopedWipe wipe_line(line);
+    std::array<char, 512> mpath{};
+    ScopedWipe wipe_mpath(mpath);
+
+    uintptr_t base = 0;
+    while (fgets(line.data(), static_cast<int>(line.size()), f) != nullptr) {
+        if (strchr(line.data(), '\n') == nullptr) {
+            int ch = 0;
+            while ((ch = fgetc(f)) != '\n' && ch != EOF) {
+            }
+        }
+        char perms[8] = {};
+        maps_parse::Fields f{};
+        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        if (n < 8 || mpath[0] == '\0' || mpath[0] == '[') continue;
+        const uintptr_t start = f.start, end = f.end, offset = f.offset;
+
+        const char* basename = strrchr(mpath.data(), '/');
+        basename = basename ? basename + 1 : mpath.data();
+
+        const bool match =
+            want_basename ? (strcmp(basename, name) == 0) : (strcmp(mpath.data(), name) == 0);
+        if (!match) continue;
+
+        if (whole_size != 0) {
+            const uintptr_t span = end - start;
+            if (span >= whole_size && span - whole_size < pg) continue;
+        }
+        if (start >= offset) {
+            base = start - offset;
+            break;
+        }
+    }
+    fclose(f);
+    return base;
 }
 
 uintptr_t resolveLibrarySymbol(const char* lib_name, const char* symbol, size_t* size) {

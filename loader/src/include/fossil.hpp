@@ -18,6 +18,13 @@ struct MountInfoEntry {
     std::string filesystem_type;
     std::string mount_options;
     bool is_suspicious = false;
+
+    MountInfoEntry() = default;
+    MountInfoEntry(const MountInfoEntry&) = default;
+    MountInfoEntry(MountInfoEntry&&) noexcept = default;
+    MountInfoEntry& operator=(const MountInfoEntry& other);
+    MountInfoEntry& operator=(MountInfoEntry&& other) noexcept;
+    ~MountInfoEntry() noexcept;
 };
 
 /**
@@ -60,6 +67,11 @@ public:
      * fossil).
      */
     MountArgv(const MountInfoEntry& clean_entry, const char* target_address, uint32_t base_flags);
+    MountArgv(const MountArgv&) = default;
+    MountArgv(MountArgv&&) noexcept = default;
+    MountArgv& operator=(const MountArgv& other);
+    MountArgv& operator=(MountArgv&& other) noexcept;
+    ~MountArgv() noexcept;
 
     /**
      * @brief Scans a memory range for the first valid MountArgvFossil.

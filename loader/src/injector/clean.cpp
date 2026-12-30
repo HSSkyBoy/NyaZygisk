@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -28,6 +29,7 @@
 #endif
 
 #include "atexit.hpp"
+#include "maps_parse.hpp"
 #include "cfi.hpp"
 #include "daemon.hpp"
 #include "dl.hpp"
@@ -85,12 +87,16 @@ bool read_config_value(const char *key, char *out, size_t out_len) {
     memcpy(config_path, tmp_path, tmp_len);
     memcpy(config_path + tmp_len, kConfigName.data(), kConfigName.size() + 1);
     wipe_buffer(tmp_path);
+    std::array<char, 1024> io_buf{};
+    ScopedWipe wipe_io(io_buf);
     FILE *fp = fopen(config_path, "re");
     wipe_buffer(config_path);
     if (fp == nullptr) return false;
+    setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
 
     const size_t key_len = strlen(key);
     char line[128];
+    ScopedWipe wipe_line(line);
     bool found = false;
     while (fgets(line, sizeof(line), fp) != nullptr) {
         char *end = line + strlen(line);
@@ -325,8 +331,11 @@ std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
 [[nodiscard]] bool scan_cfi_maps(CfiShadowRange *out_shadow,
                                  std::vector<AddrSpan> *out_other_exec_spans = nullptr,
                                  uintptr_t exclude_base = 0, size_t exclude_size = 0) {
+    std::array<char, 4096> io_buf{};
+    ScopedWipe wipe_io(io_buf);
     ScopedFile fp{fopen("/proc/self/maps", "re")};
     if (!fp) return false;
+    setvbuf(fp.get(), io_buf.data(), _IOFBF, io_buf.size());
 
     const uintptr_t exclude_end =
         (exclude_size != 0 && exclude_size <= UINTPTR_MAX - exclude_base)
@@ -334,8 +343,14 @@ std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
             : exclude_base;
 
     std::array<char, 512> line{};
+    ScopedWipe wipe_line(line);
     CfiShadowRange run, best;
     while (fgets(line.data(), static_cast<int>(line.size()), fp.get()) != nullptr) {
+        if (strchr(line.data(), '\n') == nullptr) {
+            int ch = 0;
+            while ((ch = fgetc(fp.get())) != '\n' && ch != EOF) {
+            }
+        }
         unsigned long start = 0, end = 0;
         std::array<char, 5> perms{};
         if (sscanf(line.data(), "%lx-%lx %4s", &start, &end, perms.data()) < 3) continue;
@@ -946,28 +961,38 @@ int spoof_fd_maps(int fd, bool private_only) {
 
     MapRange ranges[64];
     int nr = 0;
-    FILE *fp = fopen("/proc/self/maps", "re");
-    if (fp == nullptr) return 0;
-    char line[512];
-    while (nr < 64 && fgets(line, sizeof(line), fp) != nullptr) {
-        unsigned long start = 0, end = 0;
-        unsigned int dev_major = 0, dev_minor = 0;
-        unsigned long inode = 0;
-        char perms[5] = {};
-        if (sscanf(line, "%lx-%lx %4s %*s %x:%x %lu", &start, &end, perms,
-                   &dev_major, &dev_minor, &inode) != 6)
-            continue;
-        if (makedev(dev_major, dev_minor) != st.st_dev ||
-            static_cast<ino_t>(inode) != st.st_ino)
-            continue;
-        if (private_only && perms[3] != 'p')
-            continue;
-        int prot = (perms[0] == 'r' ? PROT_READ : 0) |
-                   (perms[1] == 'w' ? PROT_WRITE : 0) |
-                   (perms[2] == 'x' ? PROT_EXEC : 0);
-        ranges[nr++] = {start, end, prot};
+    {
+        std::array<char, 4096> io_buf{};
+        ScopedWipe wipe_io(io_buf);
+        FILE *fp = fopen("/proc/self/maps", "re");
+        if (fp == nullptr) return 0;
+        setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+        char line[512];
+        ScopedWipe wipe_line(line);
+        while (nr < 64 && fgets(line, sizeof(line), fp) != nullptr) {
+            if (strchr(line, '\n') == nullptr) {
+                int ch = 0;
+                while ((ch = fgetc(fp)) != '\n' && ch != EOF) {
+                }
+            }
+            maps_parse::Fields f{};
+            char perms[8] = {};
+            char maps_path[512] = {};
+            ScopedWipe wipe_maps_path(maps_path);
+            if (maps_parse::parse_line(line, f, perms, maps_path) < 7)
+                continue;
+            if (makedev(f.dev_major, f.dev_minor) != st.st_dev ||
+                static_cast<ino_t>(f.inode) != st.st_ino)
+                continue;
+            if (private_only && perms[3] != 'p')
+                continue;
+            int prot = (perms[0] == 'r' ? PROT_READ : 0) |
+                       (perms[1] == 'w' ? PROT_WRITE : 0) |
+                       (perms[2] == 'x' ? PROT_EXEC : 0);
+            ranges[nr++] = {f.start, f.end, prot};
+        }
+        fclose(fp);
     }
-    fclose(fp);
 
     int done = anonymize_ranges(ranges, nr);
     LOGV("maps-spoof: anonymized %d/%d segment(s) for fd=%d", done, nr, fd);
@@ -979,21 +1004,32 @@ int spoof_virtual_maps(const char *path_substr, bool private_only, bool clear_wr
     MapRange ranges[64];
     int nr = 0;
 
-    FILE *fp = fopen("/proc/self/maps", "re");
-    if (fp == nullptr) return 0;
-    char line[512];
-    while (nr < 64 && fgets(line, sizeof(line), fp) != nullptr) {
-        if (strstr(line, path_substr) == nullptr) continue;
-        unsigned long start = 0, end = 0;
-        char perms[5] = {};
-        if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) != 3) continue;
-        if (private_only && perms[3] != 'p') continue;
-        int prot = (perms[0] == 'r' ? PROT_READ : 0) |
-                   (perms[1] == 'w' ? PROT_WRITE : 0) |
-                   (perms[2] == 'x' ? PROT_EXEC : 0);
-        ranges[nr++] = {start, end, prot};
+    {
+        std::array<char, 4096> io_buf{};
+        ScopedWipe wipe_io(io_buf);
+        FILE *fp = fopen("/proc/self/maps", "re");
+        if (fp == nullptr) return 0;
+        setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+        char line[512];
+        ScopedWipe wipe_line(line);
+        while (nr < 64 && fgets(line, sizeof(line), fp) != nullptr) {
+            if (strchr(line, '\n') == nullptr) {
+                int ch = 0;
+                while ((ch = fgetc(fp)) != '\n' && ch != EOF) {
+                }
+            }
+            if (strstr(line, path_substr) == nullptr) continue;
+            unsigned long start = 0, end = 0;
+            char perms[5] = {};
+            if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) != 3) continue;
+            if (private_only && perms[3] != 'p') continue;
+            int prot = (perms[0] == 'r' ? PROT_READ : 0) |
+                       (perms[1] == 'w' ? PROT_WRITE : 0) |
+                       (perms[2] == 'x' ? PROT_EXEC : 0);
+            ranges[nr++] = {start, end, prot};
+        }
+        fclose(fp);
     }
-    fclose(fp);
 
     int done = anonymize_ranges(ranges, nr, clear_write_permission);
     LOGV("maps-spoof: anonymized %d/%d segment(s) matching '%s'", done, nr, path_substr);
@@ -1039,8 +1075,12 @@ void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor)
         return;
     }
 
+    // MountInfoEntry wipes its four fields in ~MountInfoEntry(), so plain locals are
+    // enough here: the redundant Scoped*Wipe guards are gone.
     auto mount_entries = Fossil::parseMountInfo();
+
     std::optional<Fossil::MountInfoEntry> clean_template_opt;
+
     for (size_t i = 1; i < mount_entries.size(); ++i) {
         if (mount_entries[i - 1].target.find(anchor) != std::string::npos &&
             mount_entries[i].is_suspicious) {
@@ -1063,6 +1103,7 @@ void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor)
     Fossil::MountArgv clean_fossil_to_write(bounded_entry, suspicious_fossil.getStartAddress(),
                                             suspicious_fossil.getBaseFlags());
     if (clean_fossil_to_write.getFossilSize() > max_capacity) {
+        wipe_buffer(bounded_entry.mount_options);
         bounded_entry.mount_options = "rw,seclabel,relatime";
         clean_fossil_to_write = Fossil::MountArgv(bounded_entry, suspicious_fossil.getStartAddress(),
                                                   suspicious_fossil.getBaseFlags());

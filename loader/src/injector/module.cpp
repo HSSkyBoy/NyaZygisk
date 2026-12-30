@@ -98,7 +98,9 @@ bool ZygiskModule::RegisterModuleImpl(ApiTable *api, long *module) {
     if (api_version >= 4) {
         api->v4.pltHookCommit = []() {
             auto maps = scan_map_infos();
-            return lsplt::CommitHook(maps);
+            const bool ok = lsplt::CommitHook(maps);
+            wipe_map_infos(maps);
+            return ok;
         };
         api->v4.pltHookRegister = [](dev_t dev, ino_t inode, const char *symbol, void *fn,
                                      void **backup) {
@@ -237,7 +239,9 @@ bool ZygiskContext::plt_hook_commit() {
         register_info.clear();
         ignore_info.clear();
     }
-    return lsplt::CommitHook(maps);
+    const bool ok = lsplt::CommitHook(maps);
+    wipe_map_infos(maps);
+    return ok;
 }
 
 // -----------------------------------------------------------------
@@ -406,6 +410,14 @@ void ZygiskContext::fork_pre() {
     child_process = (pid == 0);
 
     if (!is_child()) return;
+
+    // Restore the real libandroid_runtime.so .text before any module callback runs. A
+    // module that scans /proc/self/maps for the r-xp VMA of libandroid_runtime.so (or
+    // inline-hooks it) must see the file-backed mapping, not our shadow copy, and ~ZygiskContext()
+    // would otherwise mremap the backup over whatever the module patched in.
+    if (g_hook != nullptr && g_hook->zygote_text_hooked) {
+        static_cast<void>(g_hook->restore_zygote_text_hook());
+    }
 
     // Suppress Bionic fdsan aborts in the child while closing stray FDs in fork_pre()
     // and sanitize_fds(); restore_fdsan() restores saved_fdsan_level immediately after.
@@ -657,6 +669,11 @@ static void scrub_bionic_mntbuf(std::string_view clean_mounts);
 
 void ZygiskContext::nativeSpecializeAppProcess_pre() {
     child_process = true;
+    // Same early restore as the forked children: this path specializes an already-existing
+    // process, so restore before run_modules_pre() touches libandroid_runtime.so.
+    if (g_hook != nullptr && g_hook->zygote_text_hooked) {
+        static_cast<void>(g_hook->restore_zygote_text_hook());
+    }
     process = env->GetStringUTFChars(args.app->nice_name, nullptr);
     LOGV("pre specialize [%s]", process);
     if (g_hook != nullptr) {
@@ -694,20 +711,14 @@ void ZygiskContext::nativeForkSystemServer_pre() {
     flags |= SERVER_FORK_AND_SPECIALIZE;
 
     if (g_hook != nullptr) {
-        // Re-read current main stack VMA bounds instead of cached_map_infos so
-        // mincore() in Fossil::MountArgv::find() always queries live stack pages.
-        for (const auto &map : scan_map_infos()) {
-            if (map.dev == 0 && map.inode == 0 && map.offset == 0 && map.is_private &&
-                map.path == "[anon:stack_and_tls:main]") {
-                if ((map.perms & PROT_READ) == 0) {
-                    LOGV("Skipping non-readable stack map at %p", reinterpret_cast<void *>(map.start));
-                    continue;
-                }
-                auto search_from = reinterpret_cast<char *>(map.start);
-                auto search_to = reinterpret_cast<char *>(map.end);
-                spoof_zygote_fossil(search_from, search_to, "ref_profiles");
-                break;
-            }
+        // Re-read current main stack VMA bounds via zero-heap-allocation scan
+        // so mincore() in Fossil::MountArgv::find() always queries live stack pages
+        // without leaking /proc/self/maps paths into zygote64's heap.
+        uintptr_t stack_start = 0;
+        uintptr_t stack_end = 0;
+        if (find_main_stack_bounds(&stack_start, &stack_end)) {
+            spoof_zygote_fossil(reinterpret_cast<char *>(stack_start),
+                                reinterpret_cast<char *>(stack_end), "ref_profiles");
         }
 
         static_cast<void>(g_hook->cache_clean_mount_namespace(/*force_recheck=*/true));

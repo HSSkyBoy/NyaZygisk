@@ -37,19 +37,6 @@ struct FcloseDeleter {
     void operator()(FILE* fp) const noexcept { fclose(fp); }
 };
 
-struct ScopedGetlineBuffer {
-    char* ptr = nullptr;
-    size_t cap = 0;
-
-    ScopedGetlineBuffer() noexcept = default;
-    ~ScopedGetlineBuffer() noexcept { free(ptr); }
-
-    ScopedGetlineBuffer(const ScopedGetlineBuffer&) = delete;
-    ScopedGetlineBuffer& operator=(const ScopedGetlineBuffer&) = delete;
-    ScopedGetlineBuffer(ScopedGetlineBuffer&&) = delete;
-    ScopedGetlineBuffer& operator=(ScopedGetlineBuffer&&) = delete;
-};
-
 [[nodiscard]] size_t system_page_size() noexcept {
     const long sz = sysconf(_SC_PAGESIZE);
     return sz > 0 ? static_cast<size_t>(sz) : 4096u;
@@ -94,6 +81,94 @@ struct ScopedGetlineBuffer {
 }
 
 }  // namespace
+
+MountInfoEntry& MountInfoEntry::operator=(const MountInfoEntry& other) {
+    if (this != &other) {
+        wipe_buffer(source);
+        wipe_buffer(target);
+        wipe_buffer(filesystem_type);
+        wipe_buffer(mount_options);
+        source = other.source;
+        target = other.target;
+        filesystem_type = other.filesystem_type;
+        mount_options = other.mount_options;
+        is_suspicious = other.is_suspicious;
+    }
+    return *this;
+}
+
+MountInfoEntry& MountInfoEntry::operator=(MountInfoEntry&& other) noexcept {
+    if (this != &other) {
+        wipe_buffer(source);
+        wipe_buffer(target);
+        wipe_buffer(filesystem_type);
+        wipe_buffer(mount_options);
+        source = std::move(other.source);
+        target = std::move(other.target);
+        filesystem_type = std::move(other.filesystem_type);
+        mount_options = std::move(other.mount_options);
+        is_suspicious = other.is_suspicious;
+        other.is_suspicious = false;
+    }
+    return *this;
+}
+
+MountInfoEntry::~MountInfoEntry() noexcept {
+    wipe_buffer(source);
+    wipe_buffer(target);
+    wipe_buffer(filesystem_type);
+    wipe_buffer(mount_options);
+}
+
+MountArgv& MountArgv::operator=(const MountArgv& other) {
+    if (this != &other) {
+        wipe_buffer(m_source);
+        wipe_buffer(m_target);
+        wipe_buffer(m_filesystem_type);
+        wipe_buffer(m_mount_options);
+        m_start_address = other.m_start_address;
+        m_source = other.m_source;
+        m_target = other.m_target;
+        m_filesystem_type = other.m_filesystem_type;
+        m_mount_options = other.m_mount_options;
+        m_base_flags = other.m_base_flags;
+        m_fossil_size = other.m_fossil_size;
+        m_remnant_size = other.m_remnant_size;
+        m_valid = other.m_valid;
+    }
+    return *this;
+}
+
+MountArgv& MountArgv::operator=(MountArgv&& other) noexcept {
+    if (this != &other) {
+        wipe_buffer(m_source);
+        wipe_buffer(m_target);
+        wipe_buffer(m_filesystem_type);
+        wipe_buffer(m_mount_options);
+        m_start_address = other.m_start_address;
+        m_source = std::move(other.m_source);
+        m_target = std::move(other.m_target);
+        m_filesystem_type = std::move(other.m_filesystem_type);
+        m_mount_options = std::move(other.m_mount_options);
+        m_base_flags = other.m_base_flags;
+        m_fossil_size = other.m_fossil_size;
+        m_remnant_size = other.m_remnant_size;
+        m_valid = other.m_valid;
+        other.m_start_address = nullptr;
+        other.m_base_flags = 0;
+        other.m_fossil_size = 0;
+        other.m_remnant_size = 0;
+        other.m_valid = false;
+    }
+    return *this;
+}
+
+MountArgv::~MountArgv() noexcept {
+    wipe_buffer(m_source);
+    wipe_buffer(m_target);
+    wipe_buffer(m_filesystem_type);
+    wipe_buffer(m_mount_options);
+}
 
 MountArgv::MountArgv(const char* start, const char* search_limit) {
     parseFromMemory(start, search_limit);
@@ -230,6 +305,10 @@ size_t MountArgv::getFossilSize() const { return m_fossil_size; }
 const char* MountArgv::getStartAddress() const { return m_start_address; }
 
 void MountArgv::dump(const char* summary) const {
+#if defined(ZYGISK_INJECTOR_NO_LOG) || defined(LOG_DISABLED) || defined(NDEBUG)
+    (void)summary;
+    return;
+#else
     if (!m_valid) {
         LOGD("MountArgvFossil is not valid.");
         return;
@@ -238,6 +317,7 @@ void MountArgv::dump(const char* summary) const {
     std::string text(m_source.size() + m_target.size() + m_filesystem_type.size() +
                          m_mount_options.size() + 512,
                      '\0');
+    ScopedWipe wipe_text(text);
     int len = snprintf(text.data(), text.size(),
                        "--- Parsed Mount Argument Vector Fossil ---\n"
                        "\tStart Address:\t%p\n"
@@ -256,6 +336,7 @@ void MountArgv::dump(const char* summary) const {
 
     // Issue a single, atomic log call with the fully formatted string.
     LOGV("%s\n%s", summary, text.c_str());
+#endif
 }
 
 // --- Private Implementation ---
@@ -316,11 +397,6 @@ bool MountArgv::passesHeuristics() const {
 
 // --- Standalone Function Implementations ---
 
-static void trim_leading(std::string& s) {
-    s.erase(s.begin(),
-            std::find_if(s.begin(), s.end(), [](unsigned char ch) { return !std::isspace(ch); }));
-}
-
 // Pops the next whitespace-delimited token off the front of `s`.
 static std::string_view next_token(std::string_view& s) {
     size_t begin = 0;
@@ -332,17 +408,17 @@ static std::string_view next_token(std::string_view& s) {
     return token;
 }
 
-static MountInfoEntry parseMountInfoLine(const std::string& line) {
+static MountInfoEntry parseMountInfoLine(std::string_view line) {
     MountInfoEntry entry;
 
     // The separator " - " divides the line into two main parts.
     size_t separator_pos = line.find(" - ");
-    if (separator_pos == std::string::npos) {
+    if (separator_pos == std::string_view::npos) {
         return entry;  // Malformed line
     }
 
     // Part 1: Before the separator. Contains the target mount point.
-    std::string_view before(line.data(), separator_pos);
+    std::string_view before = line.substr(0, separator_pos);
 
     // The mountinfo format has fixed fields before the target.
     // We must read and discard the first four fields to isolate the fifth.
@@ -355,26 +431,31 @@ static MountInfoEntry parseMountInfoLine(const std::string& line) {
     entry.target = std::string(next_token(before));
 
     // Part 2: After the separator. Contains fs-type, source, and superblock options.
-    std::string_view after(line.data() + separator_pos + 3, line.size() - separator_pos - 3);
+    std::string_view after = line.substr(separator_pos + 3);
 
     // The first token is the filesystem type, the second is the source device.
     entry.filesystem_type = std::string(next_token(after));
     entry.source = std::string(next_token(after));
 
     // Everything that remains on the line is the superblock options.
+    while (!after.empty() && std::isspace(static_cast<unsigned char>(after.front()))) {
+        after.remove_prefix(1);
+    }
     entry.mount_options = std::string(after);
-    trim_leading(entry.mount_options);  // Remove any leading space left after the source.
 
     return entry;
 }
 
 std::vector<MountInfoEntry> parseMountInfo() {
     std::vector<MountInfoEntry> entries;
+    std::array<char, 4096> io_buf{};
+    ScopedWipe wipe_io(io_buf);
     std::unique_ptr<FILE, FcloseDeleter> mountinfo_file{fopen("/proc/self/mountinfo", "re")};
     if (!mountinfo_file) {
         LOGE("failed to open /proc/self/mountinfo");
         return entries;
     }
+    setvbuf(mountinfo_file.get(), io_buf.data(), _IOFBF, io_buf.size());
 
     char kw_ksu_buf[kKwKsu.size()];
     ScopedWipe wipe_ksu(kw_ksu_buf);
@@ -398,15 +479,22 @@ std::vector<MountInfoEntry> parseMountInfo() {
         kKwLoopDev.decode(kw_loop_buf),
     };
 
-    std::string line;
-    ScopedGetlineBuffer raw_line;
-    ssize_t raw_len;
-    while ((raw_len = getline(&raw_line.ptr, &raw_line.cap, mountinfo_file.get())) != -1) {
-        if (raw_len > 0 && raw_line.ptr[raw_len - 1] == '\n') raw_len--;
-        line.assign(raw_line.ptr, static_cast<size_t>(raw_len));
-        MountInfoEntry entry = parseMountInfoLine(line);
+    std::array<char, 4096> raw_line{};
+    ScopedWipe wipe_raw(raw_line);
+    while (fgets(raw_line.data(), static_cast<int>(raw_line.size()), mountinfo_file.get()) !=
+           nullptr) {
+        size_t raw_len = strlen(raw_line.data());
+        if (raw_len == raw_line.size() - 1 && raw_line[raw_len - 1] != '\n') {
+            int ch = 0;
+            while ((ch = fgetc(mountinfo_file.get())) != '\n' && ch != EOF) {
+            }
+        }
+        while (raw_len > 0 && (raw_line[raw_len - 1] == '\n' || raw_line[raw_len - 1] == '\r')) {
+            raw_line[--raw_len] = '\0';
+        }
+        const std::string_view line_view(raw_line.data(), raw_len);
+        MountInfoEntry entry = parseMountInfoLine(line_view);
 
-        const std::string_view line_view(line);
         for (const std::string_view keyword : keywords) {
             if (line_view.find(keyword) != std::string_view::npos) {
                 entry.is_suspicious = true;

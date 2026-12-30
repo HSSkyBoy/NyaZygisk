@@ -367,6 +367,14 @@ void hyosInstallHooksLocked() {
     // 1. Locate hyos_spawner main executable base & inode for PLT hooking.
     if (g_spawner_inode.load(std::memory_order_acquire) == 0) {
         auto maps = parseMaps("self");
+        struct ScopedWipeMaps {
+            std::vector<MapEntry>& v;
+            ~ScopedWipeMaps() noexcept {
+                for (auto& m : v) wipe_buffer(m.path);
+                v.clear();
+                v.shrink_to_fit();
+            }
+        } wipe_maps{maps};
         for (const auto& m : maps) {
             if (m.offset == 0 && m.inode != 0 &&
                 (m.path == "/system_ext/bin/hyos_spawner" ||
