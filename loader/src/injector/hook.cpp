@@ -90,12 +90,12 @@ scan_target_map_infos(std::initializer_list<std::string_view> path_suffixes) {
             while ((ch = fgetc(f)) != '\n' && ch != EOF) {
             }
         }
-        maps_parse::Fields f{};
+        maps_parse::Fields fields{};
         char perms[8] = {};
-        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
-        const uintptr_t start = f.start, end = f.end, offset = f.offset;
-        const unsigned int devmaj = f.dev_major, devmin = f.dev_minor;
-        const uint64_t inode = f.inode;
+        const int n = maps_parse::parse_line(line.data(), fields, perms, mpath.data());
+        const uintptr_t start = fields.start, end = fields.end, offset = fields.offset;
+        const unsigned int devmaj = fields.dev_major, devmin = fields.dev_minor;
+        const uint64_t inode = fields.inode;
         if (n < 7) {
             cont_end = 0;
             continue;
@@ -166,12 +166,12 @@ bool find_main_stack_bounds(uintptr_t *out_start, uintptr_t *out_end) {
             while ((ch = fgetc(f)) != '\n' && ch != EOF) {
             }
         }
-        maps_parse::Fields f{};
+        maps_parse::Fields fields{};
         char perms[8] = {};
-        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
-        const uintptr_t start = f.start, end = f.end, offset = f.offset;
-        const unsigned int devmaj = f.dev_major, devmin = f.dev_minor;
-        const uint64_t inode = f.inode;
+        const int n = maps_parse::parse_line(line.data(), fields, perms, mpath.data());
+        const uintptr_t start = fields.start, end = fields.end, offset = fields.offset;
+        const unsigned int devmaj = fields.dev_major, devmin = fields.dev_minor;
+        const uint64_t inode = fields.inode;
         if (n < 8) continue;
         if (devmaj != 0 || devmin != 0 || inode != 0 || offset != 0) continue;
         if (perms[3] != 'p') continue;
@@ -553,8 +553,11 @@ ZygiskContext::~ZygiskContext() {
                     [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
                     nullptr);
             }
-            delete g_hook;
-            g_hook = nullptr;
+            // Only free g_hook if .text is no longer detoured into our JNI hook lambdas.
+            if (!g_hook->zygote_text_hooked) {
+                delete g_hook;
+                g_hook = nullptr;
+            }
         } else {
             // Unhook all libandroid_runtime.so PLT hooks immediately while keeping
             // libart.so:pthread_attr_setstacksize armed (should_unmap == true) so
@@ -587,12 +590,19 @@ HookContext::~HookContext() {
     wipe_buffer(reinterpret_cast<char *>(zygote_methods.data()), sizeof(zygote_methods));
     wipe_buffer(reinterpret_cast<char *>(zygote_text_patch_addrs.data()),
                 sizeof(zygote_text_patch_addrs));
+    wipe_buffer(reinterpret_cast<char *>(zygote_text_orig_fns.data()),
+                sizeof(zygote_text_orig_fns));
+    wipe_buffer(reinterpret_cast<char *>(zygote_text_patch_idx.data()),
+                sizeof(zygote_text_patch_idx));
+    zygote_text_tramp_base = 0;
     zygote_text_orig = 0;
     zygote_text_backup = 0;
     zygote_text_size = 0;
     zygote_text_orig_prot = 0;
     zygote_text_hooked = false;
+    zygote_text_hook_used = false;
     zygote_text_patch_count = 0;
+    teardown_armed = false;
     start_addr = nullptr;
     block_size = 0;
 }
@@ -782,8 +792,8 @@ constexpr size_t kTrampolineBytes = 24;
 // mremap via the raw syscall so the two-call .text swap window carries no libc bookkeeping.
 static void *raw_mremap(void *old_addr, size_t old_size, size_t new_size, int flags,
                         void *new_addr) noexcept {
-    return reinterpret_cast<void *>(
-        syscall(__NR_mremap, old_addr, old_size, new_size, flags, new_addr));
+    return reinterpret_cast<void *>(syscall(__NR_mremap, old_addr, old_size, new_size,
+                                            static_cast<unsigned long>(flags), new_addr));
 }
 
 struct RuntimeTextVmaInfo {
@@ -859,12 +869,12 @@ static bool find_android_runtime_text_vma(RuntimeTextVmaInfo &out) noexcept {
             in_target_text = false;
             continue;
         }
-        maps_parse::Fields f{};
+        maps_parse::Fields fields{};
         char perms[8] = {};
-        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
-        const uintptr_t start = f.start, end = f.end, offset = f.offset;
-        const unsigned int devmaj = f.dev_major, devmin = f.dev_minor;
-        const uint64_t inode = f.inode;
+        const int n = maps_parse::parse_line(line.data(), fields, perms, mpath.data());
+        const uintptr_t start = fields.start, end = fields.end, offset = fields.offset;
+        const unsigned int devmaj = fields.dev_major, devmin = fields.dev_minor;
+        const uint64_t inode = fields.inode;
         if (n < 7) continue;
         // A new VMA header terminates the previous smaps block.
         in_target_text = false;

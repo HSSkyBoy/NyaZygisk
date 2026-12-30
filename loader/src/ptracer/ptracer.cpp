@@ -1049,6 +1049,13 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             return false;
         }
         boot_thread.join();
+        // The non-resident ZN_OTHER path tail-calls munmap(); a failed munmap returns -1,
+        // which must not be mistaken for a successful hook report.
+        if (static_cast<int32_t>(reported) < 0) {
+            LOGE("ZN_OTHER: self-munmap failed in pid %d; library left mapped", pid);
+            if (hooked != nullptr) *hooked = false;
+            return true;
+        }
         if (hooked != nullptr) {
             *hooked = static_cast<uint32_t>(reported) != 0;
         }
@@ -1135,14 +1142,6 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                                reinterpret_cast<uintptr_t>(libc_return_addr), args, nullptr,
                                init_call_timeout, init_honor_abort);
         }
-        if (hooked != nullptr) *hooked = false;
-        return true;
-    }
-
-    // The non-resident ZN_OTHER path tail-calls munmap(); a failed munmap returns (uintptr_t)-1,
-    // which must not be mistaken for a successful hook report.
-    if (mode == TraceMode::ZN_OTHER && reported == static_cast<uintptr_t>(-1)) {
-        LOGE("ZN_OTHER: self-munmap failed in pid %d; library left mapped", pid);
         if (hooked != nullptr) *hooked = false;
         return true;
     }

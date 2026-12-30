@@ -144,8 +144,8 @@ std::string resolveMapPath(const char* name) {
             }
         }
         char perms[8] = {};
-        maps_parse::Fields f{};
-        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        maps_parse::Fields fields{};
+        const int n = maps_parse::parse_line(line.data(), fields, perms, mpath.data());
         if (n < 8 || mpath[0] == '\0' || mpath[0] == '[') continue;
 
         const char* basename = strrchr(mpath.data(), '/');
@@ -488,17 +488,17 @@ std::vector<MapEntry> parseMapsPath(const std::string& path) {
             }
         }
         char perms[8] = {0};
-        maps_parse::Fields f{};
+        maps_parse::Fields fields{};
         // 7f000000-7f001000 r--p 00000000 fe:01 123 /path/to/lib.so
-        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        const int n = maps_parse::parse_line(line.data(), fields, perms, mpath.data());
         if (n < 7) continue;
 
         MapEntry e;
-        e.start = f.start;
-        e.end = f.end;
-        e.offset = f.offset;
-        e.dev = static_cast<dev_t>(makedev(f.dev_major, f.dev_minor));
-        e.inode = static_cast<ino_t>(f.inode);
+        e.start = fields.start;
+        e.end = fields.end;
+        e.offset = fields.offset;
+        e.dev = static_cast<dev_t>(makedev(fields.dev_major, fields.dev_minor));
+        e.inode = static_cast<ino_t>(fields.inode);
         e.is_private = (perms[3] == 'p');
         if (perms[0] == 'r') e.perms |= PROT_READ;
         if (perms[1] == 'w') e.perms |= PROT_WRITE;
@@ -567,10 +567,10 @@ uintptr_t findLibraryBase(const char* name, size_t whole_size) {
             }
         }
         char perms[8] = {};
-        maps_parse::Fields f{};
-        const int n = maps_parse::parse_line(line.data(), f, perms, mpath.data());
+        maps_parse::Fields fields{};
+        const int n = maps_parse::parse_line(line.data(), fields, perms, mpath.data());
         if (n < 8 || mpath[0] == '\0' || mpath[0] == '[') continue;
-        const uintptr_t start = f.start, end = f.end, offset = f.offset;
+        const uintptr_t start = fields.start, end = fields.end, offset = fields.offset;
 
         const char* basename = strrchr(mpath.data(), '/');
         basename = basename ? basename + 1 : mpath.data();

@@ -24,8 +24,8 @@ using namespace std;
 // with a matching signature (no UB function-pointer cast), and this body only emits a
 // direct `b munmap`: direct branches are not BTI-checked, no stack frame is built, and
 // LR still points at entry()'s caller, so munmap() returns straight to the tracer.
-[[gnu::naked, gnu::noinline]] int zn_munmap_tail(void *, size_t, const char *, TraceMode,
-                                                uint32_t) {
+[[gnu::naked, gnu::noinline]] static int zn_munmap_tail(void *, size_t, const char *, TraceMode,
+                                                        uint32_t) {
     __asm__("b munmap");
 }
 #endif

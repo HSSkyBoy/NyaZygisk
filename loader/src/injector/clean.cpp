@@ -969,27 +969,27 @@ int spoof_fd_maps(int fd, bool private_only) {
         setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
         char line[512];
         ScopedWipe wipe_line(line);
+        char maps_path[512] = {};
+        ScopedWipe wipe_maps_path(maps_path);
         while (nr < 64 && fgets(line, sizeof(line), fp) != nullptr) {
             if (strchr(line, '\n') == nullptr) {
                 int ch = 0;
                 while ((ch = fgetc(fp)) != '\n' && ch != EOF) {
                 }
             }
-            maps_parse::Fields f{};
+            maps_parse::Fields fields{};
             char perms[8] = {};
-            char maps_path[512] = {};
-            ScopedWipe wipe_maps_path(maps_path);
-            if (maps_parse::parse_line(line, f, perms, maps_path) < 7)
+            if (maps_parse::parse_line(line, fields, perms, maps_path) < 7)
                 continue;
-            if (makedev(f.dev_major, f.dev_minor) != st.st_dev ||
-                static_cast<ino_t>(f.inode) != st.st_ino)
+            if (makedev(fields.dev_major, fields.dev_minor) != st.st_dev ||
+                static_cast<ino_t>(fields.inode) != st.st_ino)
                 continue;
             if (private_only && perms[3] != 'p')
                 continue;
             int prot = (perms[0] == 'r' ? PROT_READ : 0) |
                        (perms[1] == 'w' ? PROT_WRITE : 0) |
                        (perms[2] == 'x' ? PROT_EXEC : 0);
-            ranges[nr++] = {f.start, f.end, prot};
+            ranges[nr++] = {fields.start, fields.end, prot};
         }
         fclose(fp);
     }
