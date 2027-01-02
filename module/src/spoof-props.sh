@@ -32,16 +32,44 @@ fi
 
 LOCK_DIR="$TMP_PATH/.spoof.lock"
 CUR_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  stale=false
+
+check_lock_state() {
   if [ -n "$CUR_BOOT" ] && [ -f "$LOCK_DIR/boot_id" ] && [ "$(cat "$LOCK_DIR/boot_id" 2>/dev/null)" != "$CUR_BOOT" ]; then
-    stale=true
-  elif [ -f "$LOCK_DIR/pid" ]; then
+    lock_state=stale
+    return
+  fi
+  if [ -f "$LOCK_DIR/pid" ]; then
     lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
     case "$lock_pid" in
-      ""|*[!0-9]*) ;;
-      *) [ ! -d "/proc/$lock_pid" ] && stale=true ;;
+      ""|*[!0-9]*)
+        lock_state=incomplete
+        return
+        ;;
+      *)
+        if [ ! -d "/proc/$lock_pid" ]; then
+          lock_state=stale
+        else
+          lock_state=live
+        fi
+        return
+        ;;
     esac
+  fi
+  lock_state=incomplete
+}
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  stale=false
+  check_lock_state
+  if [ "$lock_state" = incomplete ]; then
+    sleep 1
+    check_lock_state
+    if [ "$lock_state" = incomplete ]; then
+      stale=true
+    fi
+  fi
+  if [ "$lock_state" = stale ]; then
+    stale=true
   fi
   if [ "$stale" = true ]; then
     rm -rf -- "$LOCK_DIR" 2>/dev/null || true
@@ -50,7 +78,10 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     exit 0
   fi
 fi
-trap 'rm -rf -- "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+cleanup_lock() { rm -rf -- "$LOCK_DIR" 2>/dev/null || true; }
+trap 'cleanup_lock' EXIT
+trap 'cleanup_lock; trap - INT; exit 130' INT
+trap 'cleanup_lock; trap - TERM; exit 143' TERM
 [ -n "$CUR_BOOT" ] && printf '%s\n' "$CUR_BOOT" > "$LOCK_DIR/boot_id" 2>/dev/null || true
 printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
 
@@ -68,6 +99,7 @@ if [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]; then
 fi
 
 EXISTING_PROPS=$(run_resetprop_list || getprop 2>/dev/null || true)
+[ -n "$EXISTING_PROPS" ] || EXISTING_PROPS=$(getprop 2>/dev/null || true)
 
 prop_exists() {
   case "$EXISTING_PROPS" in
@@ -214,7 +246,7 @@ done < "$SPOOF_FILE"
 if [ "$has_entries" = true ] && [ "$has_vbmeta_digest" = false ]; then
   cur_digest=$(run_resetprop_get "ro.boot.vbmeta.digest" || true)
   if ! is_valid_vbmeta_digest "$cur_digest" && [ -r /dev/urandom ]; then
-    digest=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\n')
+    digest=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\r\n')
     if is_valid_vbmeta_digest "$digest"; then
       run_resetprop_n "ro.boot.vbmeta.digest" "$digest"
     fi

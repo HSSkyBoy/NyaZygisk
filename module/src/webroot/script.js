@@ -952,7 +952,7 @@ function unifiedStatusCommand(boundary) {
     '        [ -n "$v" ] && break',
     '      fi',
     '    done',
-    '  elif pidof apd >/dev/null 2>&1 || [ -x /data/adb/apd ]; then',
+    '  elif pidof apd >/dev/null 2>&1; then',
     '    r="APatch"',
     '    for b in apd /data/adb/apd; do',
     '      if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
@@ -969,6 +969,9 @@ function unifiedStatusCommand(boundary) {
     '      fi',
     '    done',
     '    case "$v" in *[Ss][Uu][Kk][Ii][Ss][Uu]*) r="SukiSU" ;; esac',
+    '  elif [ -x /data/adb/apd ]; then',
+    '    r="APatch"',
+    '    v=$(/data/adb/apd -V 2>/dev/null | head -n 1)',
     '  fi',
     '  printf "root=%s\\n" "$r"',
     '  [ -n "$v" ] && printf "version_text=%s\\n" "$v"',
@@ -1196,7 +1199,7 @@ function runningProcsCommand() {
 // allowed key and a value made only of [A-Za-z0-9_.,].
 function setConfigValue(key, value) {
   const exec = getExec();
-  if (!exec || !ALLOWED_CONFIG_KEYS.has(key) || !/^[A-Za-z0-9_.,]*$/.test(value)) {
+  if (!exec || !ALLOWED_CONFIG_KEYS.has(key) || typeof value !== "string" || !/^[A-Za-z0-9_.,]*$/.test(value)) {
     return Promise.resolve({ code: 1 });
   }
   const withProcs = key === "exclude_apps" || key === "exclude_unmount";
@@ -1468,7 +1471,7 @@ function syncPendingPollTimer() {
 function appsCommand(includePmList) {
   const parts = [];
   if (includePmList) {
-    parts.push('pm list packages -3 2>/dev/null');
+    parts.push('pm list packages -3 2>/dev/null || cmd package list packages -3 2>/dev/null');
   }
   parts.push(
     'echo "---UIDS---"',

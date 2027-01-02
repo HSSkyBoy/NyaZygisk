@@ -17,6 +17,10 @@ function getBridge() {
 }
 
 function normalizeResult(result) {
+  if (typeof result === "string") {
+    return { code: 0, errno: 0, stdout: result, stderr: "" };
+  }
+
   if (!result) {
     return { code: 1, errno: 1, stdout: "", stderr: "Empty bridge result" };
   }
@@ -65,21 +69,25 @@ function shellQuote(value) {
 function buildExecOptions(options = {}) {
   const { timeoutMs, env, ...rest } = options || {};
   const mergedPath = env && env.PATH ? `${env.PATH}:${DEFAULT_EXEC_PATH}` : DEFAULT_EXEC_PATH;
+  const execOptions = { ...rest };
+  if (env && typeof env === "object") {
+    const cleanEnv = { ...env };
+    if (!Object.prototype.hasOwnProperty.call(cleanEnv, "PATH") || cleanEnv.PATH === undefined) {
+      delete cleanEnv.PATH;
+    }
+    if (Object.keys(cleanEnv).length > 0) {
+      execOptions.env = cleanEnv;
+    }
+  }
   return {
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : EXEC_TIMEOUT_MS,
     mergedPath,
-    execOptions: {
-      ...rest,
-      env: {
-        ...(env || {}),
-        PATH: mergedPath,
-      },
-    },
+    execOptions,
   };
 }
 
 function prependPathExport(command, pathValue) {
-  return `PATH=${shellQuote(pathValue)}:$PATH; export PATH\n${command}`;
+  return `PATH=${shellQuote(pathValue)}\${PATH:+:\$PATH}; export PATH\n${command}`;
 }
 
 async function callExec(bridge, command, options = {}) {
@@ -88,7 +96,8 @@ async function callExec(bridge, command, options = {}) {
   }
 
   const { timeoutMs, mergedPath, execOptions } = buildExecOptions(options);
-  const oneArgCommand = prependPathExport(command, mergedPath);
+  const wrappedCommand = prependPathExport(command, mergedPath);
+  const isOneArg = bridge.exec.length === 1;
 
   return new Promise((resolve, reject) => {
     const callbackName = getUniqueCallbackName("exec");
@@ -112,7 +121,7 @@ async function callExec(bridge, command, options = {}) {
       callback();
     };
 
-    const handleDirectReturn = (value) => {
+    const handleDirectReturn = (value, allowNullAsync) => {
       if (value && typeof value.then === "function") {
         value.then(
           (resolved) => settle(() => resolve(normalizeResult(resolved))),
@@ -120,11 +129,11 @@ async function callExec(bridge, command, options = {}) {
         );
         return true;
       }
-      if (value !== undefined) {
-        settle(() => resolve(normalizeResult(value)));
-        return true;
+      if (value === undefined || (allowNullAsync && value === null)) {
+        return false;
       }
-      return false;
+      settle(() => resolve(normalizeResult(value)));
+      return true;
     };
 
     window[callbackName] = (errno, stdout, stderr) => {
@@ -138,24 +147,23 @@ async function callExec(bridge, command, options = {}) {
     try {
       // Sync / 1-arg bridges accept only `(command)`; KernelSU / APatch / WebUIX
       // callback bridges accept `(command, optionsJson, callbackName)`.
-      const result =
-        bridge.exec.length === 1
-          ? bridge.exec(oneArgCommand)
-          : bridge.exec(command, JSON.stringify(execOptions), callbackName);
-      if (handleDirectReturn(result)) {
+      const result = isOneArg
+        ? bridge.exec(wrappedCommand)
+        : bridge.exec(wrappedCommand, JSON.stringify(execOptions), callbackName);
+      if (handleDirectReturn(result, !isOneArg)) {
         return;
       }
       // Async callback bridge: wait for `window[callbackName]` up to `timeoutMs`
       // without ever re-executing the command.
     } catch (error) {
-      if (bridge.exec.length === 1) {
+      if (isOneArg) {
         settle(() => reject(error));
         return;
       }
       // Fall back to 1-arg invocation only when the 3-arg call itself threw synchronously.
       try {
-        const fallbackResult = bridge.exec(oneArgCommand);
-        if (!handleDirectReturn(fallbackResult)) {
+        const fallbackResult = bridge.exec(wrappedCommand);
+        if (!handleDirectReturn(fallbackResult, false)) {
           settle(() => reject(error));
         }
       } catch (fallbackError) {
