@@ -10,7 +10,7 @@
 use anyhow::Result;
 use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
-    sendto, socket_with,
+    send, socket_with,
 };
 use rustix::thread as rustix_thread;
 use std::ffi::CString;
@@ -282,6 +282,63 @@ pub fn peer_cred(stream: &UnixStream) -> Option<libc::ucred> {
 /// cannot be spoofed by the client.
 pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
     peer_cred(stream).map(|cred| cred.uid)
+}
+
+fn is_system_server_selinux_context(ctx: &str) -> bool {
+    let trimmed = ctx.trim_end_matches('\0').trim();
+    let mut parts = trimmed.split(':');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(user), Some(role), Some("system_server")) if !user.is_empty() && !role.is_empty()
+    )
+}
+
+fn peer_sec_errno_allows_fallback(raw_errno: Option<i32>) -> bool {
+    matches!(
+        raw_errno,
+        Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::ENOSYS)
+    )
+}
+
+/// Verifies via `SO_PEERSEC` that a `uid == AID_SYSTEM` peer has SELinux context type
+/// `system_server` (works in both enforcing and permissive modes).
+///
+/// Falls back to `true` ONLY when the kernel does not support `SO_PEERSEC`
+/// (`ENOPROTOOPT | EOPNOTSUPP | ENOSYS`). Retries on `ERANGE` with the kernel-reported
+/// length and fails closed (`false`) on all other errors or non-matching contexts.
+pub fn peer_is_trusted_system_server(stream: &UnixStream) -> bool {
+    const MAX_PEERSEC_LEN: usize = 4096;
+    let mut buf = vec![0u8; 256];
+    for attempt in 0..2 {
+        let mut len = buf.len() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERSEC,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            let actual = (len as usize).min(buf.len());
+            let Ok(ctx) = std::str::from_utf8(&buf[..actual]) else {
+                return false;
+            };
+            return is_system_server_selinux_context(ctx);
+        }
+        let raw_err = std::io::Error::last_os_error().raw_os_error();
+        if raw_err == Some(libc::ERANGE) && attempt == 0 {
+            let needed = len as usize;
+            if needed == 0 || needed > MAX_PEERSEC_LEN {
+                return false;
+            }
+            buf.resize(needed, 0);
+            continue;
+        }
+        return peer_sec_errno_allows_fallback(raw_err);
+    }
+    false
 }
 
 const SYSTEM_FILE_SELINUX_CONTEXT: &[u8] = b"u:object_r:system_file:s0\0";
@@ -696,8 +753,21 @@ pub fn unix_datagram_sendto(name: &str, buf: &[u8]) -> Result<()> {
         SocketFlags::CLOEXEC,
         None,
     )?;
-    connect(&socket, &addr)?;
-    sendto(socket, buf, SendFlags::empty(), &addr)?;
+    let _ = set_socket_sndtimeo(socket.as_raw_fd(), std::time::Duration::from_secs(2));
+    loop {
+        match connect(&socket, &addr) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    loop {
+        match send(&socket, buf, SendFlags::NOSIGNAL) {
+            Ok(_) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
 }
 
@@ -711,10 +781,10 @@ pub fn hide_cmdline() {
     let Ok(stat) = fs::read_to_string("/proc/self/stat") else {
         return;
     };
-    let Some(rparen) = stat.rfind(')') else {
+    let Some((_, tail)) = stat.rsplit_once(')') else {
         return;
     };
-    let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+    let fields: Vec<&str> = tail.split_whitespace().collect();
     // Field 3 (state) is index 0; field 49 (arg_end) is index 46.
     let Some(arg_end) = fields
         .get(46)
@@ -860,13 +930,6 @@ pub fn recv_fd_cloexec(sockfd: RawFd) -> std::io::Result<OwnedFd> {
         break ret;
     };
 
-    if n == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "peer closed socket while receiving fd",
-        ));
-    }
-
     let mut received: Option<OwnedFd> = None;
     let mut overflow = false;
     unsafe {
@@ -898,6 +961,15 @@ pub fn recv_fd_cloexec(sockfd: RawFd) -> std::io::Result<OwnedFd> {
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
+    }
+
+    if n == 0 {
+        // Any FD attached to a 0-byte SOCK_DGRAM was wrapped in `received` (or closed on
+        // overflow) above and is dropped & closed here rather than leaked.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed socket while receiving fd",
+        ));
     }
 
     if (msg.msg_flags & libc::MSG_CTRUNC) != 0 || overflow {
@@ -1292,5 +1364,64 @@ mod tests {
         assert_eq!(fs::read(&fallback_attr).unwrap()[0], b'\n');
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recv_fd_cloexec_zero_byte_dgram_closes_attached_fd() {
+        let (tx, rx) = make_socketpair(libc::SOCK_DGRAM);
+        let mut pipe_fds = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        let read_end = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let write_end = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        // Send a 0-byte datagram with the pipe's write end attached via SCM_RIGHTS.
+        send_fd_with_payload(tx.as_raw_fd(), write_end.as_raw_fd(), &[]);
+        // Drop our local copy of the write end; only the in-flight SCM_RIGHTS copy remains.
+        drop(write_end);
+
+        let err = recv_fd_cloexec(rx.as_raw_fd()).expect_err("0-byte dgram must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // If recv_fd_cloexec closed the kernel-installed FD, reading from read_end returns 0 (EOF).
+        // If it leaked the FD, non-blocking read returns EAGAIN instead of 0.
+        let mut byte = [0u8; 1];
+        let n = unsafe {
+            libc::read(
+                read_end.as_raw_fd(),
+                byte.as_mut_ptr().cast::<libc::c_void>(),
+                1,
+            )
+        };
+        assert_eq!(
+            n, 0,
+            "attached pipe write-end FD must be closed on 0-byte SOCK_DGRAM (rc={}, err={})",
+            n,
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[test]
+    fn peer_sec_system_server_context_and_errno_classification() {
+        assert!(is_system_server_selinux_context("u:r:system_server:s0"));
+        assert!(is_system_server_selinux_context("u:r:system_server:s0\0"));
+        assert!(is_system_server_selinux_context("u:r:system_server:s0:c512,c768"));
+        assert!(!is_system_server_selinux_context("u:r:system_app:s0"));
+        assert!(!is_system_server_selinux_context("u:r:untrusted_app:s0:c100,c256"));
+        assert!(!is_system_server_selinux_context("u:r:platform_app:s0"));
+        assert!(!is_system_server_selinux_context("u:r:system_server_extra:s0"));
+        assert!(!is_system_server_selinux_context("unconfined"));
+        assert!(!is_system_server_selinux_context("::system_server:s0"));
+        assert!(!is_system_server_selinux_context(""));
+
+        assert!(peer_sec_errno_allows_fallback(Some(libc::ENOPROTOOPT)));
+        assert!(peer_sec_errno_allows_fallback(Some(libc::EOPNOTSUPP)));
+        assert!(peer_sec_errno_allows_fallback(Some(libc::ENOSYS)));
+        assert!(!peer_sec_errno_allows_fallback(Some(libc::ERANGE)));
+        assert!(!peer_sec_errno_allows_fallback(Some(libc::EACCES)));
+        assert!(!peer_sec_errno_allows_fallback(Some(libc::EINVAL)));
+        assert!(!peer_sec_errno_allows_fallback(None));
     }
 }

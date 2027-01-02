@@ -15,6 +15,7 @@
 use anyhow::{Result, bail};
 use log::{debug, info, trace, warn};
 use rustix::thread as rustix_thread;
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Error, Read};
@@ -27,7 +28,49 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const ROOT_SOURCES: &[&str] = &["magisk", "KSU", "APatch", "kpatch"];
+const ROOT_SOURCES: &[&str] = &[
+    "magisk",
+    "KSU",
+    "APatch",
+    "kpatch",
+    "kernelsu",
+    "magic_mount",
+    "meta-hybrid",
+    "meta_hybird",
+];
+const ROOT_MOUNT_PATHS: &[&str] = &[
+    "/.magisk",
+    "/debug_ramdisk/.magisk",
+    "/.magic_mount",
+    "/patch_hw",
+    "/dev/meta_hybird_mnt",
+];
+const EXCLUDED_EXACT_STAGING_ROOTS: &[&str] = &[
+    "/",
+    "/data",
+    "/mnt",
+    "/dev",
+    "/tmp",
+    "/cache",
+    "/metadata",
+    "/debug_ramdisk",
+    "/sbin",
+    "/storage",
+];
+const EXCLUDED_STAGING_TREES: &[&str] = &[
+    "/system",
+    "/vendor",
+    "/product",
+    "/system_ext",
+    "/odm",
+    "/apex",
+    "/oem",
+    "/mi_ext",
+    "/data_mirror",
+    "/bootstrap-apex",
+    "/proc",
+    "/sys",
+];
 const HELPER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const RESPAWN_COOLDOWN: Duration = Duration::from_secs(5);
 const RESPAWN_THREAD_STACK_SIZE: usize = 256 * 1024;
@@ -84,10 +127,14 @@ impl ChildReapGuard {
                 return Some(format_wait_status(status));
             }
             if waited < 0 {
-                if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
+                match Error::last_os_error().raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ECHILD) => {
+                        self.reaped = true;
+                        return None;
+                    }
+                    _ => return None,
                 }
-                return None;
             }
             if attempt < 4 {
                 std::thread::sleep(Duration::from_millis(5));
@@ -179,10 +226,16 @@ fn parse_proc_maps_line(line: &str) -> Option<ZygoteMappedFile> {
     })
 }
 
-fn parse_proc_maps_reader<R: BufRead>(reader: R) -> std::io::Result<Vec<ZygoteMappedFile>> {
+fn parse_proc_maps_reader<R: BufRead>(mut reader: R) -> std::io::Result<Vec<ZygoteMappedFile>> {
     let mut files = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
         if let Some(mapped) = parse_proc_maps_line(&line) {
             files.push(mapped);
         }
@@ -220,7 +273,7 @@ fn collect_live_zygote_mapped_files() -> Option<Vec<ZygoteMappedFile>> {
             Err(e) if is_process_gone_error(&e) => continue,
             Err(e) => {
                 debug!("failed to read maps for zygote pid {}: {}", zpid, e);
-                return None;
+                continue;
             }
         }
     }
@@ -300,14 +353,53 @@ fn split_unescaped(s: &str, sep: char) -> Vec<&str> {
 }
 
 fn is_adb_path(path: &str) -> bool {
-    path == "/data/adb" || path.starts_with("/data/adb/")
+    is_same_or_subpath_bytes(path.as_bytes(), b"/data/adb")
 }
 
 fn is_adb_root(root: &str) -> bool {
-    root == "/adb" || root.starts_with("/adb/") || is_adb_path(root)
+    is_same_or_subpath_bytes(root.as_bytes(), b"/adb") || is_adb_path(root)
 }
 
-fn is_adb_overlay(entry: &MountEntry) -> bool {
+fn is_root_source(source: &str) -> bool {
+    ROOT_SOURCES
+        .iter()
+        .any(|root_src| source.eq_ignore_ascii_case(root_src))
+}
+
+fn is_root_mount_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    ROOT_MOUNT_PATHS
+        .iter()
+        .any(|root| is_same_or_subpath_bytes(bytes, root.as_bytes()))
+}
+
+fn is_excluded_staging_dir(path: &str) -> bool {
+    if path.is_empty() || !path.starts_with('/') {
+        return true;
+    }
+    if EXCLUDED_EXACT_STAGING_ROOTS.contains(&path) {
+        return true;
+    }
+    if path.starts_with("/my_") {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    EXCLUDED_STAGING_TREES
+        .iter()
+        .any(|tree| is_same_or_subpath_bytes(bytes, tree.as_bytes()))
+}
+
+fn is_root_overlay_option_path(path: &str, root_staging_dirs: &[String]) -> bool {
+    if is_adb_root(path) || is_root_mount_path(path) {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    root_staging_dirs
+        .iter()
+        .any(|dir| is_same_or_subpath_bytes(bytes, dir.as_bytes()))
+}
+
+fn is_adb_overlay(entry: &MountEntry, root_staging_dirs: &[String]) -> bool {
     if entry.fs_type != "overlay" && entry.fs_type != "overlayfs" {
         return false;
     }
@@ -317,14 +409,14 @@ fn is_adb_overlay(entry: &MountEntry) -> bool {
         };
         match key {
             "lowerdir"
-                if split_unescaped(val, ':')
-                    .into_iter()
-                    .any(|seg| is_adb_path(&unescape_overlay_path(seg))) =>
+                if split_unescaped(val, ':').into_iter().any(|seg| {
+                    is_root_overlay_option_path(&unescape_overlay_path(seg), root_staging_dirs)
+                }) =>
             {
                 return true;
             }
             "lowerdir+" | "datadir+" | "upperdir" | "workdir"
-                if is_adb_path(&unescape_overlay_path(val)) =>
+                if is_root_overlay_option_path(&unescape_overlay_path(val), root_staging_dirs) =>
             {
                 return true;
             }
@@ -368,11 +460,18 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     })
 }
 
-fn parse_mountinfo_reader<R: BufRead>(reader: R) -> std::io::Result<Vec<MountEntry>> {
+fn parse_mountinfo_reader<R: BufRead>(mut reader: R) -> std::io::Result<Vec<MountEntry>> {
     let mut entries = Vec::with_capacity(160);
-    for line in reader.lines() {
-        let line = line?;
-        if let Some(entry) = parse_mountinfo_line(&line) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\n', '\r']);
+        if let Some(entry) = parse_mountinfo_line(line) {
             entries.push(entry);
         }
     }
@@ -396,6 +495,13 @@ fn read_process_mount_entries(pid: i32) -> std::io::Result<Vec<MountEntry>> {
 fn read_self_mount_entries() -> std::io::Result<Vec<MountEntry>> {
     let file = fs::File::open("/proc/self/mountinfo")?;
     parse_mountinfo_reader(BufReader::new(file))
+}
+
+fn read_init_root_hints() -> std::io::Result<(Vec<String>, Vec<String>)> {
+    let entries = read_process_mount_entries(1)?;
+    let loop_sources = find_adb_loop_sources(&entries);
+    let staging_dirs = find_root_staging_dirs(&entries, &loop_sources);
+    Ok((loop_sources, staging_dirs))
 }
 
 fn is_process_gone_error(err: &Error) -> bool {
@@ -422,31 +528,59 @@ fn find_adb_loop_sources(entries: &[MountEntry]) -> Vec<String> {
     sources
 }
 
-fn is_root_mount(info: &MountEntry, adb_loop_sources: &[String]) -> bool {
+fn find_root_staging_dirs(entries: &[MountEntry], adb_loop_sources: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = entries
+        .iter()
+        .filter(|info| {
+            !is_excluded_staging_dir(&info.mount_point)
+                && !is_adb_root(&info.mount_point)
+                && !is_root_mount_path(&info.mount_point)
+                && info.mount_source.as_deref().is_some_and(|src| {
+                    is_root_source(src)
+                        || adb_loop_sources.iter().any(|loop_src| loop_src == src)
+                })
+        })
+        .map(|info| info.mount_point.clone())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn is_root_mount(
+    info: &MountEntry,
+    adb_loop_sources: &[String],
+    root_staging_dirs: &[String],
+) -> bool {
     if info.mount_point == "/" {
         return false;
     }
     let mount_source_str = info.mount_source.as_deref();
     is_adb_path(&info.mount_point)
+        || is_root_mount_path(&info.mount_point)
         || is_adb_root(&info.root)
-        || mount_source_str.is_some_and(|source| ROOT_SOURCES.contains(&source))
+        || mount_source_str.is_some_and(is_root_source)
         || mount_source_str
             .is_some_and(|source| adb_loop_sources.iter().any(|loop_src| loop_src == source))
-        || is_adb_overlay(info)
+        || is_adb_overlay(info, root_staging_dirs)
 }
 
 fn mount_component_depth(path: &str) -> usize {
     path.split('/').filter(|seg| !seg.is_empty()).count()
 }
 
-fn is_preserved_zygote_mount(entry: &MountEntry, zygote_maps: &[ZygoteMappedFile]) -> bool {
-    if entry.dev.0 == 0
-        || matches!(
+fn is_preservable_bind_mount(entry: &MountEntry) -> bool {
+    entry.dev.0 != 0
+        && !matches!(
             entry.fs_type.as_str(),
             "overlay" | "overlayfs" | "tmpfs" | "rootfs"
         )
-        || is_adb_path(&entry.mount_point)
-    {
+        && !is_adb_path(&entry.mount_point)
+        && !is_root_mount_path(&entry.mount_point)
+}
+
+fn is_preserved_zygote_mount(entry: &MountEntry, zygote_maps: &[ZygoteMappedFile]) -> bool {
+    if !is_preservable_bind_mount(entry) {
         return false;
     }
     let mp = entry.mount_point.as_bytes();
@@ -465,17 +599,44 @@ fn merge_loop_sources(entries: &[MountEntry], init_loop_sources: &[String]) -> V
     effective_loop_sources
 }
 
-fn collect_unmount_targets_from_entries(
+fn merge_staging_dirs(
+    entries: &[MountEntry],
+    effective_loop_sources: &[String],
+    init_staging_dirs: &[String],
+) -> Vec<String> {
+    let mut effective_staging_dirs = find_root_staging_dirs(entries, effective_loop_sources);
+    for dir in init_staging_dirs {
+        if !is_excluded_staging_dir(dir)
+            && !effective_staging_dirs.iter().any(|existing| existing == dir)
+        {
+            effective_staging_dirs.push(dir.clone());
+        }
+    }
+    effective_staging_dirs
+}
+
+fn collect_unmount_targets_from_entries_inner(
     entries: &[MountEntry],
     init_loop_sources: &[String],
+    init_staging_dirs: &[String],
     zygote_maps: &[ZygoteMappedFile],
-) -> Vec<CString> {
+    defer_block_bind_mounts: bool,
+) -> Vec<(i32, CString)> {
     let effective_loop_sources = merge_loop_sources(entries, init_loop_sources);
+    let effective_staging_dirs =
+        merge_staging_dirs(entries, &effective_loop_sources, init_staging_dirs);
 
     let mut unmount_targets: Vec<&MountEntry> = entries
         .iter()
         .filter(|info| {
-            if !is_root_mount(info, &effective_loop_sources) {
+            if !is_root_mount(info, &effective_loop_sources, &effective_staging_dirs) {
+                return false;
+            }
+            if defer_block_bind_mounts && is_preservable_bind_mount(info) {
+                debug!(
+                    "Deferring block-device bind mount {} ({}:{}, mnt_id: {}) until live zygote maps are scanned",
+                    info.mount_point, info.dev.0, info.dev.1, info.mnt_id
+                );
                 return false;
             }
             if is_preserved_zygote_mount(info, zygote_maps) {
@@ -498,31 +659,62 @@ fn collect_unmount_targets_from_entries(
         )
     });
 
-    let mut cpaths = Vec::with_capacity(unmount_targets.len());
+    let mut targets = Vec::with_capacity(unmount_targets.len());
     for target in unmount_targets {
         debug!(
             "Queued unmount {} (mnt_id: {})",
             target.mount_point, target.mnt_id
         );
         if let Ok(cstr) = CString::new(target.mount_point.as_str()) {
-            cpaths.push(cstr);
+            targets.push((target.mnt_id, cstr));
         }
     }
-    cpaths
+    targets
+}
+
+fn collect_unmount_targets_from_entries(
+    entries: &[MountEntry],
+    init_loop_sources: &[String],
+    init_staging_dirs: &[String],
+    zygote_maps: &[ZygoteMappedFile],
+) -> Vec<(i32, CString)> {
+    collect_unmount_targets_from_entries_inner(
+        entries,
+        init_loop_sources,
+        init_staging_dirs,
+        zygote_maps,
+        false,
+    )
+}
+
+fn is_strict_ancestor_bytes(path: &[u8], ancestor: &[u8]) -> bool {
+    path != ancestor && is_same_or_subpath_bytes(path, ancestor)
 }
 
 fn find_missing_preserved_mounts<'a>(
     source_entries: &'a [MountEntry],
     clean_entries: &[MountEntry],
     init_loop_sources: &[String],
+    init_staging_dirs: &[String],
     zygote_maps: &[ZygoteMappedFile],
 ) -> Vec<&'a MountEntry> {
     let effective_loop_sources = merge_loop_sources(source_entries, init_loop_sources);
+    let effective_staging_dirs =
+        merge_staging_dirs(source_entries, &effective_loop_sources, init_staging_dirs);
+    let unmount_targets = collect_unmount_targets_from_entries(
+        source_entries,
+        init_loop_sources,
+        init_staging_dirs,
+        zygote_maps,
+    );
     source_entries
         .iter()
         .filter(|entry| {
-            is_root_mount(entry, &effective_loop_sources)
+            is_root_mount(entry, &effective_loop_sources, &effective_staging_dirs)
                 && is_preserved_zygote_mount(entry, zygote_maps)
+                && !unmount_targets.iter().any(|(_, target)| {
+                    is_strict_ancestor_bytes(entry.mount_point.as_bytes(), target.as_bytes())
+                })
                 && !clean_entries
                     .iter()
                     .any(|c| c.mount_point == entry.mount_point && c.dev == entry.dev)
@@ -537,8 +729,8 @@ fn clean_ns_missing_preserved_mounts(clean_daemon_pid: libc::pid_t, source_pid: 
     if zygote_maps.is_empty() {
         return false;
     }
-    let init_loop_sources = match read_process_mount_entries(1) {
-        Ok(entries) => find_adb_loop_sources(&entries),
+    let (init_loop_sources, init_staging_dirs) = match read_init_root_hints() {
+        Ok(hints) => hints,
         Err(e) => {
             debug!(
                 "post-preload CleanNs recheck skipped: failed to read init mountinfo: {}",
@@ -558,8 +750,10 @@ fn clean_ns_missing_preserved_mounts(clean_daemon_pid: libc::pid_t, source_pid: 
         }
     };
     let effective_loop_sources = merge_loop_sources(&source_entries, &init_loop_sources);
+    let effective_staging_dirs =
+        merge_staging_dirs(&source_entries, &effective_loop_sources, &init_staging_dirs);
     let has_any_preserved = source_entries.iter().any(|entry| {
-        is_root_mount(entry, &effective_loop_sources)
+        is_root_mount(entry, &effective_loop_sources, &effective_staging_dirs)
             && is_preserved_zygote_mount(entry, &zygote_maps)
     });
     if !has_any_preserved {
@@ -579,6 +773,7 @@ fn clean_ns_missing_preserved_mounts(clean_daemon_pid: libc::pid_t, source_pid: 
         &source_entries,
         &clean_entries,
         &init_loop_sources,
+        &init_staging_dirs,
         &zygote_maps,
     );
     if !missing.is_empty() {
@@ -636,18 +831,55 @@ fn fd_targets_conflict_with_mounts<'a>(
     None
 }
 
-/// Checks whether a child zygote (`webview_zygote`, `app_zygote`) holds any open
-/// descriptor under a mount that switching into the `Clean` namespace would detach.
-///
-/// Unlike leaf app processes, child zygotes call `ForkCommon()` ->
-/// `FileDescriptorTable::ReopenOrDetach()` on every future fork, so detaching a mount
-/// backing an inherited open FD causes every child they fork to abort with `ENOENT`.
-pub fn process_has_conflicting_fd(pid: i32) -> bool {
+fn collect_conflicting_mount_targets(
+    entries: &[MountEntry],
+    clean_entries: Option<&[MountEntry]>,
+    init_loop_sources: &[String],
+    init_staging_dirs: &[String],
+    zygote_maps: &[ZygoteMappedFile],
+) -> Vec<Vec<u8>> {
+    let mut mount_targets: Vec<Vec<u8>> = collect_unmount_targets_from_entries(
+        entries,
+        init_loop_sources,
+        init_staging_dirs,
+        zygote_maps,
+    )
+    .into_iter()
+    .map(|(_, cstr)| cstr.into_bytes())
+    .collect();
+
+    if let Some(clean) = clean_entries {
+        let effective_loop_sources = merge_loop_sources(entries, init_loop_sources);
+        let effective_staging_dirs =
+            merge_staging_dirs(entries, &effective_loop_sources, init_staging_dirs);
+        for entry in entries {
+            if !is_root_mount(entry, &effective_loop_sources, &effective_staging_dirs) {
+                continue;
+            }
+            let still_in_clean = clean
+                .iter()
+                .any(|c| c.mount_point == entry.mount_point && c.dev == entry.dev);
+            if !still_in_clean {
+                let bytes = entry.mount_point.as_bytes();
+                if !mount_targets
+                    .iter()
+                    .any(|existing| existing.as_slice() == bytes)
+                {
+                    mount_targets.push(bytes.to_vec());
+                }
+            }
+        }
+    }
+
+    mount_targets
+}
+
+fn process_has_conflicting_fd_with_clean(pid: i32, clean_entries: Option<&[MountEntry]>) -> bool {
     if pid <= 0 {
         return false;
     }
-    let init_loop_sources = match read_process_mount_entries(1) {
-        Ok(entries) => find_adb_loop_sources(&entries),
+    let (init_loop_sources, init_staging_dirs) = match read_init_root_hints() {
+        Ok(hints) => hints,
         Err(e) => {
             warn!(
                 "skip Clean unmount for child zygote pid {}: failed to read init mountinfo: {}",
@@ -668,11 +900,13 @@ pub fn process_has_conflicting_fd(pid: i32) -> bool {
         }
     };
     let zygote_maps = collect_live_zygote_mapped_files().unwrap_or_default();
-    let mount_targets: Vec<Vec<u8>> =
-        collect_unmount_targets_from_entries(&entries, &init_loop_sources, &zygote_maps)
-            .into_iter()
-            .map(CString::into_bytes)
-            .collect();
+    let mount_targets = collect_conflicting_mount_targets(
+        &entries,
+        clean_entries,
+        &init_loop_sources,
+        &init_staging_dirs,
+        &zygote_maps,
+    );
     if mount_targets.is_empty() {
         return false;
     }
@@ -732,6 +966,17 @@ pub fn process_has_conflicting_fd(pid: i32) -> bool {
         return true;
     }
     false
+}
+
+/// Checks whether a child zygote (`webview_zygote`, `app_zygote`) holds any open
+/// descriptor under a mount that switching into the `Clean` namespace would detach.
+///
+/// Unlike leaf app processes, child zygotes call `ForkCommon()` ->
+/// `FileDescriptorTable::ReopenOrDetach()` on every future fork, so detaching a mount
+/// backing an inherited open FD causes every child they fork to abort with `ENOENT`.
+#[allow(dead_code)]
+pub fn process_has_conflicting_fd(pid: i32) -> bool {
+    process_has_conflicting_fd_with_clean(pid, None)
 }
 
 fn remaining_timeout_ms(deadline: Instant, context: &str) -> Result<i32> {
@@ -843,12 +1088,41 @@ fn open_self_mountinfo() -> Option<OwnedFd> {
     }
 }
 
-fn clean_current_namespace(last_zygote_maps: &mut Vec<ZygoteMappedFile>) {
-    let init_loop_sources = match read_process_mount_entries(1) {
-        Ok(entries) => find_adb_loop_sources(&entries),
+fn select_pending_unmount_targets(
+    entries: &[MountEntry],
+    init_loop_sources: &[String],
+    init_staging_dirs: &[String],
+    last_zygote_maps: Option<&[ZygoteMappedFile]>,
+    failed_mnt_ids: &mut HashSet<i32>,
+    mode: NsDaemonMode,
+) -> Vec<(i32, CString)> {
+    let live_mnt_ids: HashSet<i32> = entries.iter().map(|e| e.mnt_id).collect();
+    failed_mnt_ids.retain(|id| live_mnt_ids.contains(id));
+
+    let defer_block_bind_mounts = mode == NsDaemonMode::Respawn && last_zygote_maps.is_none();
+    let zygote_maps = last_zygote_maps.unwrap_or(&[]);
+    collect_unmount_targets_from_entries_inner(
+        entries,
+        init_loop_sources,
+        init_staging_dirs,
+        zygote_maps,
+        defer_block_bind_mounts,
+    )
+    .into_iter()
+    .filter(|(mnt_id, _)| !failed_mnt_ids.contains(mnt_id))
+    .collect()
+}
+
+fn clean_current_namespace(
+    last_zygote_maps: &mut Option<Vec<ZygoteMappedFile>>,
+    failed_mnt_ids: &mut HashSet<i32>,
+    mode: NsDaemonMode,
+) {
+    let (init_loop_sources, init_staging_dirs) = match read_init_root_hints() {
+        Ok(hints) => hints,
         Err(err) => {
             warn!("nsdaemon: failed to read init mountinfo: {}", err);
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
     let entries = match read_self_mount_entries() {
@@ -859,10 +1133,16 @@ fn clean_current_namespace(last_zygote_maps: &mut Vec<ZygoteMappedFile>) {
         }
     };
     if let Some(fresh) = collect_live_zygote_mapped_files() {
-        *last_zygote_maps = fresh;
+        *last_zygote_maps = Some(fresh);
     }
-    let targets =
-        collect_unmount_targets_from_entries(&entries, &init_loop_sources, last_zygote_maps);
+    let targets = select_pending_unmount_targets(
+        &entries,
+        &init_loop_sources,
+        &init_staging_dirs,
+        last_zygote_maps.as_deref(),
+        failed_mnt_ids,
+        mode,
+    );
     if targets.is_empty() {
         return;
     }
@@ -887,11 +1167,24 @@ fn clean_current_namespace(last_zygote_maps: &mut Vec<ZygoteMappedFile>) {
     }
 
     let mut detached = 0usize;
-    for target in &targets {
+    for (mnt_id, target) in &targets {
         let ret = unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
         if ret == 0 {
             detached += 1;
+        } else {
+            let err = Error::last_os_error();
+            if failed_mnt_ids.insert(*mnt_id) {
+                warn!(
+                    "nsdaemon: umount2({}, mnt_id={}) failed ({}); suppressing retries until mount table changes",
+                    target.to_string_lossy(),
+                    mnt_id,
+                    err
+                );
+            }
         }
+    }
+    if detached > 0 {
+        failed_mnt_ids.clear();
     }
     debug!("nsdaemon: detached {}/{} root/module mount(s)", detached, targets.len());
 }
@@ -991,19 +1284,21 @@ fn reclone_clean_namespace_once() {
 pub fn run_nsdaemon(ctrl_fd: RawFd, mode: NsDaemonMode) -> ! {
     set_cloexec(ctrl_fd);
     let ctrl = unsafe { OwnedFd::from_raw_fd(ctrl_fd) };
-    let mut last_zygote_maps = Vec::new();
+    let mut last_zygote_maps: Option<Vec<ZygoteMappedFile>> = None;
+    let mut failed_mnt_ids: HashSet<i32> = HashSet::new();
 
     if mode.should_reclone_once() {
         // Detach root/module mounts first, then perform a one-time re-unshare so the
         // pinned Clean namespace starts with fresh contiguous `mnt_id`s.
-        clean_current_namespace(&mut last_zygote_maps);
+        clean_current_namespace(&mut last_zygote_maps, &mut failed_mnt_ids, mode);
         reclone_clean_namespace_once();
+        failed_mnt_ids.clear();
     }
 
     // Open mountinfo in the final Clean namespace before the clean/snapshot pass so any
     // mount arriving during startup advances the kernel poll event counter and wakes poll().
     let mut mountinfo_fd = open_self_mountinfo();
-    clean_current_namespace(&mut last_zygote_maps);
+    clean_current_namespace(&mut last_zygote_maps, &mut failed_mnt_ids, mode);
     let clean_mounts = read_clean_mounts_snapshot();
 
     let len_u32 = u32::try_from(clean_mounts.len()).unwrap_or(0);
@@ -1061,7 +1356,7 @@ pub fn run_nsdaemon(ctrl_fd: RawFd, mode: NsDaemonMode) -> ! {
         if pret == 0 {
             mountinfo_fd = open_self_mountinfo();
             if mountinfo_fd.is_some() {
-                clean_current_namespace(&mut last_zygote_maps);
+                clean_current_namespace(&mut last_zygote_maps, &mut failed_mnt_ids, mode);
             }
             continue;
         }
@@ -1075,11 +1370,11 @@ pub fn run_nsdaemon(ctrl_fd: RawFd, mode: NsDaemonMode) -> ! {
         if (pfds[0].revents & libc::POLLNVAL) != 0 {
             mountinfo_fd = open_self_mountinfo();
             if mountinfo_fd.is_some() {
-                clean_current_namespace(&mut last_zygote_maps);
+                clean_current_namespace(&mut last_zygote_maps, &mut failed_mnt_ids, mode);
             }
         } else if (pfds[0].revents & (libc::POLLERR | libc::POLLPRI)) != 0 {
             // Linux `mounts_poll()` tracks `m->poll_event` across `open()`/`poll()`, not `read()`.
-            clean_current_namespace(&mut last_zygote_maps);
+            clean_current_namespace(&mut last_zygote_maps, &mut failed_mnt_ids, mode);
         }
     }
 }
@@ -1346,16 +1641,11 @@ fn spawn_nsdaemon(self_exe: &Path, seed: NsSeed<'_>) -> Result<SpawnedDaemon> {
         0 => {
             // --- Child Process (async-signal-safe syscalls only) ---
             unsafe {
-                if libc::prctl(
-                    libc::PR_SET_PDEATHSIG,
-                    libc::SIGKILL as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                ) != 0
-                {
-                    libc::_exit(5);
-                }
+                // Do not set PR_SET_PDEATHSIG here: on Linux it binds to the spawning
+                // thread (`task_struct`), so background respawn threads exiting would
+                // immediately SIGKILL the freshly respawned nsdaemon. Parent exit is
+                // handled by `getppid() != parent_pid` below and by the SOCK_CLOEXEC
+                // `ctrl_sock` socketpair closing (`POLLHUP|POLLRDHUP`).
                 if libc::getppid() != parent_pid {
                     libc::_exit(5);
                 }
@@ -1695,6 +1985,36 @@ impl MountNamespaceManager {
         Some(ns_fd)
     }
 
+    /// Checks whether a child zygote (`webview_zygote`, `app_zygote`) holds any open
+    /// descriptor under a mount that switching into the live `Clean` namespace would detach.
+    ///
+    /// Compares `pid`'s root mounts against the live `Clean` namespace mount table unioned
+    /// with simulated unmount targets, falling back to simulation if `Clean` is unreadable.
+    pub fn process_has_conflicting_fd(&self, pid: i32) -> bool {
+        let clean_pid = self
+            .inner
+            .clean_daemon
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|d| d.is_alive())
+                    .map(CleanDaemon::child_pid)
+            });
+        let clean_entries = clean_pid.and_then(|cpid| match read_process_mount_entries(cpid) {
+            Ok(entries) => Some(entries),
+            Err(e) => {
+                debug!(
+                    "process_has_conflicting_fd(pid {}): failed to read nsdaemon {} mountinfo ({}); falling back to simulation",
+                    pid, cpid, e
+                );
+                None
+            }
+        });
+        process_has_conflicting_fd_with_clean(pid, clean_entries.as_deref())
+    }
+
     /// Ensures the `Clean` mount namespace and its persistent `nsdaemon` are running,
     /// returning the sanitized `/proc/self/mounts` snapshot for scrubbing bionic's `mntbuf`.
     ///
@@ -1711,10 +2031,11 @@ impl MountNamespaceManager {
             guard
                 .as_ref()
                 .filter(|d| d.is_alive())
-                .map(|d| (d.child_pid(), d.clean_mounts.clone()))
+                .map(|d| (d.generation, d.child_pid(), d.clean_mounts.clone()))
         };
-        if let Some((child_pid, clean_mounts)) = fast_snapshot
+        if let Some((cur_gen, child_pid, clean_mounts)) = fast_snapshot
             && (!recheck_preserved || !clean_ns_missing_preserved_mounts(child_pid, pid))
+            && self.inner.generation.load(Ordering::Acquire) == cur_gen
         {
             return Ok(clean_mounts);
         }
@@ -1749,22 +2070,15 @@ impl MountNamespaceManager {
                     .map(|d| (d.generation, d.child_pid(), d.clean_mounts.clone()))
             };
 
-            let (generation, rebuilt_post_preload) = match existing {
+            let (expected_gen, rebuilt_post_preload) = match existing {
                 Some((cur_gen, child_pid, clean_mounts)) => {
                     if !recheck_preserved || !clean_ns_missing_preserved_mounts(child_pid, pid) {
+                        if self.inner.generation.load(Ordering::Acquire) != cur_gen {
+                            bail!("MountNamespaceManager was reset while checking Clean namespace");
+                        }
                         return Ok(InstallOutcome::AlreadyAlive(clean_mounts));
                     }
-                    let next_gen = cur_gen.wrapping_add(1);
-                    if self
-                        .inner
-                        .generation
-                        .compare_exchange(cur_gen, next_gen, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                    {
-                        bail!("MountNamespaceManager was reset while rebuilding Clean namespace");
-                    }
-                    self.inner.respawn_gate.reset_cooldown();
-                    (next_gen, true)
+                    (cur_gen, true)
                 }
                 None => (self.inner.generation.load(Ordering::Acquire), false),
             };
@@ -1772,9 +2086,9 @@ impl MountNamespaceManager {
             let spawned = spawn_nsdaemon(&self.inner.self_exe, NsSeed::Pid(pid))?;
             let child_pid = spawned.child_pid;
             let ret_mounts = spawned.clean_mounts.clone();
-            let new_daemon = spawned.into_clean_daemon(generation);
+            let mut new_daemon = spawned.into_clean_daemon(expected_gen);
 
-            if self.inner.generation.load(Ordering::Acquire) != generation {
+            if self.inner.generation.load(Ordering::Acquire) != expected_gen {
                 return Ok(InstallOutcome::ResetDuringStart(new_daemon));
             }
 
@@ -1783,7 +2097,19 @@ impl MountNamespaceManager {
                 .clean_daemon
                 .write()
                 .map_err(|e| anyhow::anyhow!("poisoned lock: {}", e))?;
-            if self.inner.generation.load(Ordering::Acquire) != generation {
+            if rebuilt_post_preload {
+                let next_gen = expected_gen.wrapping_add(1);
+                if self
+                    .inner
+                    .generation
+                    .compare_exchange(expected_gen, next_gen, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    drop(guard);
+                    return Ok(InstallOutcome::ResetDuringStart(new_daemon));
+                }
+                new_daemon.generation = next_gen;
+            } else if self.inner.generation.load(Ordering::Acquire) != expected_gen {
                 drop(guard);
                 return Ok(InstallOutcome::ResetDuringStart(new_daemon));
             }
@@ -1805,6 +2131,7 @@ impl MountNamespaceManager {
                 rebuilt_post_preload,
             } => {
                 drop(old_daemon);
+                self.inner.respawn_gate.reset_cooldown();
                 if rebuilt_post_preload {
                     info!(
                         "Rebuilt Clean namespace post-preload to preserve newly mapped zygote bind mount(s)"
@@ -1846,6 +2173,13 @@ mod tests {
         parse_mountinfo_reader(Cursor::new(text)).expect("fixture should parse")
     }
 
+    fn target_paths(targets: &[(i32, CString)]) -> Vec<&str> {
+        targets
+            .iter()
+            .map(|(_, c)| c.to_str().unwrap())
+            .collect()
+    }
+
     #[test]
     fn detects_late_loop_bind_mount_after_modules_dir_unmounted() {
         let init_mountinfo = "\
@@ -1863,12 +2197,13 @@ mod tests {
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
 
-        assert!(collect_unmount_targets_from_entries(&clean_entries, &[], &[]).is_empty());
+        assert!(collect_unmount_targets_from_entries(&clean_entries, &[], &[], &[]).is_empty());
 
-        let targets = collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[]);
+        let targets =
+            collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[], &[]);
         assert_eq!(
             targets,
-            vec![CString::new("/apex/com.android.art/bin/dex2oat64").unwrap()]
+            vec![(389, CString::new("/apex/com.android.art/bin/dex2oat64").unwrap())]
         );
     }
 
@@ -1895,10 +2230,9 @@ mod tests {
             vec!["/dev/block/loop42", "/dev/block/loop43"]
         );
 
-        let targets = collect_unmount_targets_from_entries(&init_entries, &[], &[]);
-        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        let targets = collect_unmount_targets_from_entries(&init_entries, &[], &[], &[]);
         assert_eq!(
-            paths,
+            target_paths(&targets),
             vec![
                 "/apex/com.android.art/bin/dex2oat64",
                 "/data/adb/hybrid-mount/mnt",
@@ -1918,9 +2252,11 @@ mod tests {
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
         let late_targets =
-            collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[]);
-        let late_paths: Vec<&str> = late_targets.iter().map(|c| c.to_str().unwrap()).collect();
-        assert_eq!(late_paths, vec!["/apex/com.android.art/bin/a", "/vendor/bin/b"]);
+            collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[], &[]);
+        assert_eq!(
+            target_paths(&late_targets),
+            vec!["/apex/com.android.art/bin/a", "/vendor/bin/b"]
+        );
     }
 
     #[test]
@@ -1935,11 +2271,10 @@ mod tests {
 183 35 0:81 / /vendor/bin ro,relatime shared:1 - tmpfs kpatch rw,seclabel
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
-        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[], &[]);
 
         assert_eq!(
-            paths,
+            target_paths(&targets),
             vec![
                 "/vendor/bin",
                 "/system_ext/app",
@@ -1957,11 +2292,10 @@ mod tests {
 80 75 254:55 /adb/modules/c /system/etc/My\\040Dir/sub ro,relatime - f2fs /dev/block/dm-55 ro
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
-        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[], &[]);
 
         assert_eq!(
-            paths,
+            target_paths(&targets),
             vec![
                 "/system/etc/My Dir/sub",
                 "/system/etc/My Dir",
@@ -1976,7 +2310,7 @@ mod tests {
 1 0 0:20 / / ro,relatime - overlay overlay ro,lowerdir=/data/adb/weird:/
 ";
         let entries = parse_fixture(mountinfo);
-        assert!(collect_unmount_targets_from_entries(&entries, &[], &[]).is_empty());
+        assert!(collect_unmount_targets_from_entries(&entries, &[], &[], &[]).is_empty());
     }
 
     #[test]
@@ -1987,10 +2321,9 @@ mod tests {
 202 35 0:84 / /system/media ro,relatime - overlay overlay ro,lowerdir=/system/foo\\:bar:/system/media
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
-        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[], &[]);
 
-        assert_eq!(paths, vec!["/system/fonts", "/vendor/app"]);
+        assert_eq!(target_paths(&targets), vec!["/system/fonts", "/vendor/app"]);
     }
 
     #[test]
@@ -2001,10 +2334,9 @@ mod tests {
 410 35 254:55 /adb/modules/c /system/etc/pkg ro,relatime - f2fs /dev/block/dm-55 ro
 ";
         let entries = parse_fixture(mountinfo);
-        let targets = collect_unmount_targets_from_entries(&entries, &[], &[]);
-        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[], &[]);
         assert_eq!(
-            paths,
+            target_paths(&targets),
             vec!["/system/etc/pkg/sub", "/system/etc/pkg", "/system/etc/pkg"]
         );
     }
@@ -2093,10 +2425,9 @@ mod tests {
 ";
         let clean_entries = parse_fixture(clean_mountinfo);
         let late_targets =
-            collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[]);
-        let late_paths: Vec<&str> = late_targets.iter().map(|c| c.to_str().unwrap()).collect();
+            collect_unmount_targets_from_entries(&clean_entries, &init_loop_sources, &[], &[]);
         assert_eq!(
-            late_paths,
+            target_paths(&late_targets),
             vec!["/apex/com.android.art/bin/dex2oat", "/vendor/bin/bar"]
         );
     }
@@ -2348,10 +2679,9 @@ mod tests {
             },
         ];
 
-        let targets = collect_unmount_targets_from_entries(&entries, &[], &zygote_maps);
-        let paths: Vec<&str> = targets.iter().map(|c| c.to_str().unwrap()).collect();
+        let targets = collect_unmount_targets_from_entries(&entries, &[], &[], &zygote_maps);
         assert_eq!(
-            paths,
+            target_paths(&targets),
             vec![
                 "/data/adb/modules/m/secret.so",
                 "/vendor/etc/audio/audio_effects.xml",
@@ -2390,10 +2720,401 @@ mod tests {
             },
         ];
 
-        let missing = find_missing_preserved_mounts(&source, &clean_missing, &[], &maps);
+        let missing = find_missing_preserved_mounts(&source, &clean_missing, &[], &[], &maps);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].mount_point, "/system/lib64/libpreload.so");
 
-        assert!(find_missing_preserved_mounts(&source, &clean_complete, &[], &maps).is_empty());
+        assert!(find_missing_preserved_mounts(&source, &clean_complete, &[], &[], &maps).is_empty());
+    }
+
+    #[test]
+    fn forked_child_from_short_lived_thread_survives_until_ctrl_sock_closes() {
+        // Verifies the spawn_nsdaemon contract: without PR_SET_PDEATHSIG(SIGKILL),
+        // a child forked from a short-lived background thread stays alive after the
+        // spawning thread exits and terminates cleanly when the parent closes ctrl_sock.
+        let (child_pid, parent_sock) = std::thread::spawn(|| {
+            let mut sv = [-1 as RawFd; 2];
+            assert_eq!(
+                unsafe {
+                    libc::socketpair(
+                        libc::AF_UNIX,
+                        libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                        0,
+                        sv.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+            let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+            let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+            let parent_pid = unsafe { libc::getpid() };
+
+            match unsafe { libc::fork() } {
+                0 => unsafe {
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(5);
+                    }
+                    libc::close(parent_sock.as_raw_fd());
+                    let mut pfd = libc::pollfd {
+                        fd: child_sock.as_raw_fd(),
+                        events: libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR,
+                        revents: 0,
+                    };
+                    loop {
+                        let pret = libc::poll(&mut pfd, 1, 5000);
+                        if pret < 0 {
+                            continue;
+                        }
+                        if pret == 0 {
+                            libc::_exit(2);
+                        }
+                        libc::_exit(0);
+                    }
+                },
+                pid if pid > 0 => {
+                    drop(child_sock);
+                    (pid, parent_sock)
+                }
+                _ => panic!("fork failed: {}", Error::last_os_error()),
+            }
+        })
+        .join()
+        .expect("spawner thread should join");
+
+        let mut guard = ChildReapGuard::new(child_pid);
+
+        // Give the kernel time to reap the exited spawner thread; with PR_SET_PDEATHSIG
+        // the child would be SIGKILL'd immediately here.
+        std::thread::sleep(Duration::from_millis(60));
+        let mut status: libc::c_int = 0;
+        let poll_wait = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+        assert_eq!(
+            poll_wait, 0,
+            "child forked from short-lived thread must survive thread exit"
+        );
+
+        // Closing parent ctrl_sock wakes child's poll() with POLLHUP|POLLRDHUP -> clean exit 0.
+        drop(parent_sock);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited = None;
+        while Instant::now() < deadline {
+            let w = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+            if w == child_pid {
+                guard.reaped = true;
+                exited = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = exited.expect("child should exit promptly after ctrl_sock closes");
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "expected clean exit code 0, got {}",
+            format_wait_status(status)
+        );
+    }
+
+    #[test]
+    fn failed_mnt_ids_suppress_spin_and_prune_stale_ids() {
+        let mountinfo = "\
+100 35 0:60 / /system/bin/stuck_ksu rw - tmpfs KSU rw
+101 35 0:61 / /vendor/bin/ok_ksu rw - tmpfs KSU rw
+";
+        let entries = parse_fixture(mountinfo);
+        let mut failed_mnt_ids = HashSet::new();
+
+        let first = select_pending_unmount_targets(
+            &entries,
+            &[],
+            &[],
+            None,
+            &mut failed_mnt_ids,
+            NsDaemonMode::Init,
+        );
+        assert_eq!(first.len(), 2);
+
+        // Simulate mnt_id 100 failing umount2() and mnt_id 101 also failing (detached == 0):
+        failed_mnt_ids.insert(100);
+        failed_mnt_ids.insert(101);
+        let second = select_pending_unmount_targets(
+            &entries,
+            &[],
+            &[],
+            None,
+            &mut failed_mnt_ids,
+            NsDaemonMode::Init,
+        );
+        assert!(
+            second.is_empty(),
+            "failed mnt_ids must be suppressed to avoid 100% CPU MS_SLAVE/poll spin"
+        );
+
+        // When a genuinely new mount arrives (mnt_id 102) and old mnt_id 101 disappears,
+        // 101 is pruned from failed_mnt_ids while 100 stays suppressed and 102 is returned.
+        let updated_mountinfo = "\
+100 35 0:60 / /system/bin/stuck_ksu rw - tmpfs KSU rw
+102 35 0:62 / /vendor/bin/new_ksu rw - tmpfs KSU rw
+";
+        let updated_entries = parse_fixture(updated_mountinfo);
+        let third = select_pending_unmount_targets(
+            &updated_entries,
+            &[],
+            &[],
+            None,
+            &mut failed_mnt_ids,
+            NsDaemonMode::Init,
+        );
+        assert_eq!(target_paths(&third), vec!["/vendor/bin/new_ksu"]);
+        assert!(failed_mnt_ids.contains(&100));
+        assert!(!failed_mnt_ids.contains(&101));
+    }
+
+    #[test]
+    fn respawn_mode_defers_block_bind_mounts_until_zygote_maps_scanned() {
+        let mountinfo = "\
+1 0 254:10 / / ro - erofs /dev/block/dm-10 ro
+179 2 254:62 /adb/modules/aaudio/libaaudio.so /system/lib64/libaaudio.so ro - f2fs /dev/block/dm-62 ro
+180 2 254:62 /adb/modules/other/libunused.so /system/lib64/libunused.so ro - f2fs /dev/block/dm-62 ro
+181 2 254:62 /adb/modules/m/secret.so /data/adb/modules/m/secret.so ro - f2fs /dev/block/dm-62 ro
+182 2 0:60 / /system/lib64/tmpfs_dir rw - tmpfs KSU rw
+183 2 0:78 / /system/lib64/ovl_dir ro - overlay overlay ro,lowerdir=/data/adb/modules/m/ovl:/system/lib64/ovl_dir
+";
+        let entries = parse_fixture(mountinfo);
+        let mut failed_mnt_ids = HashSet::new();
+
+        // Respawn with no zygote map scan yet: defer non-/data/adb block-device bind mounts,
+        // while still detaching /data/adb/*, tmpfs, and overlay root mounts.
+        let deferred = select_pending_unmount_targets(
+            &entries,
+            &[],
+            &[],
+            None,
+            &mut failed_mnt_ids,
+            NsDaemonMode::Respawn,
+        );
+        assert_eq!(
+            target_paths(&deferred),
+            vec![
+                "/data/adb/modules/m/secret.so",
+                "/system/lib64/ovl_dir",
+                "/system/lib64/tmpfs_dir",
+            ]
+        );
+
+        // Once a live zygote map scan succeeds, unmapped block-device bind mounts are detached
+        // while mapped ones stay preserved.
+        let maps = vec![ZygoteMappedFile {
+            dev: (254, 62),
+            path: "/system/lib64/libaaudio.so".to_owned(),
+        }];
+        let after_scan = select_pending_unmount_targets(
+            &entries,
+            &[],
+            &[],
+            Some(&maps),
+            &mut failed_mnt_ids,
+            NsDaemonMode::Respawn,
+        );
+        assert_eq!(
+            target_paths(&after_scan),
+            vec![
+                "/data/adb/modules/m/secret.so",
+                "/system/lib64/ovl_dir",
+                "/system/lib64/tmpfs_dir",
+                "/system/lib64/libunused.so",
+            ]
+        );
+    }
+
+    #[test]
+    fn find_missing_preserved_mounts_ignores_entries_under_detached_magic_mount_parent() {
+        let source_mountinfo = "\
+170 2 0:60 / /system/lib64 rw - tmpfs KSU rw
+179 170 254:62 /adb/modules/magic/libfoo.so /system/lib64/libfoo.so ro - f2fs /dev/block/dm-62 ro
+180 2 254:62 /adb/modules/direct/libpreload.so /vendor/lib64/libpreload.so ro - f2fs /dev/block/dm-62 ro
+";
+        let source = parse_fixture(source_mountinfo);
+        let clean: Vec<MountEntry> = Vec::new();
+        let maps = vec![
+            ZygoteMappedFile {
+                dev: (254, 62),
+                path: "/system/lib64/libfoo.so".to_owned(),
+            },
+            ZygoteMappedFile {
+                dev: (254, 62),
+                path: "/vendor/lib64/libpreload.so".to_owned(),
+            },
+        ];
+
+        // /system/lib64/libfoo.so has detached strict ancestor /system/lib64 -> ignored;
+        // /vendor/lib64/libpreload.so has no detached ancestor -> flagged as missing.
+        let missing = find_missing_preserved_mounts(&source, &clean, &[], &[], &maps);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].mount_point, "/vendor/lib64/libpreload.so");
+    }
+
+    #[test]
+    fn conflicting_mount_targets_catches_mounts_absent_from_live_clean_ns() {
+        let child_mountinfo = "\
+1 0 254:10 / / ro - erofs /dev/block/dm-10 ro
+179 2 254:62 /adb/modules/aaudio/libaaudio.so /system/lib64/libaaudio.so ro - f2fs /dev/block/dm-62 ro
+";
+        let child_entries = parse_fixture(child_mountinfo);
+        let clean_entries = parse_fixture("1 0 254:10 / / ro - erofs /dev/block/dm-10 ro\n");
+        let maps = vec![ZygoteMappedFile {
+            dev: (254, 62),
+            path: "/system/lib64/libaaudio.so".to_owned(),
+        }];
+
+        // Simulation alone thinks libaaudio.so is preserved -> empty targets.
+        let simulated =
+            collect_conflicting_mount_targets(&child_entries, None, &[], &[], &maps);
+        assert!(simulated.is_empty());
+
+        // Comparing against live clean_entries detects that libaaudio.so is actually absent in Clean!
+        let live_checked = collect_conflicting_mount_targets(
+            &child_entries,
+            Some(&clean_entries),
+            &[],
+            &[],
+            &maps,
+        );
+        assert_eq!(live_checked, vec![b"/system/lib64/libaaudio.so".to_vec()]);
+    }
+
+    #[test]
+    fn hardened_root_sources_paths_and_staging_overlays_preserve_stock_oem_overlays() {
+        let init_mountinfo = "\
+35 1 254:0 / / ro,relatime shared:1 - erofs /dev/block/dm-0 ro
+48 35 254:40 / /data rw,relatime shared:20 - f2fs /dev/block/dm-40 rw
+50 35 0:50 / /sbin rw,relatime shared:1 - tmpfs tmpfs rw
+51 35 0:51 / /debug_ramdisk rw,relatime shared:1 - tmpfs tmpfs rw
+90 35 0:42 / /odm/etc ro,relatime shared:1 - overlay overlay ro,seclabel,lowerdir=/my_company/etc:/odm/etc
+91 35 0:43 / /vendor/etc ro,relatime shared:1 - overlay overlay ro,seclabel,lowerdir=/odm/etc:/vendor/etc
+100 35 0:60 / /odm/etc rw,relatime shared:1 - tmpfs KSU rw
+101 35 0:61 / /vendor/etc rw,relatime shared:1 - tmpfs magic_mount rw
+102 35 0:62 / /my_company/etc rw,relatime shared:1 - tmpfs kernelsu rw
+110 35 0:63 / /mnt/ksu_stage rw,relatime shared:1 - tmpfs meta-hybrid rw
+111 35 0:64 / /dev/meta_hybird_mnt rw,relatime shared:1 - tmpfs tmpfs rw
+112 35 0:65 / /.magisk rw,relatime shared:1 - tmpfs tmpfs rw
+113 35 0:66 / /debug_ramdisk/.magisk rw,relatime shared:1 - tmpfs tmpfs rw
+114 35 0:67 / /.magic_mount rw,relatime shared:1 - tmpfs tmpfs rw
+115 35 0:68 / /patch_hw rw,relatime shared:1 - tmpfs tmpfs rw
+116 35 0:69 / /system/bin/apatch_case rw,relatime shared:1 - tmpfs APATCH rw
+117 35 0:70 / /system/bin/hybird_case rw,relatime shared:1 - tmpfs META_HYBIRD rw
+";
+        let init_entries = parse_fixture(init_mountinfo);
+        let init_loop_sources = find_adb_loop_sources(&init_entries);
+        let init_staging_dirs = find_root_staging_dirs(&init_entries, &init_loop_sources);
+
+        // /odm/etc, /vendor/etc, /my_company/etc MUST be excluded from root_staging_dirs!
+        assert_eq!(init_staging_dirs, vec!["/mnt/ksu_stage"]);
+
+        // Verify stock OEM overlays and stock /sbin, /debug_ramdisk are NOT targeted!
+        let init_targets = collect_unmount_targets_from_entries(
+            &init_entries,
+            &init_loop_sources,
+            &init_staging_dirs,
+            &[],
+        );
+        let init_target_ids: HashSet<i32> = init_targets.iter().map(|(id, _)| *id).collect();
+        assert!(!init_target_ids.contains(&50), "stock /sbin must not be unmounted");
+        assert!(
+            !init_target_ids.contains(&51),
+            "stock /debug_ramdisk must not be unmounted"
+        );
+        assert!(
+            !init_target_ids.contains(&90),
+            "stock OEM /odm/etc overlay must not be falsely unmounted by magic-mount KSU"
+        );
+        assert!(
+            !init_target_ids.contains(&91),
+            "stock OEM /vendor/etc overlay must not be falsely unmounted"
+        );
+        for expected_id in [100, 101, 102, 110, 111, 112, 113, 114, 115, 116, 117] {
+            assert!(
+                init_target_ids.contains(&expected_id),
+                "expected root mount mnt_id {} to be targeted",
+                expected_id
+            );
+        }
+
+        // Phase 2 (after /mnt/ksu_stage was already detached from Clean): merged
+        // init_staging_dirs still catches overlays referencing /mnt/ksu_stage, as well as
+        // /adb/... and /debug_ramdisk/.magisk, while respecting path boundaries and keeping
+        // stock OEM overlays untouched.
+        let clean_late_mountinfo = "\
+35 1 254:0 / / ro,relatime master:1 - erofs /dev/block/dm-0 ro
+90 35 0:42 / /odm/etc ro,relatime master:1 - overlay overlay ro,lowerdir=/my_company/etc:/odm/etc
+201 35 0:71 / /vendor/app ro,relatime master:1 - overlay overlay ro,lowerdir=/mnt/ksu_stage/vendor/app:/vendor/app
+202 35 0:72 / /vendor/priv-app ro,relatime master:1 - overlay overlay ro,lowerdir=/mnt/ksu_stage_other/vendor/priv-app:/vendor/priv-app
+203 35 0:73 / /product/etc ro,relatime master:1 - overlay overlay ro,lowerdir=/adb/modules/m/product/etc:/product/etc
+204 35 0:74 / /system_ext/etc ro,relatime master:1 - overlay overlay ro,lowerdir=/debug_ramdisk/.magisk/modules/m/etc:/system_ext/etc
+205 35 0:75 / /system/fonts ro,relatime master:1 - overlay overlay ro,lowerdir=/debug_ramdisk/.magisk_other/fonts:/system/fonts
+";
+        let clean_late_entries = parse_fixture(clean_late_mountinfo);
+        let late_targets = collect_unmount_targets_from_entries(
+            &clean_late_entries,
+            &init_loop_sources,
+            &init_staging_dirs,
+            &[],
+        );
+        let late_ids: Vec<i32> = late_targets.iter().map(|(id, _)| *id).collect();
+        assert_eq!(late_ids, vec![204, 203, 201]);
+    }
+
+    #[test]
+    fn parsers_handle_non_utf8_bytes_lossily_without_aborting() {
+        let mut raw_maps = Vec::new();
+        raw_maps.extend_from_slice(
+            b"7123400000-7123410000 r-xp 00000000 fe:3e 100 /system/lib64/before.so\n",
+        );
+        raw_maps.extend_from_slice(
+            b"7123420000-7123430000 r--p 00000000 fe:3e 101 /data/weird_\xff\xfe.so\n",
+        );
+        raw_maps.extend_from_slice(
+            b"7123440000-7123450000 r-xp 00000000 fe:3e 102 /system/lib64/after.so\n",
+        );
+        let parsed_maps = parse_proc_maps_reader(Cursor::new(raw_maps))
+            .expect("non-UTF-8 maps must parse lossily");
+        assert_eq!(parsed_maps.len(), 3);
+        assert!(parsed_maps.iter().any(|m| m.path == "/system/lib64/before.so"));
+        assert!(parsed_maps.iter().any(|m| m.path == "/system/lib64/after.so"));
+
+        let mut raw_mi = Vec::new();
+        raw_mi.extend_from_slice(
+            b"35 1 254:0 / / ro,relatime - erofs /dev/block/dm-0 ro\n",
+        );
+        raw_mi.extend_from_slice(
+            b"99 35 0:60 / /mnt/bad_\xff\xfe_name rw - tmpfs KSU rw\n",
+        );
+        raw_mi.extend_from_slice(
+            b"100 35 0:61 / /vendor/bin/after rw - tmpfs KSU rw\n",
+        );
+        let parsed_mi = parse_mountinfo_reader(Cursor::new(raw_mi))
+            .expect("non-UTF-8 mountinfo must parse lossily");
+        assert_eq!(parsed_mi.len(), 3);
+        assert_eq!(parsed_mi[2].mount_point, "/vendor/bin/after");
+        assert_eq!(parsed_mi[2].super_options, "rw");
+    }
+
+    #[test]
+    fn child_reap_guard_marks_reaped_on_echild() {
+        let child_pid = match unsafe { libc::fork() } {
+            0 => unsafe { libc::_exit(0) },
+            pid if pid > 0 => pid,
+            _ => panic!("fork failed: {}", Error::last_os_error()),
+        };
+        // Reap the child externally so subsequent waitpid returns ECHILD.
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+        assert_eq!(waited, child_pid);
+
+        let mut guard = ChildReapGuard::new(child_pid);
+        assert!(guard.reap_exit_status().is_none());
+        assert!(
+            guard.reaped,
+            "ChildReapGuard must set reaped=true on ECHILD so Drop never kills a reused PID"
+        );
     }
 }

@@ -119,7 +119,7 @@ pub fn dlopen(path: &str, flags: i32) -> Result<*mut c_void> {
                 ANDROID_NAMESPACE_TYPE_SHARED,
                 std::ptr::null(),     // permitted_when_isolated_path
                 std::ptr::null_mut(), // parent
-                android_dlopen_ext as *const c_void, // caller_addr
+                dlopen as *const () as *const c_void, // caller_addr
             )
         };
 
@@ -134,6 +134,9 @@ pub fn dlopen(path: &str, flags: i32) -> Result<*mut c_void> {
         log::warn!("Could not find __loader_android_create_namespace function.");
     }
 
+    // On 16 KiB page kernels (Android 16+), allow loading 4 KiB-aligned companion `.so`s.
+    enable_16kb_appcompat_for_page_size(unsafe { libc::sysconf(libc::_SC_PAGESIZE) });
+
     // Load the library using the extended info.
     let result = unsafe { android_dlopen_ext(filename.as_ptr(), flags, &info) };
     if result.is_null() {
@@ -147,4 +150,45 @@ pub fn dlopen(path: &str, flags: i32) -> Result<*mut c_void> {
     }
 
     Ok(result)
+}
+
+/// Enables Bionic's 16 KiB ELF app-compat mode when `page_size == 16384` and the Android 16+
+/// linker symbol `__loader_android_set_16kb_appcompat_mode` is available.
+fn enable_16kb_appcompat_for_page_size(page_size: libc::c_long) -> bool {
+    if page_size != 16384 {
+        return false;
+    }
+    let ptr = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"__loader_android_set_16kb_appcompat_mode".as_ptr(),
+        )
+    };
+    if ptr.is_null() {
+        // Clear any stale dlerror string before subsequent dlopen/dlsym calls.
+        unsafe {
+            let _ = libc::dlerror();
+        }
+        return false;
+    }
+    let set_appcompat: unsafe extern "C" fn(bool) = unsafe { std::mem::transmute(ptr) };
+    unsafe {
+        set_appcompat(true);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appcompat_16kb_skips_non_16kb_and_handles_missing_symbol() {
+        assert!(!enable_16kb_appcompat_for_page_size(4096));
+        assert!(!enable_16kb_appcompat_for_page_size(65536));
+        assert!(!enable_16kb_appcompat_for_page_size(-1));
+        // On host Linux (no Bionic linker symbol), must gracefully return false and clear dlerror.
+        assert!(!enable_16kb_appcompat_for_page_size(16384));
+        assert!(unsafe { libc::dlerror() }.is_null());
+    }
 }

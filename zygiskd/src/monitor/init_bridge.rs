@@ -198,13 +198,22 @@ pub fn bind_abstract_event_socket(
     };
 
     let enforcing = is_selinux_enforcing();
-    if enforcing {
-        write_sockcreate_once(
-            &guard.primary,
-            &guard.fallback,
-            INIT_SECURITY_CONTEXT.as_bytes(),
-        )?;
-        guard.armed = true;
+    match write_sockcreate_once(
+        &guard.primary,
+        &guard.fallback,
+        INIT_SECURITY_CONTEXT.as_bytes(),
+    ) {
+        Ok(()) => {
+            guard.armed = true;
+        }
+        Err(e) if enforcing => return Err(e),
+        Err(e) => {
+            log::debug!(
+                "best-effort sockcreate={} skipped on non-enforcing kernel: {}",
+                INIT_SECURITY_CONTEXT,
+                e
+            );
+        }
     }
 
     let sock_res = socket_with(
@@ -217,7 +226,11 @@ pub fn bind_abstract_event_socket(
 
     let reset_res = guard.reset_now();
     let sock = sock_res?;
-    reset_res?;
+    if enforcing {
+        reset_res?;
+    } else if let Err(e) = reset_res {
+        log::warn!("failed to reset sockcreate on non-enforcing kernel: {}", e);
+    }
 
     sockopt::set_socket_passcred(&sock, true).map_err(io::Error::from)?;
     let passsec: libc::c_int = 1;

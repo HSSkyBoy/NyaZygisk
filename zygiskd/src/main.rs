@@ -142,6 +142,7 @@ fn main() {
         None => {
             if let Err(e) = main_daemon_entry(workdir_opt) {
                 error!("Zygiskd daemon failed: {:?}", e);
+                std::process::exit(1);
             }
         }
         Some("monitor") => {
@@ -189,24 +190,34 @@ fn main() {
         }
         Some("companion") => {
             if let Some(fd_str) = rest.get(1) {
-                if let Ok(fd) = fd_str.parse() {
+                if let Ok(fd) = fd_str.parse::<std::os::fd::RawFd>()
+                    && fd >= 0
+                {
                     companion::entry(fd);
                 } else {
                     error!("Companion: Invalid file descriptor provided.");
+                    std::process::exit(1);
                 }
             } else {
                 error!("Companion: Missing file descriptor argument.");
+                std::process::exit(1);
             }
         }
         Some("zn-companion") => match (rest.get(1), rest.get(2)) {
             (Some(lib_path), Some(fd_str)) => {
-                if let Ok(fd) = fd_str.parse() {
+                if let Ok(fd) = fd_str.parse::<std::os::fd::RawFd>()
+                    && fd >= 0
+                {
                     zn_companion::entry(lib_path, fd);
                 } else {
                     error!("ZN companion: Invalid file descriptor provided.");
+                    std::process::exit(1);
                 }
             }
-            _ => error!("ZN companion: Missing lib_path or fd argument."),
+            _ => {
+                error!("ZN companion: Missing lib_path or fd argument.");
+                std::process::exit(1);
+            }
         },
         Some("version") => {
             println!("NyaZygisk daemon {}", ZKSU_VERSION);

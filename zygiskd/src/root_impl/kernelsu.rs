@@ -139,6 +139,7 @@ const SHELL_UID: i32 = 2000;
 /// KernelSU feature identifier for in-kernel per-app module unmounting.
 const KSU_FEATURE_KERNEL_UMOUNT: u32 = 1;
 const KSU_FEATURE_FLAG_SUPPORTED: u8 = 1 << 0;
+const KSU_FEATURE_FLAG_FORCED: u8 = 1 << 1;
 
 /// Data structures for ioctl commands.
 /// The `#[repr(C)]` attribute is critical to ensure that the memory layout of these
@@ -206,8 +207,8 @@ struct KsuUidPolicyEntry {
     reserved: u16,
 }
 
-/// Mirrors `struct ksu_get_uid_policy_snapshot_cmd` from KernelSU UAPI v7.
-#[repr(C)]
+/// Mirrors `struct ksu_get_uid_policy_snapshot_cmd` from KernelSU UAPI v7 (`__aligned_u64`).
+#[repr(C, align(8))]
 struct KsuGetUidPolicySnapshotCmd {
     entries: u64,
     generation: u64,
@@ -218,16 +219,16 @@ struct KsuGetUidPolicySnapshotCmd {
     reserved: [u8; 3],
 }
 
-/// Mirrors `struct ksu_get_uid_policy_event_fd_cmd` from KernelSU UAPI v7.
-#[repr(C)]
+/// Mirrors `struct ksu_get_uid_policy_event_fd_cmd` from KernelSU UAPI v7 (`__aligned_u64`).
+#[repr(C, align(8))]
 struct KsuGetUidPolicyEventFdCmd {
     generation: u64,
     flags: u32,
     reserved: u32,
 }
 
-/// Mirrors `struct ksu_uid_policy_event` from KernelSU UAPI v7.
-#[repr(C)]
+/// Mirrors `struct ksu_uid_policy_event` from KernelSU UAPI v7 (`__aligned_u64`).
+#[repr(C, align(8))]
 struct KsuUidPolicyEvent {
     generation: u64,
 }
@@ -235,8 +236,11 @@ struct KsuUidPolicyEvent {
 const _: () = {
     assert!(std::mem::size_of::<KsuUidPolicyEntry>() == 8);
     assert!(std::mem::size_of::<KsuGetUidPolicySnapshotCmd>() == 32);
+    assert!(std::mem::align_of::<KsuGetUidPolicySnapshotCmd>() == 8);
     assert!(std::mem::size_of::<KsuGetUidPolicyEventFdCmd>() == 16);
+    assert!(std::mem::align_of::<KsuGetUidPolicyEventFdCmd>() == 8);
     assert!(std::mem::size_of::<KsuUidPolicyEvent>() == 8);
+    assert!(std::mem::align_of::<KsuUidPolicyEvent>() == 8);
 };
 
 // --- Legacy `prctl` Constants (TooOld detection only) ---
@@ -250,7 +254,8 @@ const CMD_GET_VERSION: usize = 2;
 static IOCTL_MANAGER_UID_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
 fn is_same_app_id(uid: i32, manager_uid: u32) -> bool {
-    if manager_uid == u32::MAX {
+    // Reject `u32::MAX` (standard KSU invalid manager sentinel) and `u16::MAX` (BakaSU `u16` sentinel).
+    if manager_uid == u32::MAX || manager_uid == u16::MAX as u32 {
         return false;
     }
     u32::try_from(uid).is_ok_and(|u| (u % PER_USER_RANGE) == (manager_uid % PER_USER_RANGE))
@@ -408,6 +413,9 @@ fn eval_snapshot_granted_root(snap: &KsuPolicySnapshot, uid: i32) -> Option<bool
         // `allow_shell` is not included in the UAPI v7 snapshot; query the kernel live.
         return None;
     }
+    if uid == 0 {
+        return Some(true);
+    }
     if uid < 0 || (uid < SHELL_UID && uid != SYSTEM_UID) {
         return Some(false);
     }
@@ -539,6 +547,7 @@ pub(crate) fn drain_policy_events(fd: RawFd) -> std::io::Result<Option<u64>> {
 }
 
 /// Checks if a UID has been granted root by KernelSU.
+#[allow(dead_code)]
 pub fn uid_granted_root(uid: i32) -> bool {
     if let Some(cached) = with_active_snapshot(|s| eval_snapshot_granted_root(s, uid)) {
         return cached;
@@ -547,6 +556,7 @@ pub fn uid_granted_root(uid: i32) -> bool {
 }
 
 /// Checks if a UID is on the unmount list in KernelSU.
+#[allow(dead_code)]
 pub fn uid_should_umount(uid: i32) -> bool {
     if let Some(cached) = with_active_snapshot(|s| eval_snapshot_should_umount(s, uid)) {
         return cached;
@@ -555,11 +565,44 @@ pub fn uid_should_umount(uid: i32) -> bool {
 }
 
 /// Checks if a UID belongs to the KernelSU manager app.
+#[allow(dead_code)]
 pub fn uid_is_manager(uid: i32) -> bool {
     if let Some(cached) = with_active_snapshot(|s| Some(eval_snapshot_is_manager(s, uid))) {
         return cached;
     }
     supported_driver_fd().is_some_and(|fd| uid_is_manager_ioctl(fd, uid))
+}
+
+/// Queries `(is_manager, granted_root, should_umount)` from a single `POLICY_STATE`
+/// acquisition when UAPI v7 caching is active, falling back to live ioctls when
+/// snapshot caching is inactive or for fields excluded from the snapshot (e.g. `SHELL_UID`).
+pub fn query_uid_policy(uid: i32) -> (bool, bool, bool) {
+    let snap_res = with_active_snapshot(|s| {
+        Some((
+            eval_snapshot_is_manager(s, uid),
+            eval_snapshot_granted_root(s, uid),
+            eval_snapshot_should_umount(s, uid),
+        ))
+    });
+
+    if let Some((is_manager, granted_opt, umount_opt)) = snap_res {
+        let granted = granted_opt.unwrap_or_else(|| {
+            supported_driver_fd().is_some_and(|fd| uid_granted_root_ioctl(fd, uid))
+        });
+        let should_umount = umount_opt.unwrap_or_else(|| {
+            supported_driver_fd().is_some_and(|fd| uid_should_umount_ioctl(fd, uid))
+        });
+        return (is_manager, granted, should_umount);
+    }
+
+    match supported_driver_fd() {
+        Some(fd) => (
+            uid_is_manager_ioctl(fd, uid),
+            uid_granted_root_ioctl(fd, uid),
+            uid_should_umount_ioctl(fd, uid),
+        ),
+        None => (false, false, false),
+    }
 }
 
 fn has_zygote_next_at(path: &Path) -> bool {
@@ -630,7 +673,10 @@ pub fn disable_kernel_umount() {
     }
 
     if let Ok((value, supported)) = get_feature_ioctl(fd, KSU_FEATURE_KERNEL_UMOUNT) {
-        if (supported & KSU_FEATURE_FLAG_SUPPORTED) == 0 || value == 0 {
+        if (supported & KSU_FEATURE_FLAG_SUPPORTED) == 0
+            || (supported & KSU_FEATURE_FLAG_FORCED) != 0
+            || value == 0
+        {
             return;
         }
     }
@@ -747,8 +793,17 @@ fn ksuctl_ioctl<T>(fd: RawFd, request: u32, arg: *mut T) -> std::io::Result<()> 
     }
 }
 
-/// Queries a KernelSU feature's value and support flags through the modern ioctl interface.
-fn fetch_uid_policy_snapshot(fd: RawFd) -> std::io::Result<KsuPolicySnapshot> {
+fn next_snapshot_capacity(capacity: usize, kernel_count: u32) -> Option<usize> {
+    let max_cap = u16::MAX as usize;
+    let min_cap = capacity.saturating_mul(2).min(max_cap);
+    let next_cap = (kernel_count as usize).clamp(min_cap, max_cap);
+    (next_cap > capacity).then_some(next_cap)
+}
+
+fn fetch_uid_policy_snapshot_with<F>(mut ioctl_fn: F) -> std::io::Result<KsuPolicySnapshot>
+where
+    F: FnMut(&mut KsuGetUidPolicySnapshotCmd, &mut [KsuUidPolicyEntry]) -> std::io::Result<()>,
+{
     let mut capacity: usize = 256;
     for _ in 0..4 {
         let mut buf = vec![
@@ -761,7 +816,7 @@ fn fetch_uid_policy_snapshot(fd: RawFd) -> std::io::Result<KsuPolicySnapshot> {
             capacity
         ];
         let mut cmd = KsuGetUidPolicySnapshotCmd {
-            entries: buf.as_mut_ptr() as u64,
+            entries: buf.as_mut_ptr() as usize as u64,
             generation: 0,
             capacity: capacity as u32,
             count: 0,
@@ -769,11 +824,27 @@ fn fetch_uid_policy_snapshot(fd: RawFd) -> std::io::Result<KsuPolicySnapshot> {
             default_umount_modules: 0,
             reserved: [0; 3],
         };
-        match ksuctl_ioctl(fd, KSU_IOCTL_GET_UID_POLICY_SNAPSHOT, &mut cmd) {
+        match ioctl_fn(&mut cmd, &mut buf) {
             Ok(()) => {
-                let valid_len = (cmd.count as usize).min(buf.len());
-                let mut entries = HashMap::with_capacity(valid_len);
-                for entry in buf.iter().take(valid_len) {
+                let count = cmd.count as usize;
+                if count > buf.len() {
+                    if count <= u16::MAX as usize
+                        && let Some(next_cap) = next_snapshot_capacity(capacity, cmd.count)
+                    {
+                        capacity = next_cap;
+                        continue;
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "KSU policy snapshot count {} exceeded buffer length {}",
+                            cmd.count,
+                            buf.len()
+                        ),
+                    ));
+                }
+                let mut entries = HashMap::with_capacity(count);
+                for entry in buf.iter().take(count) {
                     entries.insert(
                         entry.uid,
                         (entry.allow_su != 0, entry.umount_modules != 0),
@@ -787,17 +858,22 @@ fn fetch_uid_policy_snapshot(fd: RawFd) -> std::io::Result<KsuPolicySnapshot> {
                 });
             }
             Err(err) if err.raw_os_error() == Some(libc::ENOSPC) => {
-                let next_cap = (cmd.count as usize)
-                    .clamp(capacity.saturating_mul(2), u16::MAX as usize);
-                if next_cap <= capacity {
+                let Some(next_cap) = next_snapshot_capacity(capacity, cmd.count) else {
                     return Err(err);
-                }
+                };
                 capacity = next_cap;
             }
             Err(err) => return Err(err),
         }
     }
     Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+}
+
+/// Queries the UAPI v7 UID policy snapshot through the modern ioctl interface.
+fn fetch_uid_policy_snapshot(fd: RawFd) -> std::io::Result<KsuPolicySnapshot> {
+    fetch_uid_policy_snapshot_with(|cmd, _buf| {
+        ksuctl_ioctl(fd, KSU_IOCTL_GET_UID_POLICY_SNAPSHOT, cmd)
+    })
 }
 
 fn open_uid_policy_event_fd(fd: RawFd, generation: u64) -> std::io::Result<OwnedFd> {
@@ -821,11 +897,14 @@ fn open_uid_policy_event_fd(fd: RawFd, generation: u64) -> std::io::Result<Owned
     // SAFETY: `raw` is a newly created fd owned exclusively by this caller.
     let owned = unsafe { OwnedFd::from_raw_fd(raw) };
     set_fd_cloexec(owned.as_raw_fd());
-    // SAFETY: Add `O_NONBLOCK` so `drain_policy_events()` never blocks the watcher loop.
+    // SAFETY: Require `O_NONBLOCK` so `drain_policy_events()` can never deadlock the watcher loop.
     unsafe {
         let fl = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
-        if fl >= 0 {
-            let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+        if fl < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
         }
     }
     Ok(owned)
@@ -915,8 +994,12 @@ mod tests {
         assert!(is_same_app_id(10123, 110123));
         assert!(!is_same_app_id(110124, 10123));
         assert!(!is_same_app_id(-1, 10123));
+        // Standard KSU invalid manager sentinel (`u32::MAX`)
         assert!(!is_same_app_id(67295, u32::MAX));
         assert!(!is_same_app_id(167295, u32::MAX));
+        // BakaSU `u16` invalid manager sentinel (`u16::MAX` = 65535)
+        assert!(!is_same_app_id(65535, u16::MAX as u32));
+        assert!(!is_same_app_id(165535, u16::MAX as u32));
     }
 
     #[test]
@@ -949,6 +1032,80 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_capacity_clamps_safely_without_panic() {
+        assert_eq!(next_snapshot_capacity(256, 300), Some(512));
+        assert_eq!(next_snapshot_capacity(256, 35_000), Some(35_000));
+        // Previously panicked because `35_000 * 2 > u16::MAX` made `clamp(min, max)` invalid.
+        assert_eq!(next_snapshot_capacity(35_000, 35_001), Some(u16::MAX as usize));
+        assert_eq!(next_snapshot_capacity(u16::MAX as usize, 70_000), None);
+        assert_eq!(next_snapshot_capacity(u16::MAX as usize, 0), None);
+    }
+
+    #[test]
+    fn fetch_snapshot_retries_enospc_and_truncated_ok_and_rejects_oversized() {
+        // Case 1: ENOSPC with capacity > 32767 grows cleanly to u16::MAX without panicking.
+        let mut calls = 0usize;
+        let snap = fetch_uid_policy_snapshot_with(|cmd, buf| {
+            calls += 1;
+            if calls == 1 {
+                cmd.count = 35_000;
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            if calls == 2 {
+                assert_eq!(buf.len(), 35_000);
+                cmd.count = 35_001;
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            assert_eq!(buf.len(), u16::MAX as usize);
+            cmd.generation = 9;
+            cmd.manager_appid = 10200;
+            cmd.default_umount_modules = 1;
+            cmd.count = 1;
+            buf[0] = KsuUidPolicyEntry {
+                uid: 10100,
+                allow_su: 1,
+                umount_modules: 0,
+                reserved: 0,
+            };
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(snap.generation, 9);
+        assert_eq!(snap.entries.get(&10100), Some(&(true, false)));
+
+        // Case 2: Ok(()) with cmd.count > buf.len() (<= u16::MAX) retries instead of truncating.
+        let mut trunc_calls = 0usize;
+        let snap2 = fetch_uid_policy_snapshot_with(|cmd, buf| {
+            trunc_calls += 1;
+            if trunc_calls == 1 {
+                cmd.count = 400;
+                return Ok(());
+            }
+            assert!(buf.len() >= 400);
+            cmd.count = 1;
+            buf[0] = KsuUidPolicyEntry {
+                uid: 10500,
+                allow_su: 0,
+                umount_modules: 1,
+                reserved: 0,
+            };
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trunc_calls, 2);
+        assert_eq!(snap2.entries.get(&10500), Some(&(false, true)));
+
+        // Case 3: Ok(()) with cmd.count > u16::MAX returns InvalidData.
+        let err = fetch_uid_policy_snapshot_with(|cmd, _buf| {
+            cmd.count = (u16::MAX as u32) + 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn evaluates_uapi_v7_policy_snapshot_semantics() {
         let mut entries = HashMap::new();
         entries.insert(10100, (true, false));
@@ -966,8 +1123,8 @@ mod tests {
         assert_eq!(eval_snapshot_granted_root(&snap, SHELL_UID), None);
         assert_eq!(eval_snapshot_should_umount(&snap, SHELL_UID), None);
 
-        // Forbidden system UIDs (< 2000 and != 1000) never receive root from snapshot.
-        assert_eq!(eval_snapshot_granted_root(&snap, 0), Some(false));
+        // Root UID (0) always has root; forbidden system UIDs (1..2000 and != 1000) never receive root from snapshot.
+        assert_eq!(eval_snapshot_granted_root(&snap, 0), Some(true));
         assert_eq!(eval_snapshot_granted_root(&snap, 1001), Some(false));
         assert_eq!(eval_snapshot_granted_root(&snap, -1), Some(false));
 

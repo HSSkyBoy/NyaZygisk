@@ -11,7 +11,7 @@ use crate::dl;
 use crate::utils::{
     UnixStreamExt, is_socket_alive, recv_fd_cloexec, send_byte_with_timeout, set_fd_cloexec,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use log::{debug, error, info, trace};
 use rustix::fs::fstat;
 use std::ffi::{CString, c_void};
@@ -39,6 +39,9 @@ pub fn entry(fd: i32) {
 
 /// Core logic for the companion process.
 fn run_companion(fd: i32) -> Result<()> {
+    if fd < 0 {
+        bail!("Invalid companion socket fd: {}", fd);
+    }
     set_fd_cloexec(fd);
     let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
 
@@ -124,10 +127,7 @@ fn run_companion(fd: i32) -> Result<()> {
 /// The `entry` function is responsible for all interaction with the client socket.
 fn handle_client(stream: UnixStream, entry: ZygiskCompanionEntryFn) {
     // Stat the socket before handing it off to the module.
-    let pre_stat = match fstat(&stream) {
-        Ok(s) => Some(s),
-        Err(_) => None,
-    };
+    let pre_stat = fstat(&stream).ok();
 
     // Call into the module's code.
     unsafe {

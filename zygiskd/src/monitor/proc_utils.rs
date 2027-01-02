@@ -518,11 +518,13 @@ pub fn spawn_daemon_process(daemon_path: &Path, work_dir: &Path) -> io::Result<i
     Ok(pid)
 }
 
-/// Spawns single-shot `zygisk-ptrace{64,32} trace <pid> [mode_flag]` as a direct child of
-/// `monitor`. Clears the inherited `SIGCHLD` mask, and deliberately does NOT set `PDEATHSIG`
-/// so a dying monitor never kills an active injector while its tracee is parked in `SIGSTOP`.
+/// Spawns single-shot `zygisk-ptrace{64,32} --workdir <work_dir> trace <pid> [mode_flag]` as a
+/// direct child of `monitor`. Clears the inherited signal mask, and deliberately does NOT set
+/// `PDEATHSIG` so a dying monitor never kills an active injector while its tracee is parked in
+/// `SIGSTOP`.
 pub fn spawn_tracer_process(
     tracer_path: &Path,
+    work_dir: &Path,
     target_pid: i32,
     mode_flag: Option<&str>,
     quiet_stdio: bool,
@@ -531,7 +533,11 @@ pub fn spawn_tracer_process(
         .file_name()
         .unwrap_or(tracer_path.as_os_str());
     let mut cmd = Command::new(tracer_path);
-    cmd.arg0(arg0).arg("trace").arg(target_pid.to_string());
+    cmd.arg0(arg0)
+        .arg("--workdir")
+        .arg(work_dir)
+        .arg("trace")
+        .arg(target_pid.to_string());
     if let Some(flag) = mode_flag {
         cmd.arg(flag);
     }
@@ -593,6 +599,48 @@ mod tests {
 
         fs::write(dir.join("config.prop"), "init_agent=0\ninit_agent=1\n").unwrap();
         assert!(is_init_agent_enabled(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_tracer_process_passes_workdir_before_trace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("nya_tracer_args_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let out_file = dir.join("args.txt");
+        let script_path = dir.join("fake-ptrace");
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", out_file.display());
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let custom_work = dir.join("custom_work");
+        let child_pid =
+            spawn_tracer_process(&script_path, &custom_work, 4321, Some("--spawn"), true).unwrap();
+
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(child_pid, &raw mut status, 0) };
+        assert_eq!(rc, child_pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+
+        let lines: Vec<String> = fs::read_to_string(&out_file)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "--workdir".to_string(),
+                custom_work.to_string_lossy().into_owned(),
+                "trace".to_string(),
+                "4321".to_string(),
+                "--spawn".to_string(),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

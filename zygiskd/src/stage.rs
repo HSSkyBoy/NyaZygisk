@@ -21,20 +21,22 @@ use crate::monitor::proc_utils::{
 use rustix::fd::{AsRawFd, FromRawFd, OwnedFd};
 use rustix::fs::{Access, FlockOperation, Mode, OFlags, access, flock, open};
 use std::env;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const AID_ROOT: libc::uid_t = 0;
 const GID_ROOT: libc::gid_t = 0;
 const GID_SYSTEM: libc::gid_t = 1000;
+/// Bounded timeout for synchronous module scripts (e.g. Magisk `post-fs-data.sh` fan-out).
+const SYNC_SCRIPT_TIMEOUT: Duration = Duration::from_secs(25);
 /// SELinux label of the work directory and its private files.
 const SYSTEM_FILE_CONTEXT: &[u8] = b"u:object_r:system_file:s0\0";
 /// SELinux label for shared libraries loaded across domains (including Treble vendor HALs).
@@ -89,9 +91,13 @@ fn resolve_busybox() -> Option<PathBuf> {
     find_on_path("busybox")
 }
 
-/// Stand down only for Magisk's built-in Zygisk (`ZYGISK_ENABLED` set without `KSU`/`APATCH`).
+fn is_zygisk_enabled_value(val: Option<&OsStr>) -> bool {
+    val.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Stand down only for Magisk's built-in Zygisk (`ZYGISK_ENABLED` set and non-zero without `KSU`/`APATCH`).
 fn should_stand_down() -> bool {
-    env::var_os("ZYGISK_ENABLED").is_some_and(|v| !v.is_empty())
+    is_zygisk_enabled_value(env::var_os("ZYGISK_ENABLED").as_deref())
         && !caller_fans_out()
         && on_path("magisk")
 }
@@ -152,13 +158,13 @@ fn chown_path(path: &Path, uid: libc::uid_t, gid: libc::gid_t) {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return;
     };
-    // SAFETY: `c_path` is a valid NUL-terminated path.
-    if unsafe { libc::chown(c_path.as_ptr(), uid, gid) } == -1 {
+    // SAFETY: `c_path` is a valid NUL-terminated path; `lchown` never follows symlinks.
+    if unsafe { libc::lchown(c_path.as_ptr(), uid, gid) } == -1 {
         let err = io::Error::last_os_error();
-        // Inside unprivileged user namespaces on host tests `chown(1000, 1000)` returns `EINVAL`.
+        // Inside unprivileged user namespaces on host tests `lchown(1000, 1000)` returns `EINVAL`.
         if err.raw_os_error() != Some(libc::EINVAL) {
             log::warn!(
-                "stage: chown {}:{} {} failed: {}",
+                "stage: lchown {}:{} {} failed: {}",
                 uid,
                 gid,
                 path.display(),
@@ -199,7 +205,44 @@ fn copy_file_mode(src: &Path, dst: &Path, mode: u32) -> bool {
     true
 }
 
-/// Atomically installs `src` over `dst` via `<dst>.new`.
+fn sync_parent_dir(parent: &Path) {
+    if let Ok(dir_fd) = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let dir_file = fs::File::from(dir_fd);
+        let _ = dir_file.sync_all();
+    }
+}
+
+fn open_unique_stage_file(parent: &Path, dst_name: &str) -> io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    for attempt in 0u32..16 {
+        let tmp_name = if attempt == 0 {
+            format!(".{dst_name}.new.{pid}")
+        } else {
+            format!(".{dst_name}.new.{pid}.{attempt}")
+        };
+        let tmp = parent.join(tmp_name);
+        match open(
+            &tmp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => return Ok((tmp, fs::File::from(fd))),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted unique staging filenames",
+    ))
+}
+
+/// Atomically installs `src` over `dst` via a unique `.{name}.new.{pid}` staging file
+/// opened with `O_CREAT | O_EXCL | O_NOFOLLOW`, fsynced before rename, and synced on parent dir.
 fn install_lib(src: &Path, dst: &Path) -> bool {
     if !src.is_file() {
         return true;
@@ -207,12 +250,12 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
     let Some(parent) = dst.parent() else {
         return false;
     };
+    let Some(dst_name) = dst.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
     if !create_workdir_perm(parent) {
         return false;
     }
-    let mut tmp_os = dst.as_os_str().to_os_string();
-    tmp_os.push(".new");
-    let tmp = PathBuf::from(tmp_os);
 
     // During late load, system_server opens libzygisk.so with its own credentials,
     // and Treble vendor HALs receive it as an FD requiring `system_lib_file`.
@@ -222,15 +265,50 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
     } else {
         (0o600, GID_ROOT)
     };
-    if !copy_file_mode(src, &tmp, mode) {
+
+    let mut src_file = match fs::File::open(src) {
+        Ok(f) => f,
+        Err(e) => {
+            log::error!("stage: open {} failed: {}", src.display(), e);
+            return false;
+        }
+    };
+    let (tmp, mut dst_file) = match open_unique_stage_file(parent, dst_name) {
+        Ok(pair) => pair,
+        Err(e) => {
+            log::error!(
+                "stage: create staging file in {} for {} failed: {}",
+                parent.display(),
+                dst_name,
+                e
+            );
+            return false;
+        }
+    };
+
+    if let Err(e) = io::copy(&mut src_file, &mut dst_file)
+        .and_then(|_| dst_file.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|_| dst_file.sync_all())
+    {
+        log::error!(
+            "stage: stage copy {} -> {} failed: {}",
+            src.display(),
+            tmp.display(),
+            e
+        );
+        drop(dst_file);
+        let _ = fs::remove_file(&tmp);
         return false;
     }
+    drop(dst_file);
+
     if is_zygisk_lib {
         set_lib_selinux_context(&tmp);
     } else {
         set_selinux_context(&tmp);
     }
     chown_path(&tmp, AID_ROOT, gid);
+
     if let Err(e) = fs::rename(&tmp, dst) {
         log::error!(
             "stage: rename {} -> {} failed: {}",
@@ -241,6 +319,7 @@ fn install_lib(src: &Path, dst: &Path) -> bool {
         let _ = fs::remove_file(&tmp);
         return false;
     }
+    sync_parent_dir(parent);
     if is_zygisk_lib {
         // Re-apply context after rename for filesystems evaluating parent rules on rename.
         set_lib_selinux_context(dst);
@@ -293,6 +372,7 @@ where
             libc::_exit(0);
         }
         clear_sigmask_in_child();
+        let _ = libc::setsid();
         f()
     }
 }
@@ -313,6 +393,7 @@ fn configure_shell_command(
     cwd: &Path,
     script: &Path,
     arg: Option<&str>,
+    isolate_pgrp: bool,
 ) -> Command {
     let mut cmd = Command::new(shell_bin);
     cmd.arg0("sh").arg(script);
@@ -330,14 +411,82 @@ fn configure_shell_command(
     } else {
         cmd.env_remove("ASH_STANDALONE");
     }
-    // SAFETY: Async-signal-safe sigmask reset.
+    if isolate_pgrp {
+        cmd.stdin(Stdio::null());
+    }
+    // SAFETY: Async-signal-safe sigmask reset (and optional process-group isolation).
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             clear_sigmask_in_child();
+            if isolate_pgrp {
+                let _ = libc::setpgid(0, 0);
+            }
             Ok(())
         });
     }
     cmd
+}
+
+/// Runs `cmd` synchronously up to `timeout`, terminating its entire process group
+/// (`SIGTERM` -> grace wait -> `SIGKILL`) and reaping it on timeout.
+/// Returns `Ok(Some(status))` on normal exit, `Ok(None)` on timeout, or `Err` on spawn/wait error.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    script: &Path,
+) -> io::Result<Option<ExitStatus>> {
+    let mut child = cmd.spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(Some(status)),
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    log::warn!(
+                        "stage: script {} timed out after {:?}, terminating process group {}",
+                        script.display(),
+                        timeout,
+                        pgid
+                    );
+                    if pgid > 1 {
+                        // SAFETY: `pgid` is the isolated process group created via `setpgid(0, 0)`.
+                        unsafe {
+                            let _ = libc::kill(-pgid, libc::SIGTERM);
+                        }
+                    }
+                    // SAFETY: Fallback direct signal in case `setpgid` did not complete.
+                    unsafe {
+                        let _ = libc::kill(pgid, libc::SIGTERM);
+                    }
+
+                    let term_deadline = Instant::now() + Duration::from_millis(500);
+                    let mut reaped = false;
+                    while Instant::now() < term_deadline {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            reaped = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    if !reaped {
+                        if pgid > 1 {
+                            // SAFETY: Force-kill remaining members of the timed-out script process group.
+                            unsafe {
+                                let _ = libc::kill(-pgid, libc::SIGKILL);
+                            }
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Ok(None);
+                }
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+        }
+    }
 }
 
 fn run_shell_script(cwd: &Path, script: &Path, arg: Option<&str>, async_exec: bool) {
@@ -350,8 +499,14 @@ fn run_shell_script(cwd: &Path, script: &Path, arg: Option<&str>, async_exec: bo
         let _ = spawn_detached(move || {
             detach_stdio_in_child();
             if let Some(ref bb) = bb_opt {
-                let mut cmd =
-                    configure_shell_command(bb, true, &cwd_buf, &script_buf, arg_owned.as_deref());
+                let mut cmd = configure_shell_command(
+                    bb,
+                    true,
+                    &cwd_buf,
+                    &script_buf,
+                    arg_owned.as_deref(),
+                    false,
+                );
                 let _ = cmd.exec();
             }
             let mut fallback = configure_shell_command(
@@ -360,6 +515,7 @@ fn run_shell_script(cwd: &Path, script: &Path, arg: Option<&str>, async_exec: bo
                 &cwd_buf,
                 &script_buf,
                 arg_owned.as_deref(),
+                false,
             );
             let _ = fallback.exec();
             let mut host_sh = configure_shell_command(
@@ -368,6 +524,7 @@ fn run_shell_script(cwd: &Path, script: &Path, arg: Option<&str>, async_exec: bo
                 &cwd_buf,
                 &script_buf,
                 arg_owned.as_deref(),
+                false,
             );
             let _ = host_sh.exec();
             // SAFETY: Exit grandchild immediately on exec failure.
@@ -377,9 +534,15 @@ fn run_shell_script(cwd: &Path, script: &Path, arg: Option<&str>, async_exec: bo
     }
 
     if let Some(ref bb) = bb_opt {
-        let mut cmd = configure_shell_command(bb, true, cwd, script, arg);
-        match cmd.status() {
-            Ok(_) => return,
+        let mut cmd = configure_shell_command(bb, true, cwd, script, arg, true);
+        match run_command_with_timeout(&mut cmd, SYNC_SCRIPT_TIMEOUT, script) {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    log::warn!("stage: script {} exited with {}", script.display(), status);
+                }
+                return;
+            }
+            Ok(None) => return,
             Err(e) => {
                 log::warn!(
                     "stage: busybox sh {} ({}) failed: {}, falling back to /system/bin/sh",
@@ -396,9 +559,15 @@ fn run_shell_script(cwd: &Path, script: &Path, arg: Option<&str>, async_exec: bo
     } else {
         Path::new("/bin/sh")
     };
-    let mut fallback = configure_shell_command(sh_path, false, cwd, script, arg);
-    if let Err(e) = fallback.status() {
-        log::error!("stage: exec sh {} failed: {}", script.display(), e);
+    let mut fallback = configure_shell_command(sh_path, false, cwd, script, arg, true);
+    match run_command_with_timeout(&mut fallback, SYNC_SCRIPT_TIMEOUT, script) {
+        Ok(Some(status)) => {
+            if !status.success() {
+                log::warn!("stage: script {} exited with {}", script.display(), status);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => log::error!("stage: exec sh {} failed: {}", script.display(), e),
     }
 }
 
@@ -467,14 +636,18 @@ fn bootstrap_monitor(moddir: &Path, work_dir: &Path) -> bool {
         chown_path(&dst_spoof, AID_ROOT, GID_ROOT);
     }
 
-    let _ = install_lib(
+    if !install_lib(
         &moddir.join("lib64/libzygisk.so"),
         &work_dir.join("lib64/libzygisk.so"),
-    );
-    let _ = install_lib(
+    ) {
+        return false;
+    }
+    if !install_lib(
         &moddir.join("lib/libzygisk.so"),
         &work_dir.join("lib/libzygisk.so"),
-    );
+    ) {
+        return false;
+    }
 
     if !has_library_mapped(1, BRIDGE_LIB_NAME) {
         let mut installed_bridge = false;
@@ -697,16 +870,22 @@ fn monitor_fully_stopped(moddir: &Path, work_dir: &Path) -> bool {
 
 /// Stops any previous monitor cleanly (`EXIT` -> `SIGTERM` -> `SIGKILL` via `pidfd`).
 pub fn stop_monitor(moddir: &Path, work_dir: &Path, max_wait_ms: u64) {
-    let _ = ctl::send_control_command(work_dir, MonitorCommand::Exit, true);
+    if monitor_fully_stopped(moddir, work_dir) {
+        return;
+    }
 
     const POLL_STEP_MS: u64 = 20;
-    let mut waited = 0u64;
-    while waited < max_wait_ms {
-        if monitor_fully_stopped(moddir, work_dir) {
-            return;
+    if ctl::monitor_is_running(work_dir) {
+        let _ = ctl::send_control_command(work_dir, MonitorCommand::Exit, true);
+
+        let mut waited = 0u64;
+        while waited < max_wait_ms {
+            if monitor_fully_stopped(moddir, work_dir) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(POLL_STEP_MS));
+            waited = waited.saturating_add(POLL_STEP_MS);
         }
-        thread::sleep(Duration::from_millis(POLL_STEP_MS));
-        waited = waited.saturating_add(POLL_STEP_MS);
     }
 
     let remaining = find_other_monitors(moddir, work_dir);
@@ -819,9 +998,13 @@ fn stage_hotinstall(moddir: &Path, work_dir: &Path) -> i32 {
 }
 
 fn stage_late_load(moddir: &Path, work_dir: &Path) -> i32 {
-    log::info!("late-load: bootstrapping NyaZygisk on a running system");
-    if !bootstrap_monitor(moddir, work_dir) {
-        return 1;
+    if ctl::monitor_is_running(work_dir) {
+        log::info!("late-load: monitor already running, skipping bootstrap");
+    } else {
+        log::info!("late-load: bootstrapping NyaZygisk on a running system");
+        if !bootstrap_monitor(moddir, work_dir) {
+            return 1;
+        }
     }
     let rc = stage_post_mount(work_dir);
     if !caller_fans_out() {
@@ -983,7 +1166,16 @@ mod tests {
     }
 
     #[test]
-    fn install_lib_sets_expected_modes() {
+    fn zygisk_enabled_value_rejects_empty_and_zero() {
+        assert!(!is_zygisk_enabled_value(None));
+        assert!(!is_zygisk_enabled_value(Some(OsStr::new(""))));
+        assert!(!is_zygisk_enabled_value(Some(OsStr::new("0"))));
+        assert!(is_zygisk_enabled_value(Some(OsStr::new("1"))));
+        assert!(is_zygisk_enabled_value(Some(OsStr::new("true"))));
+    }
+
+    #[test]
+    fn install_lib_sets_expected_modes_and_stages_atomically() {
         let base = env::temp_dir().join(format!("nyazygisk_install_lib_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let src_dir = base.join("src");
@@ -992,10 +1184,22 @@ mod tests {
 
         let src_zygisk = src_dir.join("libzygisk.so");
         let dst_zygisk = dst_dir.join("libzygisk.so");
-        fs::write(&src_zygisk, b"zygisk").unwrap();
+        fs::write(&src_zygisk, b"zygisk-v1").unwrap();
         assert!(install_lib(&src_zygisk, &dst_zygisk));
         let zygisk_mode = fs::metadata(&dst_zygisk).unwrap().permissions().mode() & 0o777;
         assert_eq!(zygisk_mode, 0o640);
+        assert_eq!(fs::read(&dst_zygisk).unwrap(), b"zygisk-v1");
+
+        // Overwriting an existing file replaces contents atomically with no lingering staging files.
+        fs::write(&src_zygisk, b"zygisk-v2").unwrap();
+        assert!(install_lib(&src_zygisk, &dst_zygisk));
+        assert_eq!(fs::read(&dst_zygisk).unwrap(), b"zygisk-v2");
+        let entries: Vec<String> = fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["libzygisk.so"]);
 
         let src_bridge = src_dir.join(BRIDGE_LIB_NAME);
         let dst_bridge = dst_dir.join(BRIDGE_LIB_NAME);
@@ -1003,6 +1207,63 @@ mod tests {
         assert!(install_lib(&src_bridge, &dst_bridge));
         let bridge_mode = fs::metadata(&dst_bridge).unwrap().permissions().mode() & 0o777;
         assert_eq!(bridge_mode, 0o600);
+
+        // Missing optional source library returns true (no-op).
+        assert!(install_lib(&src_dir.join("absent.so"), &dst_dir.join("absent.so")));
+
+        // Failing rename (destination is a directory) returns false and cleans up staging file.
+        let dir_collision = dst_dir.join("occupied.so");
+        fs::create_dir_all(&dir_collision).unwrap();
+        assert!(!install_lib(&src_zygisk, &dir_collision));
+        let leftover = fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".new."));
+        assert!(!leftover);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_command_with_timeout_enforces_deadline_on_sync_scripts() {
+        let base = env::temp_dir().join(format!(
+            "nyazygisk_sync_script_timeout_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let fast_script = base.join("fast.sh");
+        fs::write(&fast_script, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut fast_cmd = configure_shell_command(
+            Path::new("/bin/sh"),
+            false,
+            &base,
+            &fast_script,
+            None,
+            true,
+        );
+        let fast_status = run_command_with_timeout(&mut fast_cmd, Duration::from_secs(2), &fast_script)
+            .unwrap()
+            .expect("fast script should exit normally");
+        assert!(fast_status.success());
+
+        let hung_script = base.join("hung.sh");
+        fs::write(&hung_script, "#!/bin/sh\nsleep 10\n").unwrap();
+        let mut hung_cmd = configure_shell_command(
+            Path::new("/bin/sh"),
+            false,
+            &base,
+            &hung_script,
+            None,
+            true,
+        );
+        let start = Instant::now();
+        let hung_outcome =
+            run_command_with_timeout(&mut hung_cmd, Duration::from_millis(150), &hung_script)
+                .unwrap();
+        assert!(hung_outcome.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
 
         let _ = fs::remove_dir_all(&base);
     }

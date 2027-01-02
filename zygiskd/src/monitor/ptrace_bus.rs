@@ -19,7 +19,7 @@ use rustix::fd::{BorrowedFd, FromRawFd, OwnedFd};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,6 @@ pub const PTRACE_DETACH: i32 = 17;
 pub const PTRACE_SETOPTIONS: i32 = 0x4200;
 pub const PTRACE_GETEVENTMSG: i32 = 0x4201;
 pub const PTRACE_SEIZE: i32 = 0x4206;
-#[allow(dead_code)]
 pub const PTRACE_INTERRUPT: i32 = 0x4207;
 #[allow(dead_code)]
 pub const PTRACE_LISTEN: i32 = 0x4208;
@@ -70,13 +69,24 @@ pub fn stopped_with(status: i32, sig: i32, event: i32) -> bool {
     libc::WIFSTOPPED(status) && ((status >> 8) == (sig | (event << 8)))
 }
 
-/// Blocks `SIGCHLD` on the current (only) monitor thread via `pthread_sigmask` and opens a
-/// non-blocking `signalfd` to receive child and ptrace notifications in `epoll`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SignalPoll {
+    pub saw_sigchld: bool,
+    pub saw_term: bool,
+}
+
+/// Blocks `SIGCHLD`, `SIGTERM`, and `SIGINT` on the current (only) monitor thread via
+/// `pthread_sigmask` and opens a non-blocking `signalfd` to receive child, ptrace, and graceful
+/// shutdown notifications in `epoll`.
 pub fn block_sigchld_and_open_signalfd() -> io::Result<OwnedFd> {
     // SAFETY: Single-threaded monitor setup; `sigset_t` initialized via `sigemptyset`.
     unsafe {
         let mut mask: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&mut mask) == -1 || libc::sigaddset(&mut mask, libc::SIGCHLD) == -1 {
+        if libc::sigemptyset(&mut mask) == -1
+            || libc::sigaddset(&mut mask, libc::SIGCHLD) == -1
+            || libc::sigaddset(&mut mask, libc::SIGTERM) == -1
+            || libc::sigaddset(&mut mask, libc::SIGINT) == -1
+        {
             return Err(io::Error::last_os_error());
         }
         let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
@@ -91,10 +101,10 @@ pub fn block_sigchld_and_open_signalfd() -> io::Result<OwnedFd> {
     }
 }
 
-/// Drains all queued `signalfd_siginfo` records from `signal_fd`, returning `true` if at least
-/// one `SIGCHLD` notification was read.
-pub fn drain_signalfd(signal_fd: BorrowedFd<'_>) -> io::Result<bool> {
-    let mut saw_sigchld = false;
+/// Drains all queued `signalfd_siginfo` records from `signal_fd`, reporting whether `SIGCHLD`
+/// and/or termination (`SIGTERM`/`SIGINT`) notifications were observed.
+pub fn drain_signalfd(signal_fd: BorrowedFd<'_>) -> io::Result<SignalPoll> {
+    let mut poll = SignalPoll::default();
     let raw_fd = rustix::fd::AsRawFd::as_raw_fd(&signal_fd);
     loop {
         let mut fdsi: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
@@ -114,13 +124,17 @@ pub fn drain_signalfd(signal_fd: BorrowedFd<'_>) -> io::Result<bool> {
                 _ => return Err(err),
             }
         }
-        if n as usize == size_of::<libc::signalfd_siginfo>()
-            && fdsi.ssi_signo == libc::SIGCHLD as u32
-        {
-            saw_sigchld = true;
+        if n as usize == size_of::<libc::signalfd_siginfo>() {
+            if fdsi.ssi_signo == libc::SIGCHLD as u32 {
+                poll.saw_sigchld = true;
+            } else if fdsi.ssi_signo == libc::SIGTERM as u32
+                || fdsi.ssi_signo == libc::SIGINT as u32
+            {
+                poll.saw_term = true;
+            }
         }
     }
-    Ok(saw_sigchld)
+    Ok(poll)
 }
 
 /// Seizes PID 1 with `PTRACE_O_TRACEFORK`, retrying briefly on `EPERM` in case a previous
@@ -183,26 +197,30 @@ pub struct CandidateStepEffects {
 }
 
 pub struct PtraceBus {
+    work_dir: PathBuf,
     pub init_injector: Option<i32>,
     pub zygote_injectors: BTreeMap<i32, i32>,
-    pub aux_injectors: BTreeSet<i32>,
+    pub aux_injectors: BTreeMap<i32, Option<i32>>,
     pub candidates: BTreeSet<i32>,
     pub stub_processes: BTreeSet<i32>,
     deadlines: BTreeMap<i32, Instant>,
     detaching: BTreeSet<i32>,
+    pending_sigcont_after_detach: BTreeSet<i32>,
     aux_circuit: AuxCircuitBreaker,
 }
 
 impl PtraceBus {
-    pub fn new() -> Self {
+    pub fn new(work_dir: &Path) -> Self {
         Self {
+            work_dir: work_dir.to_path_buf(),
             init_injector: None,
             zygote_injectors: BTreeMap::new(),
-            aux_injectors: BTreeSet::new(),
+            aux_injectors: BTreeMap::new(),
             candidates: BTreeSet::new(),
             stub_processes: BTreeSet::new(),
             deadlines: BTreeMap::new(),
             detaching: BTreeSet::new(),
+            pending_sigcont_after_detach: BTreeSet::new(),
             aux_circuit: AuxCircuitBreaker::default(),
         }
     }
@@ -219,6 +237,118 @@ impl PtraceBus {
         for &cand_pid in &self.candidates {
             let _ = sys_ptrace(PTRACE_INTERRUPT, cand_pid, 0, 0);
         }
+    }
+
+    /// Explicitly interrupts, bounded-waits, and detaches PID 1 (when `detach_init` is true and
+    /// PID 1 is currently traced by this monitor), `stub_processes`, and `candidates` during
+    /// monitor teardown so no tracee is left stopped or attached when `monitor` exits.
+    pub fn detach_all_on_exit(&mut self, detach_init: bool) {
+        // SAFETY: `getpid()` is always safe.
+        let my_pid = unsafe { libc::getpid() };
+        let init_attached = detach_init && get_tracer_pid(1) == my_pid;
+        let mut pending = BTreeSet::new();
+        if init_attached {
+            pending.insert(1);
+        }
+        for &pid in &self.stub_processes {
+            pending.insert(pid);
+        }
+        for &pid in &self.candidates {
+            pending.insert(pid);
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        for &pid in &pending {
+            let _ = sys_ptrace(PTRACE_INTERRUPT, pid, 0, 0);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !pending.is_empty() && Instant::now() < deadline {
+            let mut progressed = false;
+            let snapshot: Vec<i32> = pending.iter().copied().collect();
+            for pid in snapshot {
+                let mut status: libc::c_int = 0;
+                let waited = loop {
+                    // SAFETY: Non-blocking wait on a tracked tracee during shutdown detach.
+                    let rc = unsafe {
+                        libc::waitpid(pid, &raw mut status, libc::__WALL | libc::WNOHANG)
+                    };
+                    if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break rc;
+                };
+                if waited == pid {
+                    progressed = true;
+                    if libc::WIFSTOPPED(status) {
+                        let is_parent = pid == 1 || self.stub_processes.contains(&pid);
+                        let mut forward_sig = 0usize;
+                        if wptevent(status) == 0 {
+                            let sig = libc::WSTOPSIG(status);
+                            if is_parent {
+                                if !matches!(
+                                    sig,
+                                    libc::SIGSTOP
+                                        | libc::SIGTSTP
+                                        | libc::SIGTTIN
+                                        | libc::SIGTTOU
+                                ) && !(pid != 1 && sig == libc::SIGCHLD)
+                                {
+                                    forward_sig = sig as usize;
+                                }
+                            } else if sig != libc::SIGSTOP && sig != libc::SIGTRAP {
+                                forward_sig = sig as usize;
+                            }
+                        }
+                        let detached_ok = sys_ptrace(PTRACE_DETACH, pid, 0, forward_sig).is_ok();
+                        if detached_ok && self.pending_sigcont_after_detach.remove(&pid) {
+                            // SAFETY: Target was cleanly detached; cancel any queued SIGSTOP.
+                            unsafe {
+                                libc::kill(pid, libc::SIGCONT);
+                            }
+                        }
+                    } else {
+                        self.pending_sigcont_after_detach.remove(&pid);
+                    }
+                    pending.remove(&pid);
+                    self.stub_processes.remove(&pid);
+                    self.candidates.remove(&pid);
+                    self.deadlines.remove(&pid);
+                    self.detaching.remove(&pid);
+                } else if waited == -1
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+                {
+                    progressed = true;
+                    pending.remove(&pid);
+                    self.stub_processes.remove(&pid);
+                    self.candidates.remove(&pid);
+                    self.deadlines.remove(&pid);
+                    self.detaching.remove(&pid);
+                    self.pending_sigcont_after_detach.remove(&pid);
+                }
+            }
+            if !pending.is_empty() && !progressed {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        for pid in pending {
+            if sys_ptrace(PTRACE_DETACH, pid, 0, 0).is_ok()
+                && self.pending_sigcont_after_detach.remove(&pid)
+            {
+                // SAFETY: Best-effort resume of a timed-out halt target after detach.
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+            }
+        }
+        self.stub_processes.clear();
+        self.candidates.clear();
+        self.deadlines.clear();
+        self.detaching.clear();
+        self.pending_sigcont_after_detach.clear();
     }
 
     pub fn adopt_exec_child(&mut self, pid: i32, tracing_state: MonitorTracingState) -> bool {
@@ -262,6 +392,8 @@ impl PtraceBus {
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
                     self.candidates.remove(&pid);
                     self.deadlines.remove(&pid);
+                    self.detaching.remove(&pid);
+                    self.pending_sigcont_after_detach.remove(&pid);
                 }
                 Err(_) => {
                     // Keep deadline so the next 200ms sweep retries.
@@ -292,7 +424,8 @@ impl PtraceBus {
             } else {
                 log::error!("geteventmsg failed on parent {}", pid);
             }
-        } else if stopped_with(status, libc::SIGTRAP, PTRACE_EVENT_STOP)
+        } else if libc::WIFSTOPPED(status)
+            && wptevent(status) == PTRACE_EVENT_STOP
             && tracing_state != MonitorTracingState::Tracing
         {
             if pid == 1 {
@@ -455,6 +588,7 @@ impl PtraceBus {
             self.candidates.remove(&pid);
             self.deadlines.remove(&pid);
             self.detaching.remove(&pid);
+            self.pending_sigcont_after_detach.remove(&pid);
             return effects;
         }
 
@@ -474,6 +608,7 @@ impl PtraceBus {
             self.candidates.remove(&pid);
             self.deadlines.remove(&pid);
             self.detaching.remove(&pid);
+            let needs_sigcont = self.pending_sigcont_after_detach.remove(&pid);
             if !promoted && libc::WIFSTOPPED(status) {
                 let mut resume_sig = 0usize;
                 if wptevent(status) == 0 {
@@ -482,7 +617,12 @@ impl PtraceBus {
                         resume_sig = sig as usize;
                     }
                 }
-                let _ = sys_ptrace(PTRACE_DETACH, pid, 0, resume_sig);
+                if sys_ptrace(PTRACE_DETACH, pid, 0, resume_sig).is_ok() && needs_sigcont {
+                    // SAFETY: Cleanly detached after halt timeout; cancel any queued SIGSTOP.
+                    unsafe {
+                        libc::kill(pid, libc::SIGCONT);
+                    }
+                }
             }
             return effects;
         }
@@ -494,7 +634,7 @@ impl PtraceBus {
             self.detaching.remove(&pid);
             keep_attached =
                 self.handle_exec_event(pid, tracing_state, abi, zn_rules, &mut effects);
-        } else if stopped_with(status, libc::SIGTRAP, PTRACE_EVENT_STOP) {
+        } else if libc::WIFSTOPPED(status) && wptevent(status) == PTRACE_EVENT_STOP {
             log::trace!(
                 "process {} acknowledged auto-attach trap, configuring execve tracking",
                 pid
@@ -528,7 +668,7 @@ impl PtraceBus {
         }
 
         if keep_attached {
-            if exec_event {
+            if exec_event && !self.detaching.contains(&pid) {
                 self.candidates.remove(&pid);
                 self.deadlines.remove(&pid);
             }
@@ -537,6 +677,7 @@ impl PtraceBus {
 
         self.candidates.remove(&pid);
         self.deadlines.remove(&pid);
+        self.pending_sigcont_after_detach.remove(&pid);
         if libc::WIFSTOPPED(status) {
             log::trace!("detaching irrelevant process {}", pid);
             let _ = sys_ptrace(PTRACE_DETACH, pid, 0, 0);
@@ -737,9 +878,9 @@ impl PtraceBus {
 
             if is_hyos_spawner || is_zn_other {
                 let mode = is_zn_other.then_some("--zn-other");
-                match spawn_tracer_process(&tracer_path, pid, mode, false) {
+                match spawn_tracer_process(&tracer_path, &self.work_dir, pid, mode, false) {
                     Ok(child_pid) => {
-                        self.aux_injectors.insert(child_pid);
+                        self.aux_injectors.insert(child_pid, Some(pid));
                     }
                     Err(e) => {
                         log::error!("spawn aux injector for {}: {}", pid, e);
@@ -750,7 +891,13 @@ impl PtraceBus {
                     }
                 }
             } else {
-                match spawn_tracer_process(&tracer_path, pid, Some("--spawn"), false) {
+                match spawn_tracer_process(
+                    &tracer_path,
+                    &self.work_dir,
+                    pid,
+                    Some("--spawn"),
+                    false,
+                ) {
                     Ok(child_pid) => {
                         self.zygote_injectors.insert(child_pid, pid);
                         abi.begin_injection(pid);
@@ -768,19 +915,32 @@ impl PtraceBus {
             true
         } else {
             log::error!(
-                "target {} failed to enter SIGSTOP, status: {}; detaching to avoid hang",
+                "target {} failed to enter SIGSTOP, status: {}; requesting PTRACE_INTERRUPT for clean detach",
                 pid,
                 parse_wait_status(halt_status)
             );
-            if !exited {
-                let _ = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGCONT as usize);
-                // SAFETY: Ensure target is resumed if SIGSTOP arrived after deadline.
-                unsafe {
-                    libc::kill(pid, libc::SIGCONT);
-                }
-            }
             if is_zygote {
                 effects.schedule_recovery = true;
+            }
+            if !exited {
+                match sys_ptrace(PTRACE_INTERRUPT, pid, 0, 0) {
+                    Ok(_) => {
+                        self.detaching.insert(pid);
+                        self.pending_sigcont_after_detach.insert(pid);
+                        return true;
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(e) => {
+                        log::warn!(
+                            "PTRACE_INTERRUPT failed for timed-out target {}: {}; keeping in detaching",
+                            pid,
+                            e
+                        );
+                        self.detaching.insert(pid);
+                        self.pending_sigcont_after_detach.insert(pid);
+                        return true;
+                    }
+                }
             }
             false
         }
@@ -832,5 +992,31 @@ mod tests {
             cb.check_and_record(svc, after_window + Duration::from_millis(10)),
             (false, true)
         );
+    }
+
+    #[test]
+    fn signalfd_reports_both_sigchld_and_sigterm_without_dropping_either() {
+        use rustix::fd::AsFd;
+
+        let handle = thread::spawn(|| {
+            let sfd = block_sigchld_and_open_signalfd().unwrap();
+            let tid = unsafe { libc::pthread_self() };
+            assert_eq!(unsafe { libc::pthread_kill(tid, libc::SIGCHLD) }, 0);
+            assert_eq!(unsafe { libc::pthread_kill(tid, libc::SIGTERM) }, 0);
+            let poll = drain_signalfd(sfd.as_fd()).unwrap();
+            assert!(poll.saw_sigchld);
+            assert!(poll.saw_term);
+            // Second drain on empty signalfd must report both false.
+            assert_eq!(drain_signalfd(sfd.as_fd()).unwrap(), SignalPoll::default());
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn ptrace_event_stop_matches_both_sigtrap_and_sigstop() {
+        let trap_stop = 0x7f | (libc::SIGTRAP << 8) | (PTRACE_EVENT_STOP << 16);
+        let sigstop_event = 0x7f | (libc::SIGSTOP << 8) | (PTRACE_EVENT_STOP << 16);
+        assert!(libc::WIFSTOPPED(trap_stop) && wptevent(trap_stop) == PTRACE_EVENT_STOP);
+        assert!(libc::WIFSTOPPED(sigstop_event) && wptevent(sigstop_event) == PTRACE_EVENT_STOP);
     }
 }

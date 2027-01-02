@@ -11,12 +11,11 @@
 
 use crate::constants::{self, DaemonSocketAction, ProcessFlags, ZKSU_VERSION};
 use crate::exclude;
-use crate::mount::{self, MountNamespaceManager};
+use crate::mount::MountNamespaceManager;
 use crate::utils::{self, UnixStreamExt};
 use crate::{lp_select, root_impl};
 use anyhow::{Context as AnyhowContext, Result, bail};
 use log::{debug, error, info, trace, warn};
-use serde_json;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
@@ -76,8 +75,8 @@ impl ZnSessionTable {
         if conn_id.is_empty() || allowed_libs.is_empty() {
             return;
         }
-        if self.sessions.contains_key(&conn_id) {
-            self.sessions.insert(conn_id, allowed_libs);
+        if let Some(existing) = self.sessions.get_mut(&conn_id) {
+            *existing = allowed_libs;
             return;
         }
         while self.sessions.len() >= MAX_ZN_SESSIONS {
@@ -180,10 +179,11 @@ impl AppContext {
     }
 
     fn prune_zn_brokers(&self) {
+        let allowed_zn = collect_allowed_zn_companions();
         self.zn_brokers
             .lock()
             .unwrap()
-            .retain(|(path, _), _| is_allowed_zn_companion(path));
+            .retain(|(path, _), _| allowed_zn.contains(path));
     }
 
     /// Rescans the module directory and publishes the result.
@@ -201,16 +201,21 @@ impl AppContext {
         if let Err(e) = send_startup_info(&modules) {
             warn!("Failed to report the refreshed module list: {:?}", e);
         }
-        // The previous snapshot is dropped once the last in-flight reader releases it,
-        // which closes its library memfds and its companion sockets. A companion whose
-        // socket is closed has no remaining caller, so it exits on its own.
-        *self.modules.write().unwrap() = Arc::new(modules);
+        // The previous snapshot is dropped outside the write lock once the last in-flight
+        // reader releases it, closing its library memfds and companion sockets. A companion
+        // whose socket is closed has no remaining caller, so it exits on its own.
+        let old_modules = std::mem::replace(&mut *self.modules.write().unwrap(), Arc::new(modules));
+        drop(old_modules);
         self.clear_zn_companions();
-        self.prune_zn_brokers();
+        let allowed_zn = collect_allowed_zn_companions();
+        self.zn_brokers
+            .lock()
+            .unwrap()
+            .retain(|(path, _), _| allowed_zn.contains(path));
         self.zn_sessions
             .lock()
             .unwrap()
-            .prune(is_allowed_zn_companion);
+            .prune(|p| allowed_zn.contains(p));
         if let Some(work_dir) = TMP_PATH.get() {
             prune_stale_zn_libs_in(Path::new(work_dir), Path::new(constants::PATH_MODULES_DIR));
         }
@@ -229,6 +234,7 @@ static DAEMON_SOCKET_NAME: OnceLock<String> = OnceLock::new();
 static SHARED_MEMORY: OnceLock<SharedShm> = OnceLock::new();
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static FALLBACK_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static CACHE_INVALIDATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_UNSHARE_LOCK_HANDLERS: AtomicUsize = AtomicUsize::new(0);
 
 struct UnshareLockSlotGuard;
@@ -323,10 +329,11 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
     // never exhaust thread limits or panic on thread::spawn.
     let (tx, rx) = mpsc::sync_channel::<UnixStream>(WORKER_QUEUE_CAPACITY);
     let rx = Arc::new(Mutex::new(rx));
+    let mut spawned_workers = 0usize;
     for i in 0..WORKER_POOL_SIZE {
         let worker_rx = Arc::clone(&rx);
         let worker_ctx = Arc::clone(&context);
-        if let Err(e) = thread::Builder::new()
+        match thread::Builder::new()
             .stack_size(WORKER_STACK_SIZE)
             .spawn(move || loop {
                 let stream = {
@@ -341,8 +348,13 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
                 }
             })
         {
-            warn!("Failed to spawn worker thread {}: {}", i, e);
+            Ok(_) => spawned_workers += 1,
+            Err(e) => warn!("Failed to spawn worker thread {}: {}", i, e),
         }
+    }
+    drop(rx);
+    if spawned_workers == 0 {
+        bail!("Failed to spawn any daemon worker threads");
     }
 
     info!("Daemon listening on @{}", DAEMON_SOCKET_NAME.get().unwrap());
@@ -357,6 +369,12 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
             }
             Err(e) => {
                 warn!("Failed to accept incoming connection: {}", e);
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+                ) {
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
@@ -372,18 +390,42 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
     let action = stream.read_u8()?;
     let action = DaemonSocketAction::try_from(action)
         .with_context(|| format!("Invalid daemon action code: {}", action))?;
-    let peer = utils::peer_uid(&stream);
+    let peer_cred = utils::peer_cred(&stream);
+    let peer = peer_cred.map(|cred| cred.uid);
+    let peer_is_root_or_system_server = |s: &UnixStream| -> bool {
+        match peer {
+            Some(0) => true,
+            Some(AID_SYSTEM) => utils::peer_is_trusted_system_server(s),
+            _ => false,
+        }
+    };
     trace!("New daemon action: {:?} (peer_uid={:?})", action, peer);
 
     match action {
         DaemonSocketAction::CacheMountNamespace => {
             let pid = stream.read_u32()? as i32;
-            // Only the zygote/root context legitimately calls this, for its own pid,
-            // before dropping privileges to the forked child's app uid, and a late-injected
-            // system_server (uid 1000) for itself. Reject anyone else so an
-            // already-specialized app can't poison another pid's cached mount namespace entry.
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
-                warn!("CacheMountNamespace: rejecting request from untrusted peer {:?} for pid {}", peer, pid);
+            // Only the zygote/root context legitimately calls this (for itself, or from a
+            // USAP child for its parent zygote), before dropping privileges to the forked
+            // child's app uid, and a late-injected system_server (uid 1000, SELinux type
+            // `system_server`) for its own pid. Reject anyone else so an already-specialized
+            // app can't poison another pid's cached mount namespace entry.
+            let allowed = match peer_cred {
+                Some(cred) if cred.uid == 0 => {
+                    pid > 0
+                        && (pid == cred.pid
+                            || (pid > 1 && crate::monitor::proc_utils::get_ppid(cred.pid) == pid))
+                }
+                Some(cred) if cred.uid == AID_SYSTEM => {
+                    pid > 0 && pid == cred.pid && utils::peer_is_trusted_system_server(&stream)
+                }
+                _ => false,
+            };
+            if !allowed {
+                warn!(
+                    "CacheMountNamespace: rejecting request from untrusted peer {:?} for pid {}",
+                    peer_cred.map(|c| (c.uid, c.pid)),
+                    pid
+                );
                 let _ = stream.write_u8(0);
             } else {
                 // Temporarily raise socket timeouts around `CacheMountNamespace` to cover
@@ -413,7 +455,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             }
         }
         DaemonSocketAction::PingHeartbeat => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !peer_is_root_or_system_server(&stream) {
                 warn!("PingHeartbeat: rejecting request from untrusted peer {:?}", peer);
                 let _ = stream.write_u8(0);
                 return Ok(());
@@ -442,6 +484,17 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             info!("Zygote restarted, dropping companions, resetting mount namespaces, and rescanning modules.");
             root_impl::take_over_umount();
             context.mount_manager.reset();
+            let _ = exclude::force_reload();
+            if root_impl::ksu_policy_cache_active() {
+                let _ = root_impl::kernelsu::force_reload();
+            }
+            if matches!(root_impl::get(), root_impl::RootImpl::APatch) {
+                let _ = root_impl::apatch::force_reload();
+            }
+            if matches!(root_impl::get(), root_impl::RootImpl::Magisk) {
+                let _ = root_impl::magisk::reload_if_changed();
+            }
+            invalidate_process_flag_cache();
             // Drop the companions first and unconditionally: they served a framework that
             // no longer exists, and leaving it to the snapshot swap would strand them if
             // the rescan failed.
@@ -471,7 +524,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             stream.write_u8(1)?;
         }
         DaemonSocketAction::SystemServerStarted => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !peer_is_root_or_system_server(&stream) {
                 warn!("SystemServerStarted: rejecting request from untrusted peer {:?}", peer);
                 return Ok(());
             }
@@ -500,7 +553,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_update_mount_namespace(&mut stream, context)?;
         }
         DaemonSocketAction::ReadModules => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !peer_is_root_or_system_server(&stream) {
                 warn!("ReadModules: rejecting request from untrusted peer {:?}", peer);
                 stream.write_usize(0)?;
                 return Ok(());
@@ -508,7 +561,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_read_modules(&mut stream, context)?;
         }
         DaemonSocketAction::RequestCompanionSocket => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !peer_is_root_or_system_server(&stream) {
                 warn!(
                     "RequestCompanionSocket: rejecting request from untrusted peer {:?}",
                     peer
@@ -522,7 +575,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_request_zn_companion_socket(&mut stream, context)?;
         }
         DaemonSocketAction::GetModuleDir => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !peer_is_root_or_system_server(&stream) {
                 warn!("GetModuleDir: rejecting request from untrusted peer {:?}", peer);
                 stream.write_u8(0)?;
                 return Ok(());
@@ -538,7 +591,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_get_shared_memory_fd(&mut stream)?;
         }
         DaemonSocketAction::GetZnPlan => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !peer_is_root_or_system_server(&stream) {
                 warn!("GetZnPlan: rejecting request from untrusted peer {:?}", peer);
                 stream.write_string("")?;
                 stream.write_usize(0)?;
@@ -547,7 +600,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_get_zn_plan(&mut stream, context, true)?;
         }
         DaemonSocketAction::ReportZnModule => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !peer_is_root_or_system_server(&stream) {
                 warn!("ReportZnModule: rejecting request from untrusted peer {:?}", peer);
                 stream.write_u8(0)?;
                 return Ok(());
@@ -603,15 +656,34 @@ fn initialize_globals(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
     let lock_file = fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(&lock_path)
         .with_context(|| format!("Failed to open daemon lock {}", lock_path))?;
-    let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if ret != 0 {
-        bail!(
-            "Another zygiskd instance already holds {}: {}",
-            lock_path,
-            Error::last_os_error()
-        );
+    const MAX_LOCK_BUSY_RETRIES: u32 = 20;
+    let mut busy_retries = 0u32;
+    loop {
+        let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret == 0 {
+            break;
+        }
+        let err = Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(code)
+                if (code == libc::EWOULDBLOCK || code == libc::EAGAIN)
+                    && busy_retries < MAX_LOCK_BUSY_RETRIES =>
+            {
+                busy_retries += 1;
+                thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                bail!(
+                    "Another zygiskd instance already holds {}: {}",
+                    lock_path,
+                    err
+                );
+            }
+        }
     }
     let _ = DAEMON_LOCK.set(lock_file);
 
@@ -872,7 +944,7 @@ fn staged_zn_lib_filename(so_path: &Path) -> String {
 
 fn collect_active_zn_lib_filenames(modules_dir: &Path) -> std::collections::HashSet<String> {
     let mut active = std::collections::HashSet::new();
-    for (_name, mod_dir) in crate::zn_config::iter_active_module_dirs(modules_dir) {
+    for (mod_name, mod_dir) in crate::zn_config::iter_active_module_dirs(modules_dir) {
         let zn_file = mod_dir.join("zn_modules.txt");
         let Ok(content) = fs::read_to_string(&zn_file) else {
             continue;
@@ -881,19 +953,13 @@ fn collect_active_zn_lib_filenames(modules_dir: &Path) -> std::collections::Hash
             continue;
         };
         for raw_line in content.lines() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let line = line.split('#').next().unwrap_or("");
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.len() < 2 {
-                continue;
-            }
-            let Some(&lib_subpath) = tokens.last() else {
+            let Some(parsed) = crate::zn_config::parse_zn_line(raw_line, Some(&mod_name)) else {
                 continue;
             };
-            let candidate = if lib_subpath.starts_with('/') {
-                PathBuf::from(lib_subpath)
+            let candidate = if parsed.lib_subpath.starts_with('/') {
+                PathBuf::from(&parsed.lib_subpath)
             } else {
-                mod_dir.join(lib_subpath)
+                mod_dir.join(&parsed.lib_subpath)
             };
             let Ok(canonical_lib) = fs::canonicalize(&candidate) else {
                 continue;
@@ -1204,15 +1270,15 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
         return Ok(());
     }
 
-    let is_manager = root_impl::uid_is_manager(uid);
-    let granted_root = !is_manager && root_impl::uid_granted_root(uid);
+    let cache_epoch = CACHE_INVALIDATION_EPOCH.load(Ordering::Acquire);
+    let (is_manager, raw_granted_root, raw_root_should_umount) = root_impl::query_uid_policy(uid);
+    let granted_root = !is_manager && raw_granted_root;
     let exclude_unmount = if is_manager {
         None
     } else {
         u32::try_from(uid).ok().and_then(exclude::lookup)
     };
-    let root_should_umount =
-        !is_manager && exclude_unmount.is_none() && root_impl::uid_should_umount(uid);
+    let root_should_umount = !is_manager && exclude_unmount.is_none() && raw_root_should_umount;
     let flags = compute_process_flags(
         is_manager,
         granted_root,
@@ -1228,7 +1294,7 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
     stream.write_u32(flags.bits())?;
     let ksu_shell_bypass = matches!(root_impl::get(), root_impl::RootImpl::KernelSU) && uid == 2000;
     if is_shm_cacheable_uid(uid) && !ksu_shell_bypass && root_impl::is_cacheable() {
-        cache_process_flags(uid as u32, flags.bits());
+        cache_process_flags(uid as u32, flags.bits(), cache_epoch);
     }
     Ok(())
 }
@@ -1251,7 +1317,10 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
         return Ok(());
     }
 
-    if is_child_zygote && cred.pid > 0 && mount::process_has_conflicting_fd(cred.pid) {
+    if is_child_zygote
+        && cred.pid > 0
+        && context.mount_manager.process_has_conflicting_fd(cred.pid)
+    {
         warn!(
             "UpdateMountNamespace: skipping Clean namespace for child zygote pid {} due to conflicting open FD",
             cred.pid
@@ -1260,8 +1329,48 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
         return Ok(());
     }
 
-    if let Some(fd) = context.mount_manager.get_clean_namespace_fd() {
-        // Namespace is already cached, send the FD to the client while keeping Arc<OwnedFd> alive.
+    let mut ns_fd = context.mount_manager.get_clean_namespace_fd();
+    if ns_fd.is_none() {
+        // On-demand self-heal after daemon respawn / hotinstall / ZygoteRestart race.
+        // Always seed from a validated init-owned Zygote (never `cred.pid` itself) so
+        // `/proc/<app_pid>/mountinfo` is never touched.
+        let ppid = crate::monitor::proc_utils::get_ppid(cred.pid);
+        let seed_pid = if ppid > 1
+            && crate::monitor::proc_utils::get_ppid(ppid) == 1
+            && crate::monitor::proc_utils::is_zygote_cmdline(ppid)
+        {
+            Some(ppid)
+        } else {
+            crate::monitor::proc_utils::find_zygotes()
+                .into_iter()
+                .find(|&zpid| zpid != cred.pid)
+        }
+        .filter(|&zpid| zpid != cred.pid);
+
+        if let Some(seed_pid) = seed_pid {
+            warn!(
+                "Clean namespace not cached yet; self-healing from zygote pid {} for requester pid {}",
+                seed_pid, cred.pid
+            );
+            let _ = stream.set_read_timeout(Some(CACHE_MOUNT_NS_IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(CACHE_MOUNT_NS_IO_TIMEOUT));
+            root_impl::take_over_umount();
+            match context.mount_manager.ensure_clean_namespace(seed_pid, false) {
+                Ok(_) => {
+                    ns_fd = context.mount_manager.get_clean_namespace_fd();
+                }
+                Err(e) => {
+                    warn!(
+                        "On-demand clean namespace self-heal from zygote pid {} failed: {:#}",
+                        seed_pid, e
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(fd) = ns_fd {
+        // Namespace is cached, send the FD to the client while keeping Arc<OwnedFd> alive.
         // SUCCESS: Send Status '1', then the FD.
         stream.write_u8(1)?;
         utils::send_fd(stream.as_raw_fd(), fd.as_raw_fd())?;
@@ -1515,6 +1624,10 @@ fn is_allowed_zn_companion(canonical_lib: &Path) -> bool {
     )
 }
 
+fn collect_allowed_zn_companions() -> std::collections::HashSet<PathBuf> {
+    crate::zn_config::collect_allowed_zn_companions_in(Path::new(constants::PATH_MODULES_DIR))
+}
+
 fn is_unix_stream_socket(fd: RawFd) -> bool {
     let mut sock_type: libc::c_int = 0;
     let mut sock_type_len = size_of::<libc::c_int>() as libc::socklen_t;
@@ -1727,9 +1840,10 @@ fn handle_register_zn_companion_broker(
 
     let broker_id = context.next_zn_broker_id.fetch_add(1, Ordering::Relaxed);
     let broker_key = (canonical_lib.clone(), broker_id);
+    let allowed_zn = collect_allowed_zn_companions();
     {
         let mut brokers = context.zn_brokers.lock().unwrap();
-        brokers.retain(|(path, _), _| is_allowed_zn_companion(path));
+        brokers.retain(|(path, _), _| allowed_zn.contains(path));
         if brokers.len() >= MAX_ZN_BROKERS {
             warn!(
                 "RegisterZnCompanionBroker: broker cap ({}) reached; rejecting `{}`",
@@ -1879,7 +1993,16 @@ fn run_zn_companion_broker(
                         canonical_lib.display(),
                         e
                     );
-                    if e.raw_os_error() == Some(libc::EBADF) {
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(
+                            libc::EBADF
+                                | libc::ECONNRESET
+                                | libc::ENOTCONN
+                                | libc::ESHUTDOWN
+                        )
+                    ) || (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0
+                    {
                         break;
                     }
                 }
@@ -2242,9 +2365,9 @@ fn handle_report_zn_module(stream: &mut UnixStream, context: &AppContext) -> Res
             let mut states = context.zn_states.lock().unwrap();
             let entry = states.entry(lib_path.clone()).or_insert((0, 0));
             if injected {
-                entry.0 += 1;
+                entry.0 = entry.0.saturating_add(1);
             } else {
-                entry.1 += 1;
+                entry.1 = entry.1.saturating_add(1);
             }
             info!(
                 "ZN: module `{}` {} (injected={}, failed={})",
@@ -2379,25 +2502,32 @@ fn initialize_shared_memory() -> Result<()> {
     Ok(())
 }
 
+fn invalidate_process_flag_cache_in(shm: &SharedShm, epoch: &AtomicU64) {
+    let _guard = shm.write_lock.lock().unwrap();
+    epoch.fetch_add(1, Ordering::AcqRel);
+    let layout = shm.layout();
+    let base_version = layout.version.load(Ordering::Relaxed);
+    layout
+        .version
+        .store(base_version.wrapping_add(1), Ordering::Relaxed);
+    fence(Ordering::Release);
+
+    for entry in layout.entries.iter() {
+        entry.uid.store(u32::MAX, Ordering::Relaxed);
+        entry.flags.store(0, Ordering::Relaxed);
+    }
+
+    layout
+        .version
+        .store(base_version.wrapping_add(2), Ordering::Release);
+}
+
 /// Drops every cached entry so the next `GetProcessFlags` of each uid reaches the daemon.
 fn invalidate_process_flag_cache() {
     if let Some(shm) = SHARED_MEMORY.get() {
-        let _guard = shm.write_lock.lock().unwrap();
-        let layout = shm.layout();
-        let base_version = layout.version.load(Ordering::Relaxed);
-        layout
-            .version
-            .store(base_version.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-
-        for entry in layout.entries.iter() {
-            entry.uid.store(u32::MAX, Ordering::Relaxed);
-            entry.flags.store(0, Ordering::Relaxed);
-        }
-
-        layout
-            .version
-            .store(base_version.wrapping_add(2), Ordering::Release);
+        invalidate_process_flag_cache_in(shm, &CACHE_INVALIDATION_EPOCH);
+    } else {
+        CACHE_INVALIDATION_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -2594,6 +2724,7 @@ fn spawn_config_watcher(work_dir: String) {
                     let mut changed = exclude::reload_if_changed();
                     if is_magisk {
                         changed |= root_impl::magisk::reload_if_changed();
+                        changed |= root_impl::magisk::prune_expired();
                     }
                     if is_apatch {
                         changed |= root_impl::apatch::reload_if_changed();
@@ -2659,12 +2790,17 @@ fn spawn_config_watcher(work_dir: String) {
                 let magisk_armed = !is_magisk || (magisk_db_wd.is_some() && pkg_wd.is_some());
                 let apatch_armed = !is_apatch || apatch_wd.is_some();
                 let all_armed = exclude_armed && magisk_armed && apatch_armed;
-                exclude::set_watcher_active(exclude_armed);
-                if is_magisk {
-                    root_impl::magisk::set_watcher_active(magisk_armed);
+                // Disarm immediately when any watch is missing so lookups fall back to mtime
+                // checks; arm (`true`) only AFTER `force_reload()` below so concurrent lookups
+                // never see stale tables with `watcher_active == true`.
+                if !exclude_armed {
+                    exclude::set_watcher_active(false);
                 }
-                if is_apatch {
-                    root_impl::apatch::set_watcher_active(apatch_armed);
+                if is_magisk && !magisk_armed {
+                    root_impl::magisk::set_watcher_active(false);
+                }
+                if is_apatch && !apatch_armed {
+                    root_impl::apatch::set_watcher_active(false);
                 }
                 if is_ksu {
                     root_impl::kernelsu::set_watcher_active(ksu_event_fd.is_some());
@@ -2699,6 +2835,13 @@ fn spawn_config_watcher(work_dir: String) {
                         invalidate_process_flag_cache();
                         debug!("config/packages/root policy changed while watch unarmed, cache flushed");
                     }
+                }
+                exclude::set_watcher_active(exclude_armed);
+                if is_magisk {
+                    root_impl::magisk::set_watcher_active(magisk_armed);
+                }
+                if is_apatch {
+                    root_impl::apatch::set_watcher_active(apatch_armed);
                 }
                 initial_pass = false;
 
@@ -2834,45 +2977,59 @@ fn spawn_config_watcher(work_dir: String) {
     }
 }
 
-fn cache_process_flags(uid: u32, flags: u32) {
+fn cache_process_flags_in(
+    shm: &SharedShm,
+    epoch: &AtomicU64,
+    uid: u32,
+    flags: u32,
+    expected_epoch: u64,
+) -> bool {
+    let _guard = shm.write_lock.lock().unwrap();
+    if epoch.load(Ordering::Acquire) != expected_epoch {
+        return false;
+    }
+    let layout = shm.layout();
+    let base_version = layout.version.load(Ordering::Relaxed);
+    layout
+        .version
+        .store(base_version.wrapping_add(1), Ordering::Relaxed);
+    // Publish the odd version before any entry update becomes visible.
+    fence(Ordering::Release);
+
+    let mask = constants::SHM_HASH_MAP_SIZE - 1;
+    let mut index = (uid as usize) & mask;
+    let start_index = index;
+    let mut inserted = false;
+
+    loop {
+        let entry = &layout.entries[index];
+        let current_uid = entry.uid.load(Ordering::Relaxed);
+        if current_uid == u32::MAX || current_uid == uid {
+            entry.uid.store(uid, Ordering::Relaxed);
+            entry.flags.store(flags, Ordering::Relaxed);
+            inserted = true;
+            break;
+        }
+
+        index = (index + 1) & mask;
+        if index == start_index {
+            break;
+        }
+    }
+
+    if !inserted {
+        warn!("Shared memory cache is full; could not cache uid {}", uid);
+    }
+
+    layout
+        .version
+        .store(base_version.wrapping_add(2), Ordering::Release);
+    inserted
+}
+
+fn cache_process_flags(uid: u32, flags: u32, expected_epoch: u64) {
     if let Some(shm) = SHARED_MEMORY.get() {
-        let _guard = shm.write_lock.lock().unwrap();
-        let layout = shm.layout();
-        let base_version = layout.version.load(Ordering::Relaxed);
-        layout
-            .version
-            .store(base_version.wrapping_add(1), Ordering::Relaxed);
-        // Publish the odd version before any entry update becomes visible.
-        fence(Ordering::Release);
-
-        let mask = constants::SHM_HASH_MAP_SIZE - 1;
-        let mut index = (uid as usize) & mask;
-        let start_index = index;
-        let mut inserted = false;
-
-        loop {
-            let entry = &layout.entries[index];
-            let current_uid = entry.uid.load(Ordering::Relaxed);
-            if current_uid == u32::MAX || current_uid == uid {
-                entry.uid.store(uid, Ordering::Relaxed);
-                entry.flags.store(flags, Ordering::Relaxed);
-                inserted = true;
-                break;
-            }
-
-            index = (index + 1) & mask;
-            if index == start_index {
-                break;
-            }
-        }
-
-        if !inserted {
-            warn!("Shared memory cache is full; could not cache uid {}", uid);
-        }
-
-        layout
-            .version
-            .store(base_version.wrapping_add(2), Ordering::Release);
+        let _ = cache_process_flags_in(shm, &CACHE_INVALIDATION_EPOCH, uid, flags, expected_epoch);
     }
 }
 
@@ -3417,6 +3574,46 @@ mod memfd_fallback_tests {
             manager,
             ProcessFlags::PROCESS_IS_MANAGER | ProcessFlags::PROCESS_ROOT_IS_MAGISK
         );
+    }
+
+    #[test]
+    fn cache_invalidation_epoch_blocks_stale_shm_writes() {
+        let base = std::env::temp_dir().join(format!(
+            "nyazygisk_shm_epoch_test_{}",
+            std::process::id()
+        ));
+        let tmp_dir = base.join("work");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let shm = create_shared_memory_in(Some(&tmp_dir), false)
+            .expect("unlinked fallback shared memory should succeed");
+        let epoch = AtomicU64::new(0);
+        let uid = 10150u32;
+        let idx = (uid as usize) & (constants::SHM_HASH_MAP_SIZE - 1);
+
+        // Worker samples epoch before policy query and caches when epoch still matches.
+        let sampled_before = epoch.load(Ordering::Acquire);
+        assert!(cache_process_flags_in(&shm, &epoch, uid, 0x11, sampled_before));
+        assert_eq!(shm.layout().entries[idx].uid.load(Ordering::Relaxed), uid);
+        assert_eq!(shm.layout().entries[idx].flags.load(Ordering::Relaxed), 0x11);
+
+        // Another worker sampled `sampled_before` before an invalidation raced in.
+        invalidate_process_flag_cache_in(&shm, &epoch);
+        assert_eq!(shm.layout().entries[idx].uid.load(Ordering::Relaxed), u32::MAX);
+        assert_eq!(epoch.load(Ordering::Acquire), sampled_before + 1);
+
+        // Stale write using pre-invalidation epoch must be rejected without touching SHM.
+        assert!(!cache_process_flags_in(&shm, &epoch, uid, 0x11, sampled_before));
+        assert_eq!(shm.layout().entries[idx].uid.load(Ordering::Relaxed), u32::MAX);
+
+        // Fresh write using current epoch succeeds.
+        let sampled_after = epoch.load(Ordering::Acquire);
+        assert!(cache_process_flags_in(&shm, &epoch, uid, 0x22, sampled_after));
+        assert_eq!(shm.layout().entries[idx].uid.load(Ordering::Relaxed), uid);
+        assert_eq!(shm.layout().entries[idx].flags.load(Ordering::Relaxed), 0x22);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

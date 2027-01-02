@@ -39,6 +39,9 @@ pub fn entry(lib_path: &str, fd: i32) {
 }
 
 fn run_zn_companion(lib_path: &str, fd: i32) -> Result<()> {
+    if fd < 0 {
+        bail!("Invalid ZN companion socket fd: {}", fd);
+    }
     set_fd_cloexec(fd);
     let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
 

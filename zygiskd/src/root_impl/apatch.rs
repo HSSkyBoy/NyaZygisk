@@ -210,6 +210,7 @@ pub(crate) fn force_reload() -> bool {
 }
 
 /// Checks if a UID is configured to have root access in APatch.
+#[allow(dead_code)]
 pub fn uid_granted_root(uid: i32) -> bool {
     with_state(|state| {
         if !state.loaded || !WATCHER_ACTIVE.load(Ordering::Acquire) {
@@ -220,6 +221,7 @@ pub fn uid_granted_root(uid: i32) -> bool {
 }
 
 /// Checks if a UID is on the denylist in APatch.
+#[allow(dead_code)]
 pub fn uid_should_umount(uid: i32) -> bool {
     with_state(|state| {
         if !state.loaded || !WATCHER_ACTIVE.load(Ordering::Acquire) {
@@ -229,13 +231,31 @@ pub fn uid_should_umount(uid: i32) -> bool {
     })
 }
 
+/// Queries `(is_manager, granted_root, should_umount)` atomically under one `STATE` lock.
+pub fn query_uid_policy(uid: i32) -> (bool, bool, bool) {
+    let is_manager = uid_is_manager(uid);
+    let (granted_root, should_umount) = with_state(|state| {
+        if !state.loaded || !WATCHER_ACTIVE.load(Ordering::Acquire) {
+            let _ = reload_locked(state, false);
+        }
+        (
+            state.config.granted_uids.contains(&uid),
+            state.config.excluded_uids.contains(&uid),
+        )
+    });
+    (is_manager, granted_root, should_umount)
+}
+
 /// Checks if a UID belongs to the APatch manager app (multi-user app_id match).
 pub fn uid_is_manager(uid: i32) -> bool {
     let Ok(target_uid) = u32::try_from(uid) else {
         return false;
     };
-    if let Ok(s) = rustix::fs::stat("/data/user_de/0/me.bmax.apatch") {
-        return (s.st_uid % PER_USER_RANGE) == (target_uid % PER_USER_RANGE);
+    let target_app_id = target_uid % PER_USER_RANGE;
+    for path in ["/data/user_de/0/me.bmax.apatch", "/data/data/me.bmax.apatch"] {
+        if let Ok(s) = rustix::fs::stat(path) {
+            return (s.st_uid % PER_USER_RANGE) == target_app_id;
+        }
     }
     false
 }

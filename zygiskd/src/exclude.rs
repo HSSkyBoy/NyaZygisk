@@ -22,6 +22,7 @@ use log::{debug, warn};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -35,7 +36,7 @@ const PER_USER_RANGE: u32 = 100_000;
 const AID_APP_START: u32 = 10_000;
 const AID_APP_END: u32 = 19_999;
 
-type FileStamp = (Option<SystemTime>, u64);
+type FileStamp = (u64, u64, Option<SystemTime>, u64);
 
 struct State {
     config_path: String,
@@ -71,7 +72,7 @@ static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn file_stamp(path: &str) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
+    Some((meta.dev(), meta.ino(), meta.modified().ok(), meta.len()))
 }
 
 fn parse_config(text: &str) -> (HashSet<String>, bool) {
@@ -174,12 +175,8 @@ fn reload_unconditional(state: &mut State) -> bool {
     state.app_ids = app_ids;
     state.packages = packages;
     state.unmount = unmount;
-    if config_read_ok {
-        state.config_stamp = config_stamp;
-    }
-    if list_read_ok {
-        state.list_stamp = list_stamp;
-    }
+    state.config_stamp = if config_read_ok { config_stamp } else { None };
+    state.list_stamp = if list_read_ok { list_stamp } else { None };
     state.loaded = true;
     debug!(
         "exclude: {} package(s), {} app id(s), unmount={} (changed={})",
@@ -347,6 +344,65 @@ android.system 1000 0 /data/system platform:privapp none
         assert!(state.packages.is_empty());
         assert!(state.app_ids.is_empty());
         assert!(state.unmount);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamp_detects_same_length_atomic_rename_and_retries_after_transient_list_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyazygisk_exclude_atomic_rename_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = dir.join("config.prop");
+        let cfg_tmp = dir.join("config.prop.tmp");
+        let list = dir.join("packages.list");
+        let unreadable_dir = dir.join("unreadable_list_dir");
+        fs::create_dir_all(&unreadable_dir).unwrap();
+
+        fs::write(&cfg, "exclude_apps=com.foo.a\nexclude_unmount=0\n").unwrap();
+        fs::write(
+            &list,
+            "com.foo.a 10123 0 /data/user/0/com.foo.a default none\n\
+             com.foo.b 10124 0 /data/user/0/com.foo.b default none\n",
+        )
+        .unwrap();
+
+        let mut state = State {
+            config_path: cfg.to_string_lossy().into_owned(),
+            packages_list_path: list.to_string_lossy().into_owned(),
+            ..State::default()
+        };
+
+        assert!(reload_unconditional(&mut state));
+        assert_eq!(state.app_ids, HashSet::from([10123]));
+        assert!(!state.unmount);
+
+        // Same-length atomic rename (toggling exclude_unmount=0 -> 1) changes inode
+        // even if mtime falls in the same filesystem tick.
+        fs::write(&cfg_tmp, "exclude_apps=com.foo.a\nexclude_unmount=1\n").unwrap();
+        fs::rename(&cfg_tmp, &cfg).unwrap();
+        assert!(reload_if_stamp_changed(&mut state));
+        assert!(state.unmount);
+
+        // Update config.prop to add com.foo.b while packages.list hits a transient error:
+        // config_stamp updates, list_stamp is cleared so fallback polling retries once
+        // packages.list becomes readable again (even with its unchanged original stamp).
+        fs::write(&cfg, "exclude_apps=com.foo.a,com.foo.b\nexclude_unmount=1\n").unwrap();
+        state.packages_list_path = unreadable_dir.to_string_lossy().into_owned();
+        assert!(!reload_if_stamp_changed(&mut state));
+        assert!(state.config_stamp.is_some());
+        assert!(state.list_stamp.is_none());
+        assert_eq!(state.app_ids, HashSet::from([10123]));
+
+        // packages.list recovers with its original untouched file stamp.
+        state.packages_list_path = list.to_string_lossy().into_owned();
+        assert!(reload_if_stamp_changed(&mut state));
+        assert_eq!(state.app_ids, HashSet::from([10123, 10124]));
+        assert!(state.list_stamp.is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

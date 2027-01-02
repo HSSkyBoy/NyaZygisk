@@ -126,6 +126,7 @@ pub fn ksu_policy_cache_active() -> bool {
 }
 
 /// Checks if a given UID has been granted root privileges by the active root manager.
+#[allow(dead_code)]
 pub fn uid_granted_root(uid: i32) -> bool {
     match get() {
         RootImpl::APatch => apatch::uid_granted_root(uid),
@@ -136,6 +137,7 @@ pub fn uid_granted_root(uid: i32) -> bool {
 }
 
 /// Checks if mounts should be hidden (unmounted) for a given UID.
+#[allow(dead_code)]
 pub fn uid_should_umount(uid: i32) -> bool {
     match get() {
         RootImpl::APatch => apatch::uid_should_umount(uid),
@@ -148,7 +150,7 @@ pub fn uid_should_umount(uid: i32) -> bool {
 /// Takes ownership of per-app module unmounting from the active root solution.
 ///
 /// NyaZygisk prepares and selects clean mount namespaces itself.
-/// Root solutionsthat also unmount in parallel must therefore be disabled
+/// Root solutions that also unmount in parallel must therefore be disabled
 /// to preserve the exclusions applied by NyaZygisk's mount policy.
 pub fn take_over_umount() {
     if matches!(get(), RootImpl::KernelSU) {
@@ -157,11 +159,22 @@ pub fn take_over_umount() {
 }
 
 /// Checks if a given UID belongs to the active root manager application.
+#[allow(dead_code)]
 pub fn uid_is_manager(uid: i32) -> bool {
     match get() {
         RootImpl::APatch => apatch::uid_is_manager(uid),
         RootImpl::KernelSU => kernelsu::uid_is_manager(uid),
         RootImpl::Magisk => magisk::uid_is_manager(uid),
         _ => false,
+    }
+}
+
+/// Queries `(is_manager, granted_root, should_umount)` atomically from the active root backend.
+pub fn query_uid_policy(uid: i32) -> (bool, bool, bool) {
+    match get() {
+        RootImpl::APatch => apatch::query_uid_policy(uid),
+        RootImpl::KernelSU => kernelsu::query_uid_policy(uid),
+        RootImpl::Magisk => magisk::query_uid_policy(uid),
+        _ => (false, false, false),
     }
 }

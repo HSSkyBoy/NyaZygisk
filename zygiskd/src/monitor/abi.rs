@@ -22,10 +22,26 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const CRASH_LOOP_RETRY_COUNT: u32 = 5;
+const CRASH_LOOP_RETRY_COUNT: u32 = 4;
 const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(60);
+const SYSTEM_SERVER_STABLE_DWELL: Duration = Duration::from_secs(30);
 const ATTACH_TIMEOUT_MS: u64 = 5000;
 const ATTACH_STEP_MS: u64 = 20;
+const REFRESH_RETRY_SLEEP_MS: u64 = 1000;
+const REFRESH_RETRY_STEP_MS: u64 = 100;
+const LIVE_REARM_IDLE_WAIT_MS: u64 = 1500;
+const LIVE_REARM_IDLE_STEP_MS: u64 = 20;
+const LIVE_REARM_RECOVER_MAX_RETRIES: u8 = 3;
+const LIVE_REARM_RECOVER_RETRY_MS: u64 = 100;
+const DAEMON_EXIT_WAIT_MS: u64 = 200;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PollStepOutcome {
+    /// If the poll step reaped the `attach_running` child passed as `waiting_child`, its raw status.
+    pub waited_child_status: Option<i32>,
+    /// Set when a termination signal arrived and non-critical waits should abort promptly.
+    pub abort_wait: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachResult {
@@ -44,6 +60,7 @@ pub struct ZygoteAbiManager {
     status: AbiStatus,
     crash_count: u32,
     last_start_time: Option<Instant>,
+    system_server_started_at: Option<Instant>,
     zygote_pids: BTreeSet<i32>,
     pending_injections: BTreeMap<i32, i32>,
 }
@@ -82,6 +99,7 @@ impl ZygoteAbiManager {
             status: AbiStatus::new(),
             crash_count: 0,
             last_start_time: None,
+            system_server_started_at: None,
             zygote_pids: BTreeSet::new(),
             pending_injections: BTreeMap::new(),
         }
@@ -105,9 +123,65 @@ impl ZygoteAbiManager {
         }
     }
 
+    /// Records that `system_server` entered specialization without immediately clearing the
+    /// crash-loop counter; `check_system_server_stability()` clears `crash_count` only after
+    /// `SYSTEM_SERVER_STABLE_DWELL` (30s) while Zygote remains alive.
     pub fn notify_system_server_started(&mut self) {
-        self.crash_count = 0;
-        self.last_start_time = None;
+        self.notify_system_server_started_at(Instant::now());
+    }
+
+    fn notify_system_server_started_at(&mut self, now: Instant) {
+        self.system_server_started_at = Some(now);
+    }
+
+    /// Clears the crash-loop counter once `system_server` has survived `SYSTEM_SERVER_STABLE_DWELL`
+    /// while Zygote remains alive. Returns `true` if the counter was cleared.
+    pub fn check_system_server_stability(&mut self, now: Instant) -> bool {
+        let tracked_pids: Vec<i32> = self.zygote_pids.iter().copied().collect();
+        let program_path = self.program_path;
+        self.check_system_server_stability_with(now, || {
+            if !tracked_pids.is_empty() {
+                tracked_pids.iter().any(|&pid| {
+                    // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+                    let rc = unsafe { libc::kill(pid, 0) };
+                    rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                })
+            } else {
+                find_processes_by_exe(program_path)
+                    .into_iter()
+                    .any(|pid| get_ppid(pid) == 1 && is_zygote_cmdline(pid))
+            }
+        })
+    }
+
+    fn check_system_server_stability_with<F>(&mut self, now: Instant, is_zygote_alive: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let Some(started_at) = self.system_server_started_at else {
+            return false;
+        };
+        if !self.status.zygote_injected {
+            self.system_server_started_at = None;
+            return false;
+        }
+        if now.saturating_duration_since(started_at) < SYSTEM_SERVER_STABLE_DWELL {
+            return false;
+        }
+        self.system_server_started_at = None;
+        if is_zygote_alive() {
+            if self.crash_count > 0 || self.last_start_time.is_some() {
+                log::info!(
+                    "system_server survived {}s stability dwell; clearing crash-loop counter (was {})",
+                    SYSTEM_SERVER_STABLE_DWELL.as_secs(),
+                    self.crash_count
+                );
+            }
+            self.crash_count = 0;
+            self.last_start_time = None;
+            return true;
+        }
+        false
     }
 
     pub fn set_daemon_info(&mut self, info: &str) {
@@ -119,6 +193,7 @@ impl ZygoteAbiManager {
         self.status.daemon_error_info = error.trim_end_matches('\0').to_string();
         self.zygote_pids.clear();
         self.pending_injections.clear();
+        self.system_server_started_at = None;
     }
 
     pub fn begin_injection(&mut self, pid: i32) {
@@ -163,6 +238,7 @@ impl ZygoteAbiManager {
             );
             if self.zygote_pids.is_empty() {
                 self.status.zygote_injected = false;
+                self.system_server_started_at = None;
             }
         }
     }
@@ -172,6 +248,7 @@ impl ZygoteAbiManager {
         let confirmed = self.zygote_pids.remove(&pid);
         if (pending || confirmed) && self.zygote_pids.is_empty() {
             self.status.zygote_injected = false;
+            self.system_server_started_at = None;
         }
         pending || confirmed
     }
@@ -208,7 +285,11 @@ impl ZygoteAbiManager {
     }
 
     fn is_in_crash_loop(&mut self) -> bool {
-        let now = Instant::now();
+        self.is_in_crash_loop_at(Instant::now())
+    }
+
+    fn is_in_crash_loop_at(&mut self, now: Instant) -> bool {
+        self.system_server_started_at = None;
         if let Some(prev) = self.last_start_time
             && now.saturating_duration_since(prev) < CRASH_LOOP_WINDOW
         {
@@ -240,11 +321,13 @@ impl ZygoteAbiManager {
                 self.status.daemon_running = false;
                 self.zygote_pids.clear();
                 self.pending_injections.clear();
+                self.system_server_started_at = None;
             }
         }
         if self.status.daemon_pid == -1 {
             self.zygote_pids.clear();
             self.pending_injections.clear();
+            self.system_server_started_at = None;
             match spawn_daemon_process(&self.daemon_path, &self.work_dir) {
                 Ok(pid) => {
                     self.status.supported = true;
@@ -259,6 +342,59 @@ impl ZygoteAbiManager {
             }
         }
         (self.status.daemon_running, started)
+    }
+
+    /// Explicitly terminates the managed `zygiskd` daemon and reaps it within a bounded window so
+    /// its lock file (`daemon64.lock`/`daemon32.lock`) is released before `monitor` exits.
+    pub fn terminate_daemon_on_exit(&mut self) {
+        let pid = self.status.daemon_pid;
+        if pid <= 1 {
+            self.status.daemon_pid = -1;
+            self.status.daemon_running = false;
+            return;
+        }
+        log::info!(
+            "terminating daemon{} (pid {}) on monitor exit",
+            self.abi_name,
+            pid
+        );
+        // SAFETY: `pid` is our direct child daemon process (`pid > 1`).
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_millis(DAEMON_EXIT_WAIT_MS);
+        let mut raw_status: libc::c_int = 0;
+        loop {
+            // SAFETY: Non-blocking reap of our direct child daemon process.
+            let done = unsafe {
+                libc::waitpid(pid, &raw mut raw_status, libc::WNOHANG | libc::__WALL)
+            };
+            if done == pid {
+                break;
+            }
+            if done == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                log::warn!(
+                    "daemon{} (pid {}) did not exit within {}ms after SIGKILL",
+                    self.abi_name,
+                    pid,
+                    DAEMON_EXIT_WAIT_MS
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.status.daemon_pid = -1;
+        self.status.daemon_running = false;
+        self.zygote_pids.clear();
+        self.pending_injections.clear();
+        self.system_server_started_at = None;
     }
 
     /// Prepares for Zygote `--spawn` injection, returning `Err(stop_reason)` on crash loop or daemon failure.
@@ -294,6 +430,7 @@ impl ZygoteAbiManager {
             self.status.daemon_pid = -1;
             self.zygote_pids.clear();
             self.pending_injections.clear();
+            self.system_server_started_at = None;
             if self.status.daemon_error_info.is_empty() {
                 self.status.daemon_error_info = status_str;
             }
@@ -302,14 +439,29 @@ impl ZygoteAbiManager {
         false
     }
 
-    fn refresh_daemon_modules(&self) -> bool {
+    fn refresh_daemon_modules(
+        &mut self,
+        on_poll_step: &mut dyn FnMut(&mut Self, Option<i32>) -> PollStepOutcome,
+    ) -> bool {
+        let cp_sock_name = self.cp_sock_name.clone();
         let mut last_err = None;
         for attempt in 0..5u8 {
             if attempt > 0 {
                 log::warn!("retrying to connect to zygiskd for RefreshModules, sleep 1s");
-                thread::sleep(Duration::from_secs(1));
+                let mut slept_ms = 0u64;
+                while slept_ms < REFRESH_RETRY_SLEEP_MS {
+                    if on_poll_step(self, None).abort_wait {
+                        return false;
+                    }
+                    let step = REFRESH_RETRY_STEP_MS.min(REFRESH_RETRY_SLEEP_MS - slept_ms);
+                    thread::sleep(Duration::from_millis(step));
+                    slept_ms = slept_ms.saturating_add(step);
+                }
             }
-            match crate::utils::connect_abstract_stream(&self.cp_sock_name) {
+            if on_poll_step(self, None).abort_wait {
+                return false;
+            }
+            match crate::utils::connect_abstract_stream(&cp_sock_name) {
                 Ok(mut stream) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
@@ -333,16 +485,67 @@ impl ZygoteAbiManager {
         false
     }
 
+    fn wait_for_zygote_idle(
+        &mut self,
+        pid: i32,
+        deadline: Instant,
+        on_poll_step: &mut dyn FnMut(&mut Self, Option<i32>) -> PollStepOutcome,
+    ) -> bool {
+        loop {
+            if is_zygote_idle(pid) {
+                return true;
+            }
+            if get_tracer_pid(pid) != 0 {
+                return false;
+            }
+            if on_poll_step(self, None).abort_wait {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(Duration::from_millis(LIVE_REARM_IDLE_STEP_MS)));
+        }
+    }
+
+    fn sleep_with_poll(
+        &mut self,
+        total: Duration,
+        step: Duration,
+        on_poll_step: &mut dyn FnMut(&mut Self, Option<i32>) -> PollStepOutcome,
+    ) -> bool {
+        let deadline = Instant::now() + total;
+        loop {
+            if on_poll_step(self, None).abort_wait {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(step));
+        }
+    }
+
     fn attach_running(
-        &self,
+        &mut self,
         pid: i32,
         mode_flag: &str,
         what: &str,
         aux_injectors: &mut BTreeSet<i32>,
-        on_poll_step: &mut dyn FnMut(),
+        on_poll_step: &mut dyn FnMut(&mut Self, Option<i32>) -> PollStepOutcome,
     ) -> AttachResult {
         log::info!("rearm: attaching to running {} (pid {})", what, pid);
-        let child_pid = match spawn_tracer_process(&self.tracer_path, pid, Some(mode_flag), false) {
+        let child_pid = match spawn_tracer_process(
+            &self.tracer_path,
+            &self.work_dir,
+            pid,
+            Some(mode_flag),
+            false,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 log::error!("spawn injector for {} (pid {}): {}", what, pid, e);
@@ -355,7 +558,12 @@ impl ZygoteAbiManager {
         let mut completed = false;
 
         while waited_ms < ATTACH_TIMEOUT_MS {
-            on_poll_step();
+            let step = on_poll_step(self, Some(child_pid));
+            if let Some(st) = step.waited_child_status {
+                raw_status = st;
+                completed = true;
+                break;
+            }
             // SAFETY: Polling our own direct child `child_pid` non-blockingly.
             let done = unsafe {
                 libc::waitpid(child_pid, &mut raw_status, libc::WNOHANG | libc::__WALL)
@@ -420,7 +628,7 @@ impl ZygoteAbiManager {
         &mut self,
         recovery_only: bool,
         aux_injectors: &mut BTreeSet<i32>,
-        on_poll_step: &mut dyn FnMut(),
+        on_poll_step: &mut dyn FnMut(&mut Self, Option<i32>) -> PollStepOutcome,
     ) -> RearmResult {
         let (running, daemon_started) = self.ensure_daemon_created();
         if !running {
@@ -512,19 +720,110 @@ impl ZygoteAbiManager {
                 log::info!(
                     "rearm: keeping live module snapshot; changes require a zygote restart"
                 );
-            } else if !daemon_started && !self.refresh_daemon_modules() {
+            } else if !daemon_started && !self.refresh_daemon_modules(on_poll_step) {
                 log::warn!(
                     "rearm: daemon{} could not refresh its module snapshot",
                     self.abi_name
                 );
             }
 
-            let flag = if recovery_only {
-                "--recover"
-            } else {
-                "--standalone"
-            };
+            let idle_deadline = Instant::now() + Duration::from_millis(LIVE_REARM_IDLE_WAIT_MS);
             for pid in bare_targets {
+                if !recovery_only {
+                    let became_idle = self.wait_for_zygote_idle(pid, idle_deadline, on_poll_step);
+                    if has_library_mapped(pid, "libzygisk.so") {
+                        log::info!(
+                            "rearm: zygote (pid {}) became injected while waiting for idle",
+                            pid
+                        );
+                        self.zygote_pids.insert(pid);
+                        hooked_any = true;
+                        continue;
+                    }
+                    let tracer = get_tracer_pid(pid);
+                    if tracer != 0 {
+                        log::info!(
+                            "rearm: zygote (pid {}) became traced/gone (tracer={}), skipping attach",
+                            pid,
+                            tracer
+                        );
+                        if tracer > 0 {
+                            injecting_any = true;
+                        }
+                        continue;
+                    }
+                    if !became_idle {
+                        log::info!(
+                            "rearm: zygote (pid {}) did not settle into idle poll within {}ms; deferring live attach",
+                            pid,
+                            LIVE_REARM_IDLE_WAIT_MS
+                        );
+                        deferred_any = true;
+                        continue;
+                    }
+
+                    for attempt in 0..=LIVE_REARM_RECOVER_MAX_RETRIES {
+                        if attempt > 0 {
+                            if !self.sleep_with_poll(
+                                Duration::from_millis(LIVE_REARM_RECOVER_RETRY_MS),
+                                Duration::from_millis(LIVE_REARM_IDLE_STEP_MS),
+                                on_poll_step,
+                            ) {
+                                deferred_any = true;
+                                break;
+                            }
+                            let idle_now =
+                                self.wait_for_zygote_idle(pid, idle_deadline, on_poll_step);
+                            let tracer = get_tracer_pid(pid);
+                            if tracer != 0 {
+                                if tracer > 0 {
+                                    injecting_any = true;
+                                }
+                                break;
+                            }
+                            if !idle_now {
+                                deferred_any = true;
+                                break;
+                            }
+                        }
+                        match self.attach_running(
+                            pid,
+                            "--recover",
+                            "zygote",
+                            aux_injectors,
+                            on_poll_step,
+                        ) {
+                            AttachResult::Injected => {
+                                armed_any = true;
+                                self.zygote_pids.insert(pid);
+                                break;
+                            }
+                            AttachResult::Deferred => {
+                                if attempt == LIVE_REARM_RECOVER_MAX_RETRIES {
+                                    log::info!(
+                                        "rearm: zygote (pid {}) deferred --recover after {} retries; deferring to recovery window",
+                                        pid,
+                                        LIVE_REARM_RECOVER_MAX_RETRIES
+                                    );
+                                    deferred_any = true;
+                                    break;
+                                }
+                                log::info!(
+                                    "rearm: zygote (pid {}) deferred --recover (attempt {}/{}); retrying",
+                                    pid,
+                                    attempt + 1,
+                                    LIVE_REARM_RECOVER_MAX_RETRIES + 1
+                                );
+                            }
+                            AttachResult::Failed => {
+                                any_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 let tracer = get_tracer_pid(pid);
                 if tracer != 0 {
                     log::info!(
@@ -532,14 +831,10 @@ impl ZygoteAbiManager {
                         pid,
                         tracer
                     );
-                    if recovery_only {
-                        deferred_any = true;
-                    } else if tracer > 0 {
-                        injecting_any = true;
-                    }
+                    deferred_any = true;
                     continue;
                 }
-                match self.attach_running(pid, flag, "zygote", aux_injectors, on_poll_step) {
+                match self.attach_running(pid, "--recover", "zygote", aux_injectors, on_poll_step) {
                     AttachResult::Injected => {
                         armed_any = true;
                         self.zygote_pids.insert(pid);
@@ -551,6 +846,26 @@ impl ZygoteAbiManager {
                         any_failed = true;
                     }
                 }
+            }
+        } else if !recovery_only
+            && !daemon_started
+            && !injecting_any
+            && hooked_any
+            && self
+                .status
+                .daemon_info
+                .lines()
+                .any(|l| l == "modules_count=0")
+        {
+            log::info!(
+                "rearm: zygote already hooked while daemon{} has modules_count=0; refreshing module snapshot",
+                self.abi_name
+            );
+            if !self.refresh_daemon_modules(on_poll_step) {
+                log::warn!(
+                    "rearm: daemon{} could not refresh its module snapshot",
+                    self.abi_name
+                );
             }
         }
 
@@ -594,5 +909,109 @@ impl ZygoteAbiManager {
         } else {
             RearmResult::AlreadyHooked
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn make_test_abi() -> ZygoteAbiManager {
+        ZygoteAbiManager::new(
+            Path::new("/tmp/nya_abi_mod"),
+            Path::new("/tmp/nya_abi_work"),
+            "0123456789abcdef0123456789abcdef",
+            true,
+        )
+    }
+
+    #[test]
+    fn crash_loop_breaker_trips_on_fourth_rapid_start_and_resets_after_window() {
+        let mut abi = make_test_abi();
+        let t0 = Instant::now();
+
+        assert!(!abi.is_in_crash_loop_at(t0));
+        assert!(!abi.is_in_crash_loop_at(t0 + Duration::from_secs(5)));
+        assert!(!abi.is_in_crash_loop_at(t0 + Duration::from_secs(10)));
+        // 4th rapid start within 60s trips the breaker (strictly below RescueParty).
+        assert!(abi.is_in_crash_loop_at(t0 + Duration::from_secs(15)));
+
+        // After CRASH_LOOP_WINDOW expires, the counter resets cleanly to 1.
+        assert!(!abi.is_in_crash_loop_at(t0 + Duration::from_secs(80)));
+        assert_eq!(abi.crash_count, 1);
+    }
+
+    #[test]
+    fn system_server_started_requires_30s_dwell_before_clearing_crash_count() {
+        let mut abi = make_test_abi();
+        abi.status.supported = true;
+        abi.status.daemon_running = true;
+        abi.status.daemon_pid = 42;
+        abi.status.zygote_injected = true;
+
+        let t0 = Instant::now();
+        assert!(!abi.is_in_crash_loop_at(t0));
+        assert!(!abi.is_in_crash_loop_at(t0 + Duration::from_secs(3)));
+        assert!(!abi.is_in_crash_loop_at(t0 + Duration::from_secs(6)));
+        assert_eq!(abi.crash_count, 3);
+
+        // Early SystemServerStarted (preServerSpecialize) must NOT clear crash_count.
+        abi.notify_system_server_started_at(t0 + Duration::from_secs(7));
+        assert_eq!(abi.crash_count, 3);
+        assert!(abi.last_start_time.is_some());
+
+        // Still before 30s dwell: must not clear.
+        assert!(!abi.check_system_server_stability_with(t0 + Duration::from_secs(36), || true));
+        assert_eq!(abi.crash_count, 3);
+
+        // A rapid crash before 30s dwell still trips the breaker on the 4th start.
+        assert!(abi.is_in_crash_loop_at(t0 + Duration::from_secs(12)));
+        assert!(abi.system_server_started_at.is_none());
+
+        // Once system_server survives >= 30s with a live Zygote, crash_count clears.
+        abi.status.zygote_injected = true;
+        abi.notify_system_server_started_at(t0 + Duration::from_secs(13));
+        assert!(abi.check_system_server_stability_with(t0 + Duration::from_secs(43), || true));
+        assert_eq!(abi.crash_count, 0);
+        assert!(abi.last_start_time.is_none());
+        assert!(abi.system_server_started_at.is_none());
+    }
+
+    #[test]
+    fn system_server_dwell_does_not_clear_if_zygote_died() {
+        let mut abi = make_test_abi();
+        abi.status.zygote_injected = true;
+        let t0 = Instant::now();
+        assert!(!abi.is_in_crash_loop_at(t0));
+        abi.notify_system_server_started_at(t0 + Duration::from_secs(1));
+
+        assert!(!abi.check_system_server_stability_with(t0 + Duration::from_secs(40), || false));
+        assert_eq!(abi.crash_count, 1);
+        assert!(abi.last_start_time.is_some());
+    }
+
+    #[test]
+    fn terminate_daemon_on_exit_kills_and_reaps_child_process() {
+        let mut abi = make_test_abi();
+        let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        std::mem::forget(child);
+
+        abi.status.daemon_pid = pid;
+        abi.status.daemon_running = true;
+        abi.terminate_daemon_on_exit();
+
+        assert_eq!(abi.status.daemon_pid, -1);
+        assert!(!abi.status.daemon_running);
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 }
