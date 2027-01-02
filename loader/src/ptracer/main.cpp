@@ -120,6 +120,8 @@ int handle_trace(int argc, char **argv) {
     g_traced_init_agent = (mode == TraceMode::INIT_AGENT) ? 1 : 0;
     g_traced_pid = pid;
 
+    signal(SIGPIPE, SIG_IGN);
+
     struct sigaction sa{};
     sa.sa_handler = handle_interrupt;
     sigemptyset(&sa.sa_mask);

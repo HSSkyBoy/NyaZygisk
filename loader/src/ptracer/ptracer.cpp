@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -167,15 +168,26 @@ bool fill_random_bytes(uint8_t *buf, size_t len) {
 class ScopedRemoteFd {
 public:
     ScopedRemoteFd() = default;
-    ScopedRemoteFd(int pid, user_regs_struct &regs, uintptr_t close_fn, uintptr_t ret_addr, int fd)
-        : pid_(pid), regs_(&regs), close_fn_(close_fn), ret_addr_(ret_addr), fd_(fd) {}
+    ScopedRemoteFd(int pid, const user_regs_struct &clean_regs, const uintptr_t *lowest_sp,
+                   const bool *remote_healthy, uintptr_t close_fn, uintptr_t ret_addr, int fd)
+        : pid_(pid),
+          clean_regs_(clean_regs),
+          has_regs_(true),
+          lowest_sp_(lowest_sp),
+          remote_healthy_(remote_healthy),
+          close_fn_(close_fn),
+          ret_addr_(ret_addr),
+          fd_(fd) {}
     ~ScopedRemoteFd() { reset(); }
 
     ScopedRemoteFd(const ScopedRemoteFd &) = delete;
     ScopedRemoteFd &operator=(const ScopedRemoteFd &) = delete;
     ScopedRemoteFd(ScopedRemoteFd &&o) noexcept
         : pid_(o.pid_),
-          regs_(o.regs_),
+          clean_regs_(o.clean_regs_),
+          has_regs_(o.has_regs_),
+          lowest_sp_(o.lowest_sp_),
+          remote_healthy_(o.remote_healthy_),
           close_fn_(o.close_fn_),
           ret_addr_(o.ret_addr_),
           fd_(std::exchange(o.fd_, -1)) {}
@@ -183,7 +195,10 @@ public:
         if (this != &o) {
             reset();
             pid_ = o.pid_;
-            regs_ = o.regs_;
+            clean_regs_ = o.clean_regs_;
+            has_regs_ = o.has_regs_;
+            lowest_sp_ = o.lowest_sp_;
+            remote_healthy_ = o.remote_healthy_;
             close_fn_ = o.close_fn_;
             ret_addr_ = o.ret_addr_;
             fd_ = std::exchange(o.fd_, -1);
@@ -194,16 +209,26 @@ public:
     int get() const noexcept { return fd_; }
     int release() noexcept { return std::exchange(fd_, -1); }
     void reset(int new_fd = -1) {
-        if (fd_ >= 0 && regs_ != nullptr && close_fn_ != 0) {
+        if (fd_ >= 0 && has_regs_ && close_fn_ != 0 &&
+            (remote_healthy_ == nullptr || *remote_healthy_)) {
+            user_regs_struct call_regs = clean_regs_;
+            if (lowest_sp_ != nullptr && *lowest_sp_ != 0 && *lowest_sp_ < call_regs.REG_SP) {
+                call_regs.REG_SP = *lowest_sp_;
+            }
+            align_stack(call_regs, 64);
             std::vector<long> cargs{fd_};
-            (void) remote_call(pid_, *regs_, close_fn_, ret_addr_, cargs);
+            (void) remote_call(pid_, call_regs, close_fn_, ret_addr_, cargs, nullptr,
+                               std::chrono::milliseconds{500});
         }
         fd_ = new_fd;
     }
 
 private:
     int pid_ = -1;
-    user_regs_struct *regs_ = nullptr;
+    user_regs_struct clean_regs_{};
+    bool has_regs_ = false;
+    const uintptr_t *lowest_sp_ = nullptr;
+    const bool *remote_healthy_ = nullptr;
     uintptr_t close_fn_ = 0;
     uintptr_t ret_addr_ = 0;
     int fd_ = -1;
@@ -320,10 +345,21 @@ public:
             if (!end || *end != '\0' || val <= 0) continue;
             const pid_t tid = static_cast<pid_t>(val);
             if (tid == leader_) continue;
-            if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) continue;
+            if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
+                if (errno == ESRCH) continue;
+                LOGW("ScopedThreadQuiesce: PTRACE_SEIZE failed on tid %d of pid %d: %s", tid,
+                     leader_, strerror(errno));
+                ok_ = false;
+                break;
+            }
             if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0) {
+                const int err = errno;
+                if (err == ESRCH) continue;
+                LOGW("ScopedThreadQuiesce: PTRACE_INTERRUPT failed on tid %d of pid %d: %s", tid,
+                     leader_, strerror(err));
                 ptrace(PTRACE_DETACH, tid, 0, 0);
-                continue;
+                ok_ = false;
+                break;
             }
 
             const auto thread_deadline =
@@ -410,6 +446,441 @@ private:
     bool ok_ = true;
 };
 
+struct RemoteMutationGuard {
+    RemoteMutationGuard() { set_remote_mutation_active(true); }
+    ~RemoteMutationGuard() { set_remote_mutation_active(false); }
+
+    RemoteMutationGuard(const RemoteMutationGuard &) = delete;
+    RemoteMutationGuard &operator=(const RemoteMutationGuard &) = delete;
+};
+
+// Defer async signals while executing remote calls so SIGCHLD or ART RT signals
+// do not interrupt dlopen() while holding bionic's g_dl_mutex.
+struct AsyncSigMaskGuard {
+    int pid;
+    uint64_t old_mask = 0;
+    bool active = false;
+
+    explicit AsyncSigMaskGuard(int p) : pid(p) {
+        if (ptrace(PTRACE_GETSIGMASK, pid, sizeof(old_mask), &old_mask) == 0) {
+            uint64_t new_mask = ~uint64_t{0};
+            constexpr int kSyncSigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE,
+                                         SIGTRAP, SIGABRT, SIGSYS};
+            for (int sig : kSyncSigs) {
+                if (sig > 0 && sig <= 64) {
+                    new_mask &= ~(uint64_t{1} << (sig - 1));
+                }
+            }
+            if (ptrace(PTRACE_SETSIGMASK, pid, sizeof(new_mask), &new_mask) == 0) {
+                active = true;
+            }
+        }
+    }
+
+    ~AsyncSigMaskGuard() {
+        if (active) {
+            ptrace(PTRACE_SETSIGMASK, pid, sizeof(old_mask), &old_mask);
+        }
+    }
+
+    AsyncSigMaskGuard(const AsyncSigMaskGuard &) = delete;
+    AsyncSigMaskGuard &operator=(const AsyncSigMaskGuard &) = delete;
+};
+
+bool has_dynamic_interpreter(int pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    ElfW(Ehdr) ehdr{};
+    if (pread(fd, &ehdr, sizeof(ehdr), 0) != static_cast<ssize_t>(sizeof(ehdr))) {
+        close(fd);
+        return false;
+    }
+    constexpr unsigned char kExpectedClass = (sizeof(void *) == 8) ? ELFCLASS64 : ELFCLASS32;
+    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != kExpectedClass ||
+        ehdr.e_phentsize < sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 || ehdr.e_phnum > 256) {
+        close(fd);
+        return false;
+    }
+
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    const uint64_t phoff = static_cast<uint64_t>(ehdr.e_phoff);
+    if (phoff > max_off) {
+        close(fd);
+        return false;
+    }
+
+    bool found_interp = false;
+    for (ElfW(Half) i = 0; i < ehdr.e_phnum; ++i) {
+        const uint64_t delta =
+            static_cast<uint64_t>(i) * static_cast<uint64_t>(ehdr.e_phentsize);
+        if (delta > max_off - phoff) break;
+        ElfW(Phdr) ph{};
+        if (pread(fd, &ph, sizeof(ph), static_cast<off_t>(phoff + delta)) !=
+            static_cast<ssize_t>(sizeof(ph))) {
+            break;
+        }
+        if (ph.p_type == PT_INTERP) {
+            found_interp = true;
+            break;
+        }
+    }
+    close(fd);
+    return found_interp;
+}
+
+#if defined(__LP64__)
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+// ELF64 PT_LOAD span that ANDROID_DLEXT_RESERVED_ADDRESS has to cover.
+struct Elf64LoadSpan {
+    uintptr_t start_vaddr = 0;
+    size_t load_size = 0;
+};
+
+bool compute_elf64_load_span(const char *lib_path, Elf64LoadSpan &out) {
+    if (lib_path == nullptr) return false;
+    const long page_size_l = sysconf(_SC_PAGESIZE);
+    if (page_size_l <= 0) return false;
+    const uintptr_t pg = static_cast<uintptr_t>(page_size_l);
+    if ((pg & (pg - 1)) != 0) return false;
+    const uintptr_t window_size = pg << 17;  // 512 MiB (4K) / 2 GiB (16K)
+
+    const int fd = open(lib_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    Elf64_Ehdr ehdr{};
+    const ssize_t hdr_n = pread(fd, &ehdr, sizeof(ehdr), 0);
+    if (hdr_n != static_cast<ssize_t>(sizeof(ehdr)) ||
+        memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB || ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_phnum == 0 || ehdr.e_phnum > 64 ||
+        ehdr.e_phoff > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+        close(fd);
+        return false;
+    }
+    std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
+    const size_t ph_bytes = phdrs.size() * sizeof(Elf64_Phdr);
+    const ssize_t ph_n = pread(fd, phdrs.data(), ph_bytes, static_cast<off_t>(ehdr.e_phoff));
+    close(fd);
+    if (ph_n != static_cast<ssize_t>(ph_bytes)) return false;
+
+    // Match bionic phdr_table_get_load_size(): raw PT_LOAD extremes, aligned to the
+    // runtime page size only. The window is 512 MiB / 2 GiB aligned, so p_align is satisfied by
+    // construction; rounding max_vaddr up to p_align would leave a PROT_NONE tail.
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_vaddr = 0;
+    for (const auto &ph : phdrs) {
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        if (ph.p_memsz > UINTPTR_MAX - ph.p_vaddr) return false;
+        if (ph.p_vaddr < min_vaddr) min_vaddr = ph.p_vaddr;
+        const uintptr_t seg_end = ph.p_vaddr + ph.p_memsz;
+        if (seg_end > max_vaddr) max_vaddr = seg_end;
+    }
+    if (min_vaddr >= max_vaddr) return false;
+    if (max_vaddr > UINTPTR_MAX - (pg - 1)) return false;
+    const uintptr_t aligned_min = min_vaddr & ~(pg - 1);
+    const uintptr_t aligned_max = (max_vaddr + pg - 1) & ~(pg - 1);
+    if (aligned_min != 0 || aligned_min >= aligned_max) return false;
+    const size_t load_size = static_cast<size_t>(aligned_max - aligned_min);
+    if (load_size == 0 || load_size >= window_size) return false;
+    out.start_vaddr = aligned_min;
+    out.load_size = load_size;
+    return true;
+}
+
+// Bionic keeps one CFI shadow page (pg bytes) per (pg << 17) VA window (2 bytes per 256 KiB
+// granule: 512 MiB on 4 KiB pages, 2 GiB on 16 KiB pages). A shadow page that is still
+// PROT_NONE has never been written, so its window belongs to no loaded image. Walk outward
+// from the middle of the largest contiguous "[anon:cfi shadow]" run.
+bool find_private_cfi_window(const std::vector<MapInfo> &maps, size_t skip,
+                             uintptr_t &out_window, bool *has_cfi_shadow = nullptr) {
+    if (has_cfi_shadow) *has_cfi_shadow = false;
+    const long page_size_l = sysconf(_SC_PAGESIZE);
+    if (page_size_l <= 0) return false;
+    const uintptr_t pg = static_cast<uintptr_t>(page_size_l);
+    if ((pg & (pg - 1)) != 0) return false;
+    const uintptr_t window_size = pg << 17;
+
+    uintptr_t run_start = 0;
+    uintptr_t run_end = 0;
+    uintptr_t shadow_base = 0;
+    uintptr_t shadow_end = 0;
+    for (const auto &m : maps) {
+        if (m.end <= m.start) continue;
+        if (m.path == "[anon:cfi shadow]") {
+            if (run_end != 0 && run_end == m.start) {
+                run_end = m.end;
+            } else {
+                run_start = m.start;
+                run_end = m.end;
+            }
+            if (run_end - run_start > shadow_end - shadow_base) {
+                shadow_base = run_start;
+                shadow_end = run_end;
+            }
+        } else {
+            run_start = 0;
+            run_end = 0;
+        }
+    }
+    if (shadow_base >= shadow_end) return false;
+    if (has_cfi_shadow) *has_cfi_shadow = true;
+
+    const size_t shadow_pages = static_cast<size_t>(shadow_end - shadow_base) / pg;
+    uintptr_t max_mapped_end = 0;
+    for (const auto &m : maps) {
+        if (m.end <= m.start) continue;
+        if (m.path == "[vsyscall]" || m.path == "[vectors]") continue;
+#if defined(__x86_64__)
+        constexpr uintptr_t kX86_64MaxUserVa = 0x7ffffffff000ULL;
+        if (m.start >= kX86_64MaxUserVa) continue;
+        const uintptr_t clamped_end = std::min(m.end, kX86_64MaxUserVa);
+        if (clamped_end > max_mapped_end) max_mapped_end = clamped_end;
+#else
+        if (m.end > max_mapped_end) max_mapped_end = m.end;
+#endif
+    }
+    const size_t max_usable_pages =
+        std::min(shadow_pages, static_cast<size_t>(max_mapped_end / window_size));
+    if (max_usable_pages <= 32) return false;
+
+    const size_t first = std::max<size_t>(16, max_usable_pages / 4);
+    const size_t last = max_usable_pages - 16;
+    if (first >= last) return false;
+    const size_t span = last - first;
+    const size_t mid = first + span / 2;
+    const size_t max_steps = span < 4096 ? span : 4096;
+    size_t seen = 0;
+    for (size_t step = 0; step < max_steps; ++step) {
+        const size_t index = (step & 1U) ? (mid + (step + 1) / 2) : (mid - step / 2);
+        if (index < first || index >= last) continue;
+        const uintptr_t shadow_page = shadow_base + static_cast<uintptr_t>(index) * pg;
+        const MapInfo *shadow_map = nullptr;
+        for (const auto &m : maps) {
+            if (m.start <= shadow_page && shadow_page < m.end && m.path == "[anon:cfi shadow]") {
+                shadow_map = &m;
+                break;
+            }
+        }
+        if (shadow_map == nullptr || shadow_map->perms != 0) continue;
+        const uintptr_t window = static_cast<uintptr_t>(index) * window_size;
+        if (window == 0 || window > UINTPTR_MAX - window_size) continue;
+        if (window + window_size > max_mapped_end) continue;
+        bool overlap = false;
+        for (const auto &m : maps) {
+            if (m.start < window + window_size && window < m.end) {
+                overlap = true;
+                break;
+            }
+        }
+        if (overlap) continue;
+        if (seen++ < skip) continue;
+        out_window = window;
+        return true;
+    }
+    return false;
+}
+
+bool remote_munmap_quiet(int pid, struct user_regs_struct &regs, uintptr_t munmap_fn,
+                         uintptr_t return_addr, uintptr_t addr, size_t size) {
+    std::vector<long> args{static_cast<long>(addr), static_cast<long>(size)};
+    bool ok = false;
+    (void) remote_call(pid, regs, munmap_fn, return_addr, args, &ok,
+                       std::chrono::milliseconds{500});
+    return ok;
+}
+
+// A PROT_NONE reservation of libzygisk's load span inside an exclusive CFI shadow window in
+// the tracee. It stays mapped after a successful load; the destructor releases it if the load
+// fails while the tracee is still healthy.
+struct RemoteWindowReservation {
+    int pid = -1;
+    user_regs_struct clean_regs{};
+    bool has_regs = false;
+    const uintptr_t *lowest_sp = nullptr;
+    const bool *remote_healthy = nullptr;
+    uintptr_t munmap_fn = 0;
+    uintptr_t return_addr = 0;
+    uintptr_t addr = 0;
+    size_t size = 0;
+    bool armed = false;
+
+    RemoteWindowReservation() = default;
+    RemoteWindowReservation(const RemoteWindowReservation &) = delete;
+    RemoteWindowReservation &operator=(const RemoteWindowReservation &) = delete;
+
+    void disarm() { armed = false; }
+
+    void reset() {
+        if (armed && pid > 0 && has_regs && munmap_fn != 0 && addr != 0 && size != 0 &&
+            (remote_healthy == nullptr || *remote_healthy)) {
+            user_regs_struct call_regs = clean_regs;
+            if (lowest_sp != nullptr && *lowest_sp != 0 && *lowest_sp < call_regs.REG_SP) {
+                call_regs.REG_SP = *lowest_sp;
+            }
+            align_stack(call_regs, 64);
+            (void) remote_munmap_quiet(pid, call_regs, munmap_fn, return_addr, addr, size);
+        }
+        armed = false;
+        addr = 0;
+        size = 0;
+    }
+
+    ~RemoteWindowReservation() { reset(); }
+};
+
+int read_remote_errno(int pid, struct user_regs_struct &regs, uintptr_t errno_fn,
+                      uintptr_t return_addr, bool *remote_healthy) {
+    if (errno_fn == 0) return 0;
+    std::vector<long> no_args;
+    bool ok = false;
+    const auto ptr = remote_call(pid, regs, errno_fn, return_addr, no_args, &ok);
+    if (!ok) {
+        if (remote_healthy) *remote_healthy = false;
+        return 0;
+    }
+    if (ptr == 0) return 0;
+    int value = 0;
+    if (read_proc(pid, static_cast<uintptr_t>(ptr), &value, sizeof(value)) !=
+        static_cast<ssize_t>(sizeof(value))) {
+        return 0;
+    }
+    return value;
+}
+
+bool reserve_remote_cfi_window(int pid, struct user_regs_struct &regs,
+                               const user_regs_struct &clean_regs, const uintptr_t *lowest_sp,
+                               bool *remote_healthy, const std::vector<MapInfo> &maps,
+                               uintptr_t return_addr, uintptr_t mmap_fn, uintptr_t munmap_fn,
+                               uintptr_t errno_fn, size_t load_size,
+                               RemoteWindowReservation &reservation, uintptr_t &out_window,
+                               bool &has_cfi_shadow) {
+    has_cfi_shadow = false;
+    if (load_size == 0) return false;
+    for (size_t attempt = 0; attempt < 4; ++attempt) {
+        uintptr_t window = 0;
+        bool found_shadow = false;
+        if (!find_private_cfi_window(maps, attempt, window, &found_shadow)) {
+            if (found_shadow) has_cfi_shadow = true;
+            break;
+        }
+        has_cfi_shadow = true;
+        // Reserve only the bytes the loader will actually map (load_size), never the
+        // whole 512 MiB / 2 GiB window: after a successful load no PROT_NONE placeholder is left.
+        std::vector<long> args{static_cast<long>(window),
+                               static_cast<long>(load_size),
+                               PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                               -1,
+                               0};
+        bool call_ok = false;
+        auto ret = remote_call(pid, regs, mmap_fn, return_addr, args, &call_ok);
+        if (!call_ok) {
+            if (remote_healthy) *remote_healthy = false;
+            LOGW("cfi window: remote mmap(PROT_NONE) did not return cleanly in pid %d", pid);
+            return false;
+        }
+        bool reserved = (ret == window);
+        if (!reserved && static_cast<long>(ret) == -1) {
+            const int err = read_remote_errno(pid, regs, errno_fn, return_addr, remote_healthy);
+            if (remote_healthy && !*remote_healthy) return false;
+            if (err == EINVAL || err == EOPNOTSUPP) {
+                // Kernels without MAP_FIXED_NOREPLACE: pass window as a plain hint.
+                // Never fall back to MAP_FIXED (it would clobber an existing mapping).
+                args[3] = MAP_PRIVATE | MAP_ANONYMOUS;
+                bool retry_ok = false;
+                auto retry = remote_call(pid, regs, mmap_fn, return_addr, args, &retry_ok);
+                if (!retry_ok) {
+                    if (remote_healthy) *remote_healthy = false;
+                    LOGW("cfi window: remote hint mmap did not return cleanly in pid %d", pid);
+                    return false;
+                }
+                if (retry == window) {
+                    reserved = true;
+                } else if (static_cast<long>(retry) != -1) {
+                    if (!remote_munmap_quiet(pid, regs, munmap_fn, return_addr, retry, load_size)) {
+                        if (remote_healthy) *remote_healthy = false;
+                        return false;
+                    }
+                }
+            }
+        } else if (!reserved && static_cast<long>(ret) != -1) {
+            if (!remote_munmap_quiet(pid, regs, munmap_fn, return_addr, ret, load_size)) {
+                if (remote_healthy) *remote_healthy = false;
+                return false;
+            }
+        }
+        if (!reserved) continue;
+        reservation.pid = pid;
+        reservation.clean_regs = clean_regs;
+        reservation.has_regs = true;
+        reservation.lowest_sp = lowest_sp;
+        reservation.remote_healthy = remote_healthy;
+        reservation.munmap_fn = munmap_fn;
+        reservation.return_addr = return_addr;
+        reservation.addr = window;
+        reservation.size = load_size;
+        reservation.armed = true;
+        out_window = window;
+        return true;
+    }
+    return false;
+}
+
+struct PrivateCfiWindow {
+    uintptr_t addr = 0;
+    size_t load_size = 0;
+    bool valid() const { return addr != 0 && load_size != 0; }
+};
+
+bool prepare_private_cfi_window(int pid, struct user_regs_struct &regs,
+                                const user_regs_struct &clean_regs, const uintptr_t *lowest_sp,
+                                bool *remote_healthy, const std::vector<MapInfo> &maps,
+                                const std::vector<MapInfo> &local_map, uintptr_t return_addr,
+                                const char *lib_path, RemoteWindowReservation &reservation,
+                                PrivateCfiWindow &out) {
+    Elf64LoadSpan span;
+    if (!compute_elf64_load_span(lib_path, span)) {
+        LOGW("cfi window: cannot read the ELF64 PT_LOAD span of %s", lib_path);
+        return false;
+    }
+    const auto mmap_fn =
+        reinterpret_cast<uintptr_t>(find_func_addr(pid, local_map, maps, "libc.so", "mmap"));
+    const auto munmap_fn =
+        reinterpret_cast<uintptr_t>(find_func_addr(pid, local_map, maps, "libc.so", "munmap"));
+    const auto errno_fn =
+        reinterpret_cast<uintptr_t>(find_func_addr(pid, local_map, maps, "libc.so", "__errno"));
+    if (mmap_fn == 0 || munmap_fn == 0) {
+        LOGW("cfi window: remote libc mmap/munmap unavailable in pid %d", pid);
+        return false;
+    }
+    uintptr_t window = 0;
+    bool has_cfi_shadow = false;
+    if (!reserve_remote_cfi_window(pid, regs, clean_regs, lowest_sp, remote_healthy, maps,
+                                   return_addr, mmap_fn, munmap_fn, errno_fn, span.load_size,
+                                   reservation, window, has_cfi_shadow)) {
+        if (!has_cfi_shadow) {
+            LOGV("cfi window: no [anon:cfi shadow] in pid %d; skipping exclusive window", pid);
+        } else {
+            LOGW("cfi window: no free CFI window could be reserved in pid %d", pid);
+        }
+        return false;
+    }
+    out.addr = window;
+    out.load_size = span.load_size;
+    LOGI("cfi window: reserved exclusive CFI window 0x%" PRIxPTR " for %s (load_size 0x%zx)",
+         window, lib_path, span.load_size);
+    return true;
+}
+
+#endif  // defined(__LP64__)
+
 }  // namespace
 
 /**
@@ -417,16 +888,19 @@ private:
  */
 static bool execute_remote_injection(int pid, struct user_regs_struct &regs, const char *lib_path,
                                      TraceMode mode, bool *hooked,
-                                     bool *rollback_failed = nullptr) {
+                                     bool *rollback_failed = nullptr,
+                                     bool clear_ptrace_msg = false) {
     struct RemoteStackCleaner {
         int pid;
         std::vector<std::pair<uintptr_t, size_t>> regions;
+        uintptr_t lowest_sp = 0;
 
         uintptr_t push(struct user_regs_struct &target_regs, const char *str) {
             const size_t len = strlen(str) + 1;
             const uintptr_t addr = push_string(pid, target_regs, str);
             if (addr != 0) {
                 regions.emplace_back(addr, len);
+                if (lowest_sp == 0 || addr < lowest_sp) lowest_sp = addr;
             }
             return addr;
         }
@@ -435,6 +909,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             const uintptr_t addr = push_bytes(pid, target_regs, data, len);
             if (addr != 0) {
                 regions.emplace_back(addr, len);
+                if (lowest_sp == 0 || addr < lowest_sp) lowest_sp = addr;
             }
             return addr;
         }
@@ -546,6 +1021,11 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         }
         boot_host_fd = UniqueFd(boot_sv[0]);
         boot_remote_fd = UniqueFd(boot_sv[1]);
+        {
+            struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+            setsockopt(boot_host_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(boot_host_fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        }
 
         zn_broker_fds.reserve(zn_plan.size());
         for (const auto &entry : zn_plan) {
@@ -569,14 +1049,23 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
     // Reserve red-zone/scratch slack below the interrupted frame before pushing arguments.
     regs.REG_SP = (regs.REG_SP - 256) & ~uintptr_t{0xf};
-    RemoteStackCleaner stack_cleaner{pid, {}};
+    const user_regs_struct clean_regs = regs;
+    bool remote_healthy = true;
+    RemoteStackCleaner stack_cleaner{pid, {}, static_cast<uintptr_t>(regs.REG_SP)};
 
     uintptr_t remote_handle = 0;
     ScopedRemoteFd remote_boot_fd;
     const auto init_call_timeout =
-        (mode == TraceMode::INIT_AGENT) ? std::chrono::milliseconds{1500}
+        (mode == TraceMode::INIT_AGENT) ? std::chrono::milliseconds{5000}
                                         : std::chrono::milliseconds{0};
-    const bool init_honor_abort = (mode == TraceMode::INIT_AGENT);
+    // Never abort an already-in-flight remote_call() in INIT_AGENT; cooperative abort checks
+    // are performed between calls instead.
+    constexpr bool init_honor_abort = false;
+
+#if defined(__LP64__)
+    RemoteWindowReservation cfi_window;
+    PrivateCfiWindow cfi_priv;
+#endif
 
     if (mode == TraceMode::ZN_OTHER) {
         auto socket_fn = find_func_addr(pid, local_map, map, "libc.so", "socket");
@@ -599,10 +1088,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         auto rsock_ret =
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(socket_fn), ret_addr, args, &call_ok);
         if (!call_ok || static_cast<int>(rsock_ret) < 0) {
+            if (!call_ok) remote_healthy = false;
             LOGE("ZN_OTHER: remote socket() failed");
             return false;
         }
-        ScopedRemoteFd rsock(pid, regs, close_fn_addr, ret_addr, static_cast<int>(rsock_ret));
+        ScopedRemoteFd rsock(pid, clean_regs, &stack_cleaner.lowest_sp, &remote_healthy,
+                             close_fn_addr, ret_addr, static_cast<int>(rsock_ret));
 
         const int passcred = 1;
         auto remote_passcred = stack_cleaner.push_raw(regs, &passcred, sizeof(passcred));
@@ -613,6 +1104,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         auto opt_ret = remote_call(pid, regs, reinterpret_cast<uintptr_t>(setsockopt_fn), ret_addr,
                                    args, &call_ok);
         if (!call_ok || static_cast<int>(opt_ret) != 0) {
+            if (!call_ok) remote_healthy = false;
             LOGE("ZN_OTHER: remote setsockopt(SO_PASSCRED) failed");
             return false;
         }
@@ -644,6 +1136,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         auto bind_ret =
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(bind_fn), ret_addr, args, &call_ok);
         if (!call_ok || static_cast<int>(bind_ret) != 0) {
+            if (!call_ok) remote_healthy = false;
             LOGE("ZN_OTHER: remote bind() failed");
             return false;
         }
@@ -673,7 +1166,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         const int fds_to_send[2] = {local_lib_fd.get(), boot_remote_fd.get()};
         memcpy(CMSG_DATA(scmsg), fds_to_send, sizeof(fds_to_send));
         smsg.msg_controllen = scmsg->cmsg_len;
-        ssize_t sent = sendmsg(lsock, &smsg, 0);
+        ssize_t sent = -1;
+        do {
+            sent = sendmsg(lsock, &smsg, 0);
+        } while (sent < 0 && errno == EINTR);
         int send_errno = errno;
         close(lsock);
         local_lib_fd = UniqueFd();
@@ -704,8 +1200,13 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         call_ok = false;
         auto recvd = remote_call(pid, regs, reinterpret_cast<uintptr_t>(recvmsg_fn), ret_addr,
                                  args, &call_ok);
+        if (!call_ok) {
+            remote_healthy = false;
+            LOGE("ZN_OTHER: remote recvmsg() did not return cleanly");
+            return false;
+        }
         rsock.reset();
-        if (!call_ok || static_cast<ssize_t>(recvd) != 1) {
+        if (static_cast<ssize_t>(recvd) != 1) {
             LOGE("ZN_OTHER: remote recvmsg() failed (ret=%zd)", static_cast<ssize_t>(recvd));
             return false;
         }
@@ -745,7 +1246,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
         auto close_all_received = [&]() {
             for (int rfd : received_fds) {
-                ScopedRemoteFd guard(pid, regs, close_fn_addr, ret_addr, rfd);
+                ScopedRemoteFd guard(pid, clean_regs, &stack_cleaner.lowest_sp, &remote_healthy,
+                                     close_fn_addr, ret_addr, rfd);
             }
         };
 
@@ -767,13 +1269,28 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             return false;
         }
 
-        ScopedRemoteFd remote_lib_fd(pid, regs, close_fn_addr, ret_addr, received_fds[0]);
-        remote_boot_fd = ScopedRemoteFd(pid, regs, close_fn_addr, ret_addr, received_fds[1]);
+        ScopedRemoteFd remote_lib_fd(pid, clean_regs, &stack_cleaner.lowest_sp, &remote_healthy,
+                                     close_fn_addr, ret_addr, received_fds[0]);
+        remote_boot_fd = ScopedRemoteFd(pid, clean_regs, &stack_cleaner.lowest_sp, &remote_healthy,
+                                        close_fn_addr, ret_addr, received_fds[1]);
 
         auto remote_lib_name = stack_cleaner.push(regs, "libzygisk.so");
         android_dlextinfo dlext{};
         dlext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
         dlext.library_fd = remote_lib_fd.get();
+#if defined(__LP64__)
+        // Also load the fd-backed ZN copy into an exclusive CFI shadow window.
+        if (prepare_private_cfi_window(pid, regs, clean_regs, &stack_cleaner.lowest_sp,
+                                       &remote_healthy, map, local_map, ret_addr, lib_path,
+                                       cfi_window, cfi_priv)) {
+            dlext.flags |= ANDROID_DLEXT_RESERVED_ADDRESS;
+            dlext.reserved_addr = reinterpret_cast<void *>(cfi_priv.addr);
+            dlext.reserved_size = cfi_priv.load_size;
+        } else if (!remote_healthy) {
+            cfi_window.disarm();
+            return false;
+        }
+#endif
         auto remote_dlext = stack_cleaner.push_raw(regs, &dlext, sizeof(dlext));
         if (!remote_lib_name || !remote_dlext) return false;
         // Use a non-executable address inside the target main executable as the
@@ -797,9 +1314,41 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
                         reinterpret_cast<uintptr_t>(dlopen_return_addr), args, &dlopen_ext_ok);
         if (!dlopen_ext_ok) {
+            remote_healthy = false;
+#if defined(__LP64__)
+            cfi_window.disarm();
+#endif
             LOGE("ZN_OTHER: android_dlopen_ext did not return cleanly in pid %d", pid);
             return false;
         }
+#if defined(__LP64__)
+        if (cfi_priv.valid() && remote_handle == 0) {
+            // Release the reserved PROT_NONE window and retry plain ANDROID_DLEXT_USE_LIBRARY_FD
+            // before falling back to __loader_android_create_namespace.
+            LOGW("ZN_OTHER: reserved-address load rejected in pid %d; retrying plain USE_LIBRARY_FD",
+                 pid);
+            cfi_window.reset();
+            cfi_priv = PrivateCfiWindow{};
+            android_dlextinfo plain_dlext{};
+            plain_dlext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+            plain_dlext.library_fd = remote_lib_fd.get();
+            auto remote_plain_dlext =
+                stack_cleaner.push_raw(regs, &plain_dlext, sizeof(plain_dlext));
+            if (!remote_plain_dlext) return false;
+            std::vector<long> plain_args{static_cast<long>(remote_lib_name), RTLD_NOW,
+                                         static_cast<long>(remote_plain_dlext)};
+            bool plain_ok = false;
+            remote_handle =
+                remote_call(pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
+                            reinterpret_cast<uintptr_t>(dlopen_return_addr), plain_args, &plain_ok);
+            if (!plain_ok) {
+                remote_healthy = false;
+                LOGE("ZN_OTHER: plain android_dlopen_ext retry did not return cleanly in pid %d",
+                     pid);
+                return false;
+            }
+        }
+#endif
         if (remote_handle == 0) {
             // Isolated Treble/APEX namespaces (e.g. [vendor] default) reject FD-backed loads
             // whose realpath lives under /data. Retry in a non-isolated SHARED clone of somain's
@@ -817,6 +1366,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                         remote_call(pid, regs, reinterpret_cast<uintptr_t>(create_ns_fn), ret_addr,
                                     ns_args, &create_ns_ok);
                     if (!create_ns_ok) {
+                        remote_healthy = false;
                         LOGE("ZN_OTHER: __loader_android_create_namespace did not return cleanly "
                              "in pid %d",
                              pid);
@@ -841,6 +1391,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                             pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
                             reinterpret_cast<uintptr_t>(dlopen_return_addr), retry_args, &retry_ok);
                         if (!retry_ok) {
+                            remote_healthy = false;
                             LOGE("ZN_OTHER: retry android_dlopen_ext did not return cleanly in pid "
                                  "%d",
                                  pid);
@@ -856,6 +1407,9 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             }
         }
         remote_lib_fd.reset();
+#if defined(__LP64__)
+        if (remote_handle != 0) cfi_window.disarm();
+#endif
         if (remote_handle == 0) {
             remote_boot_fd.reset();
         }
@@ -880,12 +1434,67 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                                 reinterpret_cast<uintptr_t>(libc_return_addr), noload_args,
                                 &noload_ok, init_call_timeout, init_honor_abort);
                 if (!noload_ok) {
+                    remote_healthy = false;
                     LOGE("remote call to dlopen(RTLD_NOLOAD) did not return cleanly in pid %d",
                          pid);
                     return false;
                 }
             }
         }
+#if defined(__LP64__)
+        // Load libzygisk.so into an exclusive CFI shadow window: its shadow page then holds
+        // no system library's granules, so a post-fork slot clear zeroes the whole page and
+        // lets every unmapped child drop/fold the shadow page with zero /proc/self/maps scans.
+        if (remote_handle == 0 && mode != TraceMode::INIT_AGENT &&
+            strstr(lib_path, "libzygisk.so") != nullptr) {
+            if (prepare_private_cfi_window(pid, regs, clean_regs, &stack_cleaner.lowest_sp,
+                                           &remote_healthy, map, local_map,
+                                           reinterpret_cast<uintptr_t>(libc_return_addr), lib_path,
+                                           cfi_window, cfi_priv)) {
+                auto android_dlopen_ext_fn =
+                    find_func_addr(pid, local_map, map, "libdl.so", "android_dlopen_ext");
+                auto remote_lib_path = stack_cleaner.push(regs, lib_path);
+                android_dlextinfo dlext{};
+                dlext.flags = ANDROID_DLEXT_RESERVED_ADDRESS;
+                dlext.reserved_addr = reinterpret_cast<void *>(cfi_priv.addr);
+                dlext.reserved_size = cfi_priv.load_size;
+                auto remote_dlext = stack_cleaner.push_raw(regs, &dlext, sizeof(dlext));
+                if (android_dlopen_ext_fn == nullptr || remote_lib_path == 0 ||
+                    remote_dlext == 0) {
+                    LOGW("cfi window: android_dlopen_ext unavailable in pid %d; using dlopen",
+                         pid);
+                    cfi_window.reset();
+                } else {
+                    std::vector<long> ext_args{static_cast<long>(remote_lib_path), RTLD_NOW,
+                                               static_cast<long>(remote_dlext)};
+                    bool dlopen_ext_ok = false;
+                    remote_handle = remote_call(
+                        pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
+                        reinterpret_cast<uintptr_t>(libc_return_addr), ext_args, &dlopen_ext_ok,
+                        init_call_timeout, init_honor_abort);
+                    if (!dlopen_ext_ok) {
+                        remote_healthy = false;
+                        cfi_window.disarm();
+                        LOGE("cfi window: android_dlopen_ext did not return cleanly in pid %d",
+                             pid);
+                        return false;
+                    }
+                    if (remote_handle != 0) {
+                        cfi_window.disarm();
+                        LOGI("cfi window: libzygisk.so loaded in exclusive window 0x%" PRIxPTR,
+                             cfi_priv.addr);
+                    } else {
+                        LOGW("cfi window: reserved-address load rejected in pid %d; using dlopen",
+                             pid);
+                        cfi_window.reset();
+                    }
+                }
+            } else if (!remote_healthy) {
+                cfi_window.disarm();
+                return false;
+            }
+        }
+#endif
         if (remote_handle == 0) {
             LOGV("executing remote call to dlopen(\"%s\")", lib_path);
             auto remote_lib_path = stack_cleaner.push(regs, lib_path);
@@ -897,6 +1506,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                             reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlopen_ok,
                             init_call_timeout, init_honor_abort);
             if (!dlopen_ok) {
+                remote_healthy = false;
                 LOGE("remote call to dlopen did not return cleanly in pid %d", pid);
                 return false;
             }
@@ -922,6 +1532,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                         init_call_timeout, init_honor_abort);
 
         if (!dlerror_ok || dlerror_str_addr == 0) {
+            if (!dlerror_ok) remote_healthy = false;
             LOGE("remote call to dlerror returned null");
             return false;
         }
@@ -959,6 +1570,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                     &dlsym_ok, init_call_timeout, init_honor_abort);
 
     if (!dlsym_ok || injector_entry == 0) {
+        if (!dlsym_ok) remote_healthy = false;
         LOGE("dlsym failed to find the 'entry' symbol in the injected library");
         return false;
     }
@@ -969,7 +1581,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     void *start_addr = nullptr;
     size_t block_size = 0;
     dev_t lib_dev = 0;
-    ino_t lib_inode = 0;
+    uint64_t lib_inode = 0;
     const char *lib_basename = strrchr(lib_path, '/');
     lib_basename = lib_basename ? lib_basename + 1 : lib_path;
     for (const auto &info : map) {
@@ -992,8 +1604,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             block_size = max_end - min_start;
         }
     }
-    LOGV("found injected library mapped from %p with total size %zu [dev %u:%u inode %lu]",
-         start_addr, block_size, major(lib_dev), minor(lib_dev), (unsigned long) lib_inode);
+    LOGV("found injected library mapped from %p with total size %zu [dev %u:%u inode %" PRIu64 "]",
+         start_addr, block_size, major(lib_dev), minor(lib_dev), lib_inode);
 
     if (mode == TraceMode::ZN_OTHER) {
         const EntryConfig cfg = read_entry_config();
@@ -1043,6 +1655,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
                                     reinterpret_cast<uintptr_t>(libc_return_addr), args,
                                     &entry_returned);
         if (!entry_returned) {
+            remote_healthy = false;
             shutdown(boot_host_fd.get(), SHUT_RDWR);
             boot_thread.join();
             LOGE("ZN_OTHER: injector entry did not return cleanly in pid %d", pid);
@@ -1098,7 +1711,8 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         config_bits = kEntryConfigValid |
                       (cfg.anon_mem ? kEntryConfigAnonMem : 0u) |
                       (cfg.custom_linker ? kEntryConfigCustomLinker : 0u) |
-                      (static_cast<uint32_t>(cfg.plt_engine) << kEntryConfigPltShift);
+                      (static_cast<uint32_t>(cfg.plt_engine) << kEntryConfigPltShift) |
+                      (clear_ptrace_msg ? kEntryConfigClearPtraceMsg : 0u);
     }
     args.push_back(static_cast<long>(config_bits));
 
@@ -1153,11 +1767,19 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     return true;
 }
 
-bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
+bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *hooked,
+                         bool clear_ptrace_msg = false) {
     LOGI("starting early library injection for PID: %d, library: %s", pid, lib_path);
 
+    if (!has_dynamic_interpreter(pid)) {
+        LOGW("PID %d is not a dynamically linked ELF (no PT_INTERP); skipping early injection", pid);
+        return false;
+    }
+
     struct user_regs_struct regs{}, backup{};
+#if defined(__arm__)
     auto map = MapInfo::Scan(std::to_string(pid));
+#endif
     if (!get_regs(pid, regs)) {
         LOGE("failed to get registers for PID %d, injection aborted", pid);
         return false;
@@ -1202,6 +1824,8 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
 
     uintptr_t entry_addr = 0;
     uintptr_t addr_of_entry_addr = 0;
+    uintptr_t at_base = 0;
+    bool has_at_base = false;
     auto v = auxv;
     for (size_t i = 0; i < 4096; ++i) {
         ElfW(auxv_t) buf{};
@@ -1215,7 +1839,9 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
         if (buf.a_type == AT_ENTRY) {
             entry_addr = (uintptr_t) buf.a_un.a_val;
             addr_of_entry_addr = (uintptr_t) v + offsetof(ElfW(auxv_t), a_un);
-            break;
+        } else if (buf.a_type == AT_BASE) {
+            at_base = (uintptr_t) buf.a_un.a_val;
+            has_at_base = true;
         }
         v++;
     }
@@ -1225,10 +1851,30 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
              pid);
         return false;
     }
+    if (has_at_base && at_base == 0) {
+        LOGW("PID %d has AT_BASE == 0 (no dynamic linker mapped); skipping early injection", pid);
+        return false;
+    }
     LOGI("found program entry point at 0x%" PRIxPTR, entry_addr);
 
     LOGV("setting entry point breakpoint to intercept execution");
     uintptr_t break_addr = (-0x05ec1cff & ~1) | (entry_addr & 1);
+#if defined(__arm__)
+    {
+        const uintptr_t break_base = break_addr & ~uintptr_t{1};
+        for (const auto &m : map) {
+            if (m.start <= break_base && break_base < m.end) {
+                break_addr = uintptr_t{0x10} | (entry_addr & uintptr_t{1});
+                LOGW("arm32 break_addr 0x%" PRIxPTR " collides with %s; using fallback 0x%" PRIxPTR,
+                     break_base, m.path.c_str(), break_addr);
+                break;
+            }
+        }
+    }
+#endif
+
+    RemoteMutationGuard mutation_guard;
+
     if (write_proc(pid, addr_of_entry_addr, &break_addr, sizeof(break_addr)) !=
         static_cast<ssize_t>(sizeof(break_addr))) {
         LOGE("failed to write entry breakpoint to PID %d, injection aborted", pid);
@@ -1261,16 +1907,17 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
         }
 
         if (WIFSTOPPED(status)) {
-            int sig = WSTOPSIG(status);
-            if (sig == SIGSEGV) {
+            const int event = status >> 16;
+            const int sig = WSTOPSIG(status);
+            if (event == 0 && sig == SIGSEGV) {
                 break;
-            } else if (sig == SIGSTOP) {
-                continue;
-            } else {
-                LOGV("forwarding pre-entry signal %d to PID %d", sig, pid);
-                forward_sig = sig;
+            }
+            if (event != 0 || sig == SIGSTOP || sig == SIGTRAP) {
                 continue;
             }
+            LOGV("forwarding pre-entry signal %d to PID %d", sig, pid);
+            forward_sig = sig;
+            continue;
         }
     }
 
@@ -1295,7 +1942,9 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
 
     memcpy(&backup, &regs, sizeof(regs));
 
-    bool ok = execute_remote_injection(pid, regs, lib_path, mode, hooked);
+    AsyncSigMaskGuard sig_guard(pid);
+
+    bool ok = execute_remote_injection(pid, regs, lib_path, mode, hooked, nullptr, clear_ptrace_msg);
 
 #if defined(__arm__)
     // Clear Thumb bit 0 from PC and synchronize CPSR T-bit before resuming.
@@ -1319,6 +1968,10 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     return ok;
 }
 
+#if defined(__aarch64__) && !defined(NT_ARM_SYSTEM_CALL)
+#define NT_ARM_SYSTEM_CALL 0x404
+#endif
+
 #if defined(__arm__) || defined(__aarch64__)
 static void cancel_syscall_restart(int pid) {
 #if defined(__arm__)
@@ -1330,9 +1983,6 @@ static void cancel_syscall_restart(int pid) {
         PLOGE("ptrace(PTRACE_SET_SYSCALL, -1) for PID %d", pid);
     }
 #elif defined(__aarch64__)
-#ifndef NT_ARM_SYSTEM_CALL
-#define NT_ARM_SYSTEM_CALL 0x404
-#endif
     int sysno = -1;
     struct iovec iov{&sysno, sizeof(sysno)};
     if (ptrace(PTRACE_SETREGSET, pid, reinterpret_cast<void *>(NT_ARM_SYSTEM_CALL), &iov) != 0) {
@@ -1343,7 +1993,7 @@ static void cancel_syscall_restart(int pid) {
 #endif
 
 bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hooked,
-                        bool *rollback_failed = nullptr) {
+                        bool *rollback_failed = nullptr, bool clear_ptrace_msg = false) {
     LOGI("starting late library injection for PID: %d, library: %s", pid, lib_path);
 
     struct user_regs_struct regs{}, backup{};
@@ -1359,6 +2009,27 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
         LOGW("abort requested before mutating PID %d", pid);
         return false;
     }
+
+    // Record whether the tracee was stopped inside a syscall before cancelling syscall restart,
+    // so the -512..-516 -> -EINTR rewrite below never clobbers a userspace return value.
+    bool was_in_syscall = true;
+#if defined(__x86_64__)
+    was_in_syscall = static_cast<long>(backup.orig_rax) >= 0;
+#elif defined(__i386__)
+    was_in_syscall = static_cast<long>(backup.orig_eax) >= 0;
+#elif defined(__aarch64__)
+    {
+        int orig_sysno = -1;
+        struct iovec iov{&orig_sysno, sizeof(orig_sysno)};
+        if (ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void *>(NT_ARM_SYSTEM_CALL), &iov) == 0 &&
+            iov.iov_len >= sizeof(orig_sysno)) {
+            was_in_syscall = (orig_sysno >= 0);
+        } else {
+            // Fail-open if NT_ARM_SYSTEM_CALL is unsupported on older kernels.
+            was_in_syscall = true;
+        }
+    }
+#endif
 
 #if defined(__x86_64__)
     regs.orig_rax = -1;
@@ -1376,10 +2047,7 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
     regs.a0 = 0;
 #endif
 
-    struct RemoteMutationGuard {
-        RemoteMutationGuard() { set_remote_mutation_active(true); }
-        ~RemoteMutationGuard() { set_remote_mutation_active(false); }
-    } mutation_guard;
+    RemoteMutationGuard mutation_guard;
 
     // Best-effort RAII guard to preserve FP/SIMD state across late-mode remote calls
     // (dlopen/dlsym/entry may clobber caller-saved SIMD/FP registers in a running thread).
@@ -1429,41 +2097,17 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
         ScopedFpRegsGuard &operator=(const ScopedFpRegsGuard &) = delete;
     } fp_guard(pid);
 
-    // Defer async signals while executing remote calls so SIGCHLD or ART RT signals
-    // do not interrupt dlopen() while holding bionic's g_dl_mutex.
-    struct AsyncSigMaskGuard {
-        int pid;
-        uint64_t old_mask = 0;
-        bool active = false;
-        explicit AsyncSigMaskGuard(int p) : pid(p) {
-            if (ptrace(PTRACE_GETSIGMASK, pid, sizeof(old_mask), &old_mask) == 0) {
-                uint64_t new_mask = ~uint64_t{0};
-                constexpr int kSyncSigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE,
-                                             SIGTRAP, SIGABRT, SIGSYS};
-                for (int sig : kSyncSigs) {
-                    if (sig > 0 && sig <= 64) {
-                        new_mask &= ~(uint64_t{1} << (sig - 1));
-                    }
-                }
-                if (ptrace(PTRACE_SETSIGMASK, pid, sizeof(new_mask), &new_mask) == 0) {
-                    active = true;
-                }
-            }
-        }
-        ~AsyncSigMaskGuard() {
-            if (active) {
-                ptrace(PTRACE_SETSIGMASK, pid, sizeof(old_mask), &old_mask);
-            }
-        }
-    } sig_guard(pid);
+    AsyncSigMaskGuard sig_guard(pid);
 
-    bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked, rollback_failed);
+    bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked, rollback_failed,
+                                            clear_ptrace_msg);
 
     // After remote_call() triggers a userspace SIGSEGV at libc_return_addr, the kernel
     // clears in_syscall state. Rewrite -ERESTART* (-512..-516) to -EINTR (-4) so a
     // tracee interrupted in ppoll/epoll_pwait (including PID 1) never leaks errno 512..516.
     long ret_val = static_cast<long>(backup.REG_RET);
-    if (ret_val == -512 || ret_val == -513 || ret_val == -514 || ret_val == -516) {
+    if (was_in_syscall &&
+        (ret_val == -512 || ret_val == -513 || ret_val == -514 || ret_val == -516)) {
         LOGV("rewriting kernel restart code %ld to -EINTR for PID %d", ret_val, pid);
         backup.REG_RET = static_cast<std::remove_reference_t<decltype(backup.REG_RET)>>(-EINTR);
 #if defined(__x86_64__)
@@ -1503,7 +2147,7 @@ static bool wait_for_process(int pid, int *status, bool honor_abort = false) {
 }
 
 static bool perform_injection(int pid, TraceMode mode, bool *hooked,
-                              bool *rollback_failed = nullptr) {
+                              bool *rollback_failed = nullptr, bool clear_ptrace_msg = false) {
     char tmp_path[256];
     size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
     std::string lib_path;
@@ -1515,9 +2159,19 @@ static bool perform_injection(int pid, TraceMode mode, bool *hooked,
                            mode == TraceMode::INIT_AGENT;
 
     if (process_started) {
-        return inject_after_start(pid, lib_path.c_str(), mode, hooked, rollback_failed);
+        return inject_after_start(pid, lib_path.c_str(), mode, hooked, rollback_failed,
+                                  clear_ptrace_msg);
     }
-    return inject_before_start(pid, lib_path.c_str(), mode, hooked);
+    return inject_before_start(pid, lib_path.c_str(), mode, hooked, clear_ptrace_msg);
+}
+
+static bool should_clear_ptrace_message(int pid, TraceMode mode) {
+    if (!kernel_keeps_ptrace_message()) return false;
+    if (mode != TraceMode::SPAWN && mode != TraceMode::STANDALONE) return false;
+    unsigned long ptrace_msg = 0;
+    const bool need_clear =
+        (ptrace(PTRACE_GETEVENTMSG, pid, 0, &ptrace_msg) == -1) || (ptrace_msg != 0);
+    return need_clear;
 }
 
 static void arm_seccomp_events(int pid, int options) {
@@ -1532,18 +2186,50 @@ static void arm_seccomp_events(int pid, int options) {
 }
 
 static bool detach_with_gki_workaround(int pid, int detach_signal) {
-    int status;
+    int status = 0;
     LOGV("applying GKI 2.0 workaround (step syscall) before detach");
 
-    if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1) {
-        PLOGE("ptrace(PTRACE_SYSCALL) on PID %d", pid);
-        ptrace(PTRACE_DETACH, pid, 0, detach_signal);
-        return false;
+    int forward_sig = 0;
+    constexpr int kMaxIters = 32;
+    for (int iter = 0; iter < kMaxIters; ++iter) {
+        if (ptrace(PTRACE_SYSCALL, pid, 0, forward_sig) == -1) {
+            PLOGE("ptrace(PTRACE_SYSCALL) on PID %d", pid);
+            ptrace(PTRACE_DETACH, pid, 0, detach_signal);
+            return false;
+        }
+        forward_sig = 0;
+
+        if (!wait_for_process(pid, &status)) {
+            ptrace(PTRACE_DETACH, pid, 0, detach_signal);
+            return false;
+        }
+
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            LOGW("PID %d terminated during GKI detach workaround: %s", pid,
+                 parse_status(status).c_str());
+            return false;
+        }
+
+        if (WIFSTOPPED(status)) {
+            const int event = status >> 16;
+            const int sig = WSTOPSIG(status);
+            if (event == 0 && sig != SIGTRAP && sig != (SIGTRAP | 0x80) && sig != SIGSTOP &&
+                sig != SIGCONT) {
+                LOGV("GKI detach workaround: forwarding signal %s(%d) to PID %d",
+                     sigabbrev_np(sig), sig, pid);
+                forward_sig = sig;
+                continue;
+            }
+            break;
+        }
     }
 
-    if (!wait_for_process(pid, &status)) {
-        ptrace(PTRACE_DETACH, pid, 0, detach_signal);
-        return false;
+    if (forward_sig != 0) {
+        LOGW("GKI detach workaround exceeded %d signal stops on PID %d; pending sig %d",
+             kMaxIters, pid, forward_sig);
+        if (detach_signal == 0) {
+            detach_signal = forward_sig;
+        }
     }
 
     if (ptrace(PTRACE_DETACH, pid, 0, detach_signal) == -1) {
@@ -1625,8 +2311,20 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
                 BAIL_AND_DETACH
             }
             const long ret = static_cast<long>(stopped.REG_RET);
-            if (!is_poll_syscall(stopped.REG_SYSNR) ||
-                (ret != -EINTR && ret != -512 && ret != -513 && ret != -514 && ret != -516)) {
+            bool in_interruptible_poll =
+                is_poll_syscall(stopped.REG_SYSNR) &&
+                (ret == -EINTR || ret == -512 || ret == -513 || ret == -514 || ret == -516);
+#if defined(__aarch64__)
+            if (!in_interruptible_poll && is_poll_syscall(stopped.REG_SYSNR)) {
+                uint32_t insn = 0;
+                if (read_proc(pid, static_cast<uintptr_t>(stopped.REG_IP), &insn, sizeof(insn)) ==
+                        static_cast<ssize_t>(sizeof(insn)) &&
+                    insn == 0xd4000001u) {
+                    in_interruptible_poll = true;
+                }
+            }
+#endif
+            if (!in_interruptible_poll) {
                 LOGW("recovery target %d left its interruptible poll; skipping injection", pid);
                 if (ptrace(PTRACE_DETACH, pid, 0, 0) == 0 && deferred) *deferred = true;
                 return false;
@@ -1636,11 +2334,12 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
             LOGW("abort requested before injecting PID %d; detaching cleanly", pid);
             BAIL_AND_DETACH
         }
-        if (mode != TraceMode::INIT_AGENT) {
+        const bool need_clear_ptrace_msg = should_clear_ptrace_message(pid, mode);
+        if (need_clear_ptrace_msg) {
             arm_seccomp_events(pid, options);
         }
 
-        if (!perform_injection(pid, mode, hooked, rollback_failed)) {
+        if (!perform_injection(pid, mode, hooked, rollback_failed, need_clear_ptrace_msg)) {
             BAIL_AND_DETACH
         }
 
@@ -1746,9 +2445,12 @@ static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
             PLOGE("set PTRACE_O_EXITKILL on pid %d", pid);
         }
     }
-    arm_seccomp_events(pid, options);
+    const bool need_clear_ptrace_msg = should_clear_ptrace_message(pid, mode);
+    if (need_clear_ptrace_msg) {
+        arm_seccomp_events(pid, options);
+    }
 
-    if (!perform_injection(pid, mode, hooked)) {
+    if (!perform_injection(pid, mode, hooked, nullptr, need_clear_ptrace_msg)) {
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return false;
     }

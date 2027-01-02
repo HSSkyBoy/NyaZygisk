@@ -66,7 +66,7 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
         uint64_t inode_raw = 0;
         unsigned int dev_major, dev_minor;
         std::array<char, 5> perm{};  // rwxp\0
-        int path_off;
+        int path_off = 0;
 
         if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s %" SCNxPTR " %x:%x %" SCNu64 " %n", &start,
                    &end, perm.data(), &off, &dev_major, &dev_minor, &inode_raw, &path_off) != 7) {
@@ -74,7 +74,7 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
         }
 
         // Find the start of the pathname, skipping spaces.
-        while (path_off > 0 && isspace(line[path_off])) {
+        while (path_off > 0 && isspace(static_cast<unsigned char>(line[path_off]))) {
             path_off++;
         }
 
@@ -85,7 +85,7 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
 
         auto &ref = info.emplace_back(MapInfo{start, end, 0, perm[3] == 'p', off,
                                               static_cast<dev_t>(makedev(dev_major, dev_minor)),
-                                              static_cast<ino_t>(inode_raw), line + path_off});
+                                              inode_raw, line + path_off});
         if (perm[0] == 'r') ref.perms |= PROT_READ;
         if (perm[1] == 'w') ref.perms |= PROT_WRITE;
         if (perm[2] == 'x') ref.perms |= PROT_EXEC;
@@ -246,6 +246,15 @@ ssize_t write_proc_ptrace(int pid, uintptr_t remote_addr, const void *buf, size_
     return -1;
 }
 
+inline uintptr_t untag_remote_addr(uintptr_t addr) {
+#if defined(__aarch64__)
+    if ((addr & (uintptr_t{1} << 55)) == 0) {
+        addr &= (uintptr_t{1} << 56) - 1;
+    }
+#endif
+    return addr;
+}
+
 }  // namespace
 
 /**
@@ -255,6 +264,7 @@ ssize_t write_proc_ptrace(int pid, uintptr_t remote_addr, const void *buf, size_
  */
 ssize_t write_proc(int pid, uintptr_t remote_addr, const void *buf, size_t len) {
     if (len == 0) return 0;
+    remote_addr = untag_remote_addr(remote_addr);
 
     ssize_t bytes_written = -1;
     if (!g_process_vm_unsupported.load(std::memory_order_relaxed)) {
@@ -299,6 +309,7 @@ ssize_t write_proc(int pid, uintptr_t remote_addr, const void *buf, size_t len) 
  */
 ssize_t read_proc(int pid, uintptr_t remote_addr, void *buf, size_t len) {
     if (len == 0) return 0;
+    remote_addr = untag_remote_addr(remote_addr);
 
     ssize_t bytes_read = -1;
     if (!g_process_vm_unsupported.load(std::memory_order_relaxed)) {
@@ -485,7 +496,9 @@ const uint8_t *vaddr_to_file_ptr(const uint8_t *base, size_t file_size, const El
         if (ph.p_type != PT_LOAD) continue;
         if (vaddr >= ph.p_vaddr && (vaddr - ph.p_vaddr) < ph.p_filesz) {
             const uintptr_t delta = vaddr - ph.p_vaddr;
-            const uintptr_t file_off = static_cast<uintptr_t>(ph.p_offset) + delta;
+            const uintptr_t ph_off = static_cast<uintptr_t>(ph.p_offset);
+            if (delta > UINTPTR_MAX - ph_off) continue;
+            const uintptr_t file_off = ph_off + delta;
             if (file_off < file_size) {
                 const size_t seg_rem = static_cast<size_t>(ph.p_filesz - delta);
                 const size_t file_rem = file_size - static_cast<size_t>(file_off);
@@ -668,15 +681,17 @@ bool resolve_symbol_in_elf_bytes(const uint8_t *base, size_t size, std::string_v
     return false;
 }
 
-bool read_file_bytes(const std::string &path, ino_t expected_inode, std::vector<uint8_t> &out) {
+bool read_file_bytes(const std::string &path, uint64_t expected_inode, std::vector<uint8_t> &out) {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
+    constexpr uint64_t kMaxElfFileSize = 64ULL * 1024ULL * 1024ULL;
     struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 ||
+        static_cast<uint64_t>(st.st_size) > kMaxElfFileSize) {
         close(fd);
         return false;
     }
-    if (expected_inode != 0 && st.st_ino != expected_inode) {
+    if (expected_inode != 0 && static_cast<uint64_t>(st.st_ino) != expected_inode) {
         close(fd);
         return false;
     }
@@ -1091,6 +1106,7 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
         LOGE("failed to push return address for x86_64 call");
         return 0;
     }
+    regs.eflags &= ~static_cast<decltype(regs.eflags)>(1ULL << 10);  // Clear DF per System V ABI
     regs.REG_IP = func_addr;
 
 #elif defined(__i386__)
@@ -1111,6 +1127,7 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
         LOGE("failed to write return addr for i386 call");
         return 0;
     }
+    regs.eflags &= ~static_cast<decltype(regs.eflags)>(1ULL << 10);  // Clear DF per System V ABI
     regs.REG_IP = func_addr;
 
 #elif defined(__aarch64__)
@@ -1195,49 +1212,110 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
         return 0;
     }
 
-    if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
-        PLOGE("remote_call: ptrace(PTRACE_CONT) failed");
-        return 0;
-    }
+    auto is_at_return = [return_addr](const struct user_regs_struct &r) -> bool {
+#if defined(__arm__)
+        return (static_cast<uintptr_t>(r.REG_IP) & ~uintptr_t{1}) ==
+               (return_addr & ~uintptr_t{1});
+#else
+        return static_cast<uintptr_t>(r.REG_IP) == return_addr;
+#endif
+    };
+    auto is_return_trap = [](int st) -> bool {
+        if (!WIFSTOPPED(st) || (st >> 16) != 0) return false;
+        const int sig = WSTOPSIG(st);
+        return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL;
+    };
+
+    const bool has_timeout = timeout.count() > 0;
+    const auto deadline = has_timeout ? (std::chrono::steady_clock::now() + timeout)
+                                      : std::chrono::steady_clock::time_point{};
+
+    int forward_sig = 0;
+    bool first_iter = true;
     int status = 0;
-    if (!wait_for_trace(pid, &status, __WALL, timeout, honor_abort)) {
-        if (timeout.count() > 0 || honor_abort) {
-            // Re-stop the tracee cleanly after a timeout/abort so the caller can restore
-            // backup registers and detach without leaving the tracee executing our frame.
-            if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == 0) {
-                int stop_status = 0;
-                (void) wait_for_trace(pid, &stop_status, __WALL, std::chrono::milliseconds{250},
-                                      false);
-            } else if ((errno == EIO || errno == EINVAL) && kill(pid, SIGSTOP) == 0) {
-                int stop_status = 0;
-                (void) wait_for_trace(pid, &stop_status, __WALL, std::chrono::milliseconds{250},
-                                      false);
+    for (;;) {
+        std::chrono::milliseconds rem_timeout{0};
+        if (has_timeout) {
+            if (first_iter) {
+                rem_timeout = timeout;
+            } else {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    LOGW("remote_call(%d): deadline expired while handling signals", pid);
+                    return 0;
+                }
+                const auto rem_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                rem_timeout = std::chrono::milliseconds{rem_ms > 0 ? rem_ms : 1};
             }
         }
-        return 0;
-    }
+        first_iter = false;
 
-    if (!get_regs(pid, regs)) {
-        LOGE("remote_call: failed to get registers after call");
-        return 0;
-    }
+        if (ptrace(PTRACE_CONT, pid, 0, forward_sig) == -1) {
+            PLOGE("remote_call: ptrace(PTRACE_CONT) failed");
+            return 0;
+        }
+        forward_sig = 0;
 
-    // We expect the tracee to stop at our fake return address.
-#if defined(__arm__)
-    bool at_return = (static_cast<uintptr_t>(regs.REG_IP) & ~uintptr_t{1}) ==
-                     (return_addr & ~uintptr_t{1});
-#else
-    bool at_return = static_cast<uintptr_t>(regs.REG_IP) == return_addr;
-#endif
-    if (WIFSTOPPED(status) && at_return) {
-        LOGV("remote call returned, result: 0x%" PRIXPTR, (uintptr_t) regs.REG_RET);
-        if (ok) *ok = true;
-        return regs.REG_RET;
-    } else {
-        LOGE("process stopped unexpectedly after remote call: %s at ip=0x%" PRIXPTR
-             ", expected stop at 0x%" PRIXPTR,
-             parse_status(status).c_str(), (uintptr_t) regs.REG_IP, return_addr);
-        return 0;
+        if (!wait_for_trace(pid, &status, __WALL, rem_timeout, honor_abort)) {
+            if (has_timeout || honor_abort) {
+                // Re-stop the tracee cleanly after a timeout/abort so the caller can restore
+                // backup registers and detach without leaving the tracee executing our frame.
+                bool restopped = false;
+                int stop_status = 0;
+                if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == 0) {
+                    restopped = wait_for_trace(pid, &stop_status, __WALL,
+                                               std::chrono::milliseconds{250}, false);
+                } else if ((errno == EIO || errno == EINVAL) && kill(pid, SIGSTOP) == 0) {
+                    restopped = wait_for_trace(pid, &stop_status, __WALL,
+                                               std::chrono::milliseconds{250}, false);
+                }
+                if (restopped && is_return_trap(stop_status) && get_regs(pid, regs) &&
+                    is_at_return(regs)) {
+                    LOGV("remote call returned during re-stop window, result: 0x%" PRIXPTR,
+                         (uintptr_t) regs.REG_RET);
+                    if (ok) *ok = true;
+                    return regs.REG_RET;
+                }
+            }
+            return 0;
+        }
+
+        const int event = status >> 16;
+        const int sig = WSTOPSIG(status);
+        if (event == PTRACE_EVENT_STOP || sig == SIGSTOP) {
+            LOGV("remote_call(%d): ignoring stop %s", pid, parse_status(status).c_str());
+            continue;
+        }
+        if (event != 0) {
+            LOGV("remote_call(%d): ignoring ptrace event %s", pid, parse_status(status).c_str());
+            continue;
+        }
+        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL) {
+            if (!get_regs(pid, regs)) {
+                LOGE("remote_call: failed to get registers after call");
+                return 0;
+            }
+            if (is_at_return(regs)) {
+                LOGV("remote call returned, result: 0x%" PRIXPTR, (uintptr_t) regs.REG_RET);
+                if (ok) *ok = true;
+                return regs.REG_RET;
+            }
+            LOGE("process stopped unexpectedly after remote call: %s at ip=0x%" PRIXPTR
+                 ", expected stop at 0x%" PRIXPTR,
+                 parse_status(status).c_str(), (uintptr_t) regs.REG_IP, return_addr);
+            return 0;
+        }
+        if (sig == SIGFPE || sig == SIGABRT || sig == SIGTRAP || sig == SIGSYS) {
+            (void) get_regs(pid, regs);
+            LOGE("process stopped by fatal signal during remote call: %s at ip=0x%" PRIXPTR
+                 ", expected stop at 0x%" PRIXPTR,
+                 parse_status(status).c_str(), (uintptr_t) regs.REG_IP, return_addr);
+            return 0;
+        }
+        LOGV("remote_call(%d): forwarding async signal %s(%d) during call", pid, sigabbrev_np(sig),
+             sig);
+        forward_sig = sig;
     }
 }
 
@@ -1400,14 +1478,13 @@ std::string get_program(int pid) {
     std::string path = "/proc/";
     path += std::to_string(pid);
     path += "/exe";
-    constexpr const auto SIZE = 256;
-    char buf[SIZE + 1];
-    auto sz = readlink(path.c_str(), buf, SIZE);
+    char buf[PATH_MAX];
+    auto sz = readlink(path.c_str(), buf, sizeof(buf) - 1);
     if (sz == -1) {
         PLOGE("readlink /proc/%d/exe", pid);
         return "";
     }
-    buf[sz] = 0;
+    buf[sz] = '\0';
     return buf;
 }
 

@@ -47,7 +47,11 @@ struct ErrnoGuard {
 };
 
 char socket_name_buf[init_bridge::kSocketNameCap] = {};
+char configured_workdir[kMaxWorkdirLen] = {};
+size_t configured_workdir_len = 0;
+bool salt_loaded = false;
 bool socket_configured = false;
+bool targets_configured = false;
 
 void wipe_stack_bytes(void *buf, size_t len) noexcept {
     volatile unsigned char *p = static_cast<volatile unsigned char *>(buf);
@@ -155,10 +159,17 @@ void reload_targets(const char *workdir, size_t workdir_len) {
         memcpy(targets_path, workdir, workdir_len);
         memcpy(targets_path + workdir_len, init_bridge::kTargetsFileName, suffix_len + 1);
 
-        const int fd = static_cast<int>(
-            syscall(SYS_openat, AT_FDCWD, targets_path, O_RDONLY | O_CLOEXEC, 0));
-        if (fd >= 0) {
+        const int fd = static_cast<int>(syscall(
+            SYS_openat, AT_FDCWD, targets_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0));
+        const int open_err = errno;
+        wipe_stack_bytes(targets_path, sizeof(targets_path));
+        if (fd < 0) {
+            if (open_err != ENOENT && __atomic_load_n(&targets_configured, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        } else {
             size_t total = 0;
+            bool read_err = false;
             while (total < sizeof(dst.buf) - 1) {
                 const long n =
                     syscall(SYS_read, fd, dst.buf + total, sizeof(dst.buf) - 1 - total);
@@ -167,9 +178,13 @@ void reload_targets(const char *workdir, size_t workdir_len) {
                     continue;
                 }
                 if (n < 0 && errno == EINTR) continue;
+                if (n < 0) read_err = true;
                 break;
             }
             syscall(SYS_close, fd);
+            if (read_err && __atomic_load_n(&targets_configured, __ATOMIC_ACQUIRE)) {
+                return;
+            }
             dst.buf[total] = '\0';
 
             size_t count = 0;
@@ -198,6 +213,7 @@ void reload_targets(const char *workdir, size_t workdir_len) {
     }
 
     __atomic_store_n(&active_table_idx, next_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&targets_configured, true, __ATOMIC_RELEASE);
 }
 
 bool matches_path_rules(const char *path, const TargetTable &tbl) {
@@ -329,9 +345,21 @@ extern "C" int sb_helper_configure(const char *workdir) {
     if (len >= kMaxWorkdirLen) return 0;
     char salt_buf[init_bridge::kSaltHexLen + 1] = {};
     const size_t salt_len = read_boot_salt(workdir, len, salt_buf);
-    init_bridge::format_abstract_socket_name(
-        std::string_view(workdir, len), std::string_view(salt_buf, salt_len), socket_name_buf);
+
+    const bool already_configured = __atomic_load_n(&socket_configured, __ATOMIC_ACQUIRE);
+    const bool same_workdir =
+        already_configured && configured_workdir_len == len &&
+        memcmp(configured_workdir, workdir, len) == 0;
+    if (!(same_workdir && salt_loaded && salt_len == 0)) {
+        init_bridge::format_abstract_socket_name(
+            std::string_view(workdir, len), std::string_view(salt_buf, salt_len), socket_name_buf);
+        memcpy(configured_workdir, workdir, len);
+        configured_workdir[len] = '\0';
+        configured_workdir_len = len;
+        salt_loaded = (salt_len == init_bridge::kSaltHexLen);
+    }
     wipe_stack_bytes(salt_buf, sizeof(salt_buf));
+
     if (!host_init_pid_ns_known && syscall(SYS_getpid) == 1 && syscall(SYS_getppid) == 0) {
         if (read_self_pid_ns(host_init_pid_ns)) {
             __atomic_store_n(&host_init_pid_ns_known, true, __ATOMIC_RELEASE);

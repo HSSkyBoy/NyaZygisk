@@ -135,8 +135,17 @@ struct MapsSnapshot {
 PatchedSlot g_patched[kMaxPatchedSlots] = {};
 size_t g_patched_count = 0;
 
+struct ExecFileKey {
+    uintptr_t dev_major;
+    uintptr_t dev_minor;
+    uint64_t inode;
+};
+
+constexpr size_t kMaxExecFileKeys = 512;
+
 MapsSnapshot g_snapshot = {};
 RawElfCandidate g_candidates[kMaxMappedElfs] = {};
+ExecFileKey g_exec_keys[kMaxExecFileKeys] = {};
 
 size_t get_page_size() {
     static size_t pg = 0;
@@ -494,60 +503,184 @@ void identify_main_executable(MapsSnapshot &snap) {
     dst.path[0] = '\0';
 }
 
+int parse_dec_u64(const char *s, const char **end_out, uint64_t &out) {
+    uint64_t v = 0;
+    size_t digits = 0;
+    while (*s >= '0' && *s <= '9') {
+        const uint64_t d = static_cast<uint64_t>(*s - '0');
+        if (v > (UINT64_MAX - d) / 10) return -1;
+        v = v * 10 + d;
+        ++digits;
+        ++s;
+    }
+    if (digits == 0) return -1;
+    *end_out = s;
+    out = v;
+    return 0;
+}
+
+bool parse_maps_file_fields(const char *p, uintptr_t &file_off, uintptr_t &dev_major,
+                            uintptr_t &dev_minor, uint64_t &inode, const char **path_out) {
+    if (parse_hex_uintptr(p, &p, file_off) != 0 || *p != ' ') return false;
+    while (*p == ' ') ++p;
+    if (parse_hex_uintptr(p, &p, dev_major) != 0 || *p != ':') return false;
+    if (parse_hex_uintptr(p + 1, &p, dev_minor) != 0 || *p != ' ') return false;
+    while (*p == ' ') ++p;
+    if (parse_dec_u64(p, &p, inode) != 0) return false;
+    if (*p != '\0' && *p != ' ' && *p != '\t') return false;
+    while (*p == ' ' || *p == '\t') ++p;
+    *path_out = p;
+    return true;
+}
+
+bool is_excluded_elf_path(const char *pathname) {
+    if (!pathname || pathname[0] != '/') return true;
+    return strncmp(pathname, "/memfd:", 7) == 0 || strncmp(pathname, "/dev/", 5) == 0 ||
+           strncmp(pathname, "/sys/", 5) == 0 || strncmp(pathname, "/proc/", 6) == 0 ||
+           strncmp(pathname, "/acct/", 6) == 0;
+}
+
+bool has_exec_file_key(const ExecFileKey *keys, size_t count, uintptr_t dev_major,
+                       uintptr_t dev_minor, uint64_t inode) {
+    for (size_t i = 0; i < count; ++i) {
+        if (keys[i].inode == inode && keys[i].dev_major == dev_major &&
+            keys[i].dev_minor == dev_minor) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void add_exec_file_key(ExecFileKey *keys, size_t &count, uintptr_t dev_major,
+                       uintptr_t dev_minor, uint64_t inode) {
+    if (inode == 0 || count >= kMaxExecFileKeys) return;
+    if (has_exec_file_key(keys, count, dev_major, dev_minor, inode)) return;
+    keys[count++] = ExecFileKey{dev_major, dev_minor, inode};
+}
+
 bool build_maps_snapshot(MapsSnapshot &snap) {
     snap.vma_count = 0;
     snap.vmas_overflowed = false;
     snap.last_vma_end = 0;
     snap.elf_count = 0;
 
-    const int fd =
-        static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0));
-    if (fd < 0) return false;
+    // Pass 1: populate sorted VMA table and record (dev, inode) of PROT_EXEC file-backed VMAs.
+    // Deferring ELF header reads to Pass 2 avoids dereferencing 0-byte/truncated data mappings
+    // (which would trigger SIGBUS and kernel-panic PID 1).
+    size_t exec_key_count = 0;
+    {
+        const int fd = static_cast<int>(
+            syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0));
+        if (fd < 0) return false;
 
+        char buf[4224] = {};
+        size_t len = 0;
+        bool skip_rest_of_line = false;
+
+        for (;;) {
+            const long n = syscall(SYS_read, fd, buf + len, sizeof(buf) - 1 - len);
+            if (n < 0 && errno == EINTR) continue;
+            if (n > 0) len += static_cast<size_t>(n);
+            buf[len] = '\0';
+
+            char *cur = buf;
+            char *nl = nullptr;
+            while ((nl = static_cast<char *>(
+                        memchr(cur, '\n', static_cast<size_t>(buf + len - cur)))) != nullptr) {
+                *nl = '\0';
+                if (!skip_rest_of_line) {
+                    uintptr_t start = 0;
+                    uintptr_t end = 0;
+                    const char *p = nullptr;
+                    if (parse_hex_uintptr(cur, &p, start) == 0 && *p == '-' &&
+                        parse_hex_uintptr(p + 1, &p, end) == 0 && *p == ' ') {
+                        const char *perms = p + 1;
+                        if (perms[0] && perms[1] && perms[2] && perms[3] && perms[4] == ' ') {
+                            int prot = 0;
+                            if (perms[0] == 'r') prot |= PROT_READ;
+                            if (perms[1] == 'w') prot |= PROT_WRITE;
+                            if (perms[2] == 'x') prot |= PROT_EXEC;
+                            insert_vma_sorted(snap, start, end, prot);
+
+                            if ((prot & PROT_EXEC) != 0) {
+                                uintptr_t file_off = 0;
+                                uintptr_t dev_major = 0;
+                                uintptr_t dev_minor = 0;
+                                uint64_t inode = 0;
+                                const char *pathname = nullptr;
+                                if (parse_maps_file_fields(perms + 5, file_off, dev_major,
+                                                           dev_minor, inode, &pathname) &&
+                                    inode != 0 && !is_excluded_elf_path(pathname)) {
+                                    add_exec_file_key(g_exec_keys, exec_key_count, dev_major,
+                                                      dev_minor, inode);
+                                }
+                            }
+                        }
+                    }
+                }
+                skip_rest_of_line = false;
+                cur = nl + 1;
+            }
+            const size_t rem = static_cast<size_t>(buf + len - cur);
+            if (rem >= sizeof(buf) - 1) {
+                skip_rest_of_line = true;
+                len = 0;
+            } else if (rem > 0) {
+                memmove(buf, cur, rem);
+                len = rem;
+            } else {
+                len = 0;
+            }
+            if (n <= 0) break;
+        }
+        syscall(SYS_close, fd);
+    }
+
+    if (snap.vma_count == 0) return false;
+
+    // Pass 2: only probe ELF ident on file_off == 0 mappings whose (dev, inode) has a PROT_EXEC
+    // VMA from Pass 1 (and is not under /dev/, /memfd:, /sys/, /proc/, or /acct/).
     size_t cand_count = 0;
-    char buf[4224] = {};
-    size_t len = 0;
-    bool skip_rest_of_line = false;
+    if (exec_key_count > 0) {
+        const int fd = static_cast<int>(
+            syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0));
+        if (fd >= 0) {
+            char buf[4224] = {};
+            size_t len = 0;
+            bool skip_rest_of_line = false;
 
-    for (;;) {
-        const long n = syscall(SYS_read, fd, buf + len, sizeof(buf) - 1 - len);
-        if (n < 0 && errno == EINTR) continue;
-        if (n > 0) len += static_cast<size_t>(n);
-        buf[len] = '\0';
+            for (;;) {
+                const long n = syscall(SYS_read, fd, buf + len, sizeof(buf) - 1 - len);
+                if (n < 0 && errno == EINTR) continue;
+                if (n > 0) len += static_cast<size_t>(n);
+                buf[len] = '\0';
 
-        char *cur = buf;
-        char *nl = nullptr;
-        while ((nl = static_cast<char *>(memchr(cur, '\n', static_cast<size_t>(buf + len - cur)))) !=
-               nullptr) {
-            *nl = '\0';
-            if (!skip_rest_of_line) {
-                uintptr_t start = 0;
-                uintptr_t end = 0;
-                const char *p = nullptr;
-                if (parse_hex_uintptr(cur, &p, start) == 0 && *p == '-' &&
-                    parse_hex_uintptr(p + 1, &p, end) == 0 && *p == ' ') {
-                    const char *perms = p + 1;
-                    if (perms[0] && perms[1] && perms[2] && perms[3] && perms[4] == ' ') {
-                        int prot = 0;
-                        if (perms[0] == 'r') prot |= PROT_READ;
-                        if (perms[1] == 'w') prot |= PROT_WRITE;
-                        if (perms[2] == 'x') prot |= PROT_EXEC;
-                        insert_vma_sorted(snap, start, end, prot);
-
-                        if ((prot & PROT_READ) != 0 && cand_count < kMaxMappedElfs - 1 &&
-                            end > start && (end - start) >= sizeof(SB_ELFW(Ehdr))) {
-                            uintptr_t file_off = 0;
-                            if (parse_hex_uintptr(perms + 5, &p, file_off) == 0 && file_off == 0 &&
-                                *p == ' ') {
-                                while (*p == ' ') ++p;
-                                while (*p && *p != ' ') ++p;  // dev
-                                while (*p == ' ') ++p;
-                                const char *inode_start = p;
-                                while (*p && *p != ' ') ++p;  // inode
-                                const size_t inode_len = static_cast<size_t>(p - inode_start);
-                                if (inode_len > 0 && !(inode_len == 1 && inode_start[0] == '0')) {
-                                    while (*p == ' ' || *p == '\t') ++p;
-                                    char *pathname = const_cast<char *>(p);
+                char *cur = buf;
+                char *nl = nullptr;
+                while ((nl = static_cast<char *>(
+                            memchr(cur, '\n', static_cast<size_t>(buf + len - cur)))) != nullptr) {
+                    *nl = '\0';
+                    if (!skip_rest_of_line && cand_count < kMaxMappedElfs - 1) {
+                        uintptr_t start = 0;
+                        uintptr_t end = 0;
+                        const char *p = nullptr;
+                        if (parse_hex_uintptr(cur, &p, start) == 0 && *p == '-' &&
+                            parse_hex_uintptr(p + 1, &p, end) == 0 && *p == ' ') {
+                            const char *perms = p + 1;
+                            if (perms[0] == 'r' && perms[1] && perms[2] && perms[3] &&
+                                perms[4] == ' ' && end > start &&
+                                (end - start) >= sizeof(SB_ELFW(Ehdr))) {
+                                uintptr_t file_off = 0;
+                                uintptr_t dev_major = 0;
+                                uintptr_t dev_minor = 0;
+                                uint64_t inode = 0;
+                                const char *raw_path = nullptr;
+                                if (parse_maps_file_fields(perms + 5, file_off, dev_major,
+                                                           dev_minor, inode, &raw_path) &&
+                                    file_off == 0 && inode != 0 &&
+                                    has_exec_file_key(g_exec_keys, exec_key_count, dev_major,
+                                                      dev_minor, inode)) {
+                                    char *pathname = const_cast<char *>(raw_path);
                                     size_t plen = strlen(pathname);
                                     while (plen > 0 &&
                                            (pathname[plen - 1] == ' ' ||
@@ -563,8 +696,8 @@ bool build_maps_snapshot(MapsSnapshot &snap) {
                                         plen -= kDeletedLen;
                                         pathname[plen] = '\0';
                                     }
-                                    if (pathname[0] == '/' && strncmp(pathname, "/memfd:", 7) != 0 &&
-                                        strncmp(pathname, "/dev/", 5) != 0) {
+                                    if (!is_excluded_elf_path(pathname) &&
+                                        is_range_readable(snap, start, sizeof(SB_ELFW(Ehdr)))) {
                                         constexpr unsigned char kExpectedClass =
                                             (sizeof(void *) == 8) ? ELFCLASS64 : ELFCLASS32;
                                         const auto *ident =
@@ -584,24 +717,24 @@ bool build_maps_snapshot(MapsSnapshot &snap) {
                             }
                         }
                     }
+                    skip_rest_of_line = false;
+                    cur = nl + 1;
                 }
+                const size_t rem = static_cast<size_t>(buf + len - cur);
+                if (rem >= sizeof(buf) - 1) {
+                    skip_rest_of_line = true;
+                    len = 0;
+                } else if (rem > 0) {
+                    memmove(buf, cur, rem);
+                    len = rem;
+                } else {
+                    len = 0;
+                }
+                if (n <= 0) break;
             }
-            skip_rest_of_line = false;
-            cur = nl + 1;
+            syscall(SYS_close, fd);
         }
-        const size_t rem = static_cast<size_t>(buf + len - cur);
-        if (rem >= sizeof(buf) - 1) {
-            skip_rest_of_line = true;
-            len = 0;
-        } else if (rem > 0) {
-            memmove(buf, cur, rem);
-            len = rem;
-        } else {
-            len = 0;
-        }
-        if (n <= 0) break;
     }
-    syscall(SYS_close, fd);
 
     for (size_t i = 0; i < cand_count; ++i) {
         try_add_elf_from_header(snap, g_candidates[i].start, g_candidates[i].end,

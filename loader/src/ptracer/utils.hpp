@@ -25,7 +25,7 @@ struct MapInfo {
     /// Minor can be obtained by #minor()
     dev_t dev;
     /// \brief The inode number of the memory region.
-    ino_t inode;
+    uint64_t inode;
     /// \brief The path of the memory region.
     std::string path;
 
