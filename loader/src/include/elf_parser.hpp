@@ -40,7 +40,7 @@ public:
     // Parse a target process's on-disk ELF using its zero-offset mapping.
     ElfImage(std::string_view path, uintptr_t mapping_base);
     // Check the device and inode when an expected inode is supplied.
-    ElfImage(std::string_view path, uintptr_t mapping_base, dev_t dev, ino_t inode);
+    ElfImage(std::string_view path, uintptr_t mapping_base, dev_t dev, uint64_t inode);
 
     /**
      * @brief Destructor that unmaps the memory-mapped ELF file.
@@ -117,7 +117,7 @@ private:
     bool base_is_load_bias_ = false;
     bool validated_ = false;
     dev_t expected_dev_ = 0;
-    ino_t expected_inode_ = 0;
+    uint64_t expected_inode_ = 0;
 
     // Pointers to key ELF symbol and string tables (from section headers or PT_DYNAMIC)
     ElfW(Sym) * dynsym_ = nullptr;

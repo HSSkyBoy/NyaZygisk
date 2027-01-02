@@ -103,6 +103,9 @@ private:
     void *ResolveSymbol(const char *name, bool *is_weak_undef) const;
 
     bool InMappedRange(uintptr_t addr, size_t len) const;
+    bool InLoadSegment(uintptr_t addr, size_t len, ElfW(Word) req_flags) const;
+    bool VaddrToRuntime(ElfW(Addr) vaddr, size_t len, ElfW(Word) req_flags, uintptr_t *out) const;
+    bool IsExecutableInImage(uintptr_t addr) const;
     const char *StrtabString(size_t off) const;
 
     std::string name_;
@@ -110,6 +113,7 @@ private:
     // The whole reservation (every PT_LOAD, aligned up). munmap target.
     uintptr_t map_start_ = 0;
     size_t map_size_ = 0;
+    uintptr_t min_vaddr_ = 0;
     // load_bias_ = map_start_ - first PT_LOAD p_vaddr. All runtime addresses are
     // p_vaddr + load_bias_.
     uintptr_t load_bias_ = 0;
@@ -123,7 +127,8 @@ private:
     const ElfW(Sym) *symtab_ = nullptr;
 
     const uint32_t *gnu_bucket_ = nullptr;
-    const uint32_t *gnu_chain_ = nullptr;
+    const uint32_t *gnu_chain_base_ = nullptr;
+    size_t gnu_chain_count_ = 0;
     size_t gnu_nbucket_ = 0;
     uint32_t gnu_symndx_ = 0;
     uint32_t gnu_maskwords_ = 0;

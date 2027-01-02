@@ -18,9 +18,9 @@
  */
 
 #include "elf_util.h"
+#include "logging.hpp"
 #include "maps_parse.hpp"
 
-#include <android/log.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -55,8 +55,6 @@ extern "C" uint32_t xz_crc32(const uint8_t *buf, size_t size, uint32_t crc) {
     }
     return ~crc;
 }
-
-#define ELF_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "ZNNloader", __VA_ARGS__)
 
 namespace znn {
 
@@ -197,8 +195,12 @@ ElfImage::ElfImage(std::string path, uintptr_t base) : path_(std::move(path)), b
         return;
     }
 
+    constexpr uint8_t kNativeElfClass = (sizeof(void*) == 8) ? ELFCLASS64 : ELFCLASS32;
     ehdr_ = reinterpret_cast<const ElfW(Ehdr)*>(file_);
-    if (!isElf(file_, file_size_) || file_size_ < sizeof(ElfW(Ehdr)) ||
+    if (file_size_ < sizeof(ElfW(Ehdr)) || !isElf(file_, file_size_) ||
+        ehdr_->e_ident[EI_CLASS] != kNativeElfClass ||
+        ehdr_->e_ident[EI_DATA] != ELFDATA2LSB ||
+        (ehdr_->e_shnum != 0 && ehdr_->e_shentsize != sizeof(ElfW(Shdr))) ||
         ehdr_->e_shoff > file_size_ ||
         static_cast<size_t>(ehdr_->e_shnum) > (file_size_ - ehdr_->e_shoff) / sizeof(ElfW(Shdr))) {
         return;
@@ -214,8 +216,8 @@ ElfImage::ElfImage(std::string path, uintptr_t base) : path_(std::move(path)), b
     // Verify the base really points at a mapped ELF header (guards against a
     // stale/wrong maps match).
     if (is_dyn_ && memcmp(reinterpret_cast<const void*>(base_), ELFMAG, SELFMAG) != 0) {
-        ELF_LOGW("ElfImage %s: base %p does not look like an ELF header", path_.c_str(),
-                 reinterpret_cast<void*>(base_));
+        LOGW("ElfImage %s: base %p does not look like an ELF header", path_.c_str(),
+             reinterpret_cast<void*>(base_));
         return;
     }
 
@@ -258,9 +260,13 @@ void ElfImage::parseSymbols(const ElfW(Shdr)* str_sh, const char* strtab,
 bool ElfImage::parseGnuDebugData(const uint8_t* data, size_t size) const {
     std::vector<uint8_t> out;
     if (!decompress_xz(data, size, out)) return false;
-    if (!isElf(out.data(), out.size()) || out.size() < sizeof(ElfW(Ehdr))) return false;
+    constexpr uint8_t kNativeElfClass = (sizeof(void*) == 8) ? ELFCLASS64 : ELFCLASS32;
+    if (out.size() < sizeof(ElfW(Ehdr)) || !isElf(out.data(), out.size())) return false;
     const auto* deh = reinterpret_cast<const ElfW(Ehdr)*>(out.data());
-    if (deh->e_shoff > out.size() ||
+    if (deh->e_ident[EI_CLASS] != kNativeElfClass ||
+        deh->e_ident[EI_DATA] != ELFDATA2LSB ||
+        (deh->e_shnum != 0 && deh->e_shentsize != sizeof(ElfW(Shdr))) ||
+        deh->e_shoff > out.size() ||
         static_cast<size_t>(deh->e_shnum) > (out.size() - deh->e_shoff) / sizeof(ElfW(Shdr))) {
         return false;
     }

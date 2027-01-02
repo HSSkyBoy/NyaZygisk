@@ -1,19 +1,24 @@
 #include "zn_hook.hpp"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <linux/memfd.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -33,6 +38,7 @@
 #include "elf_util.h"
 #include "linker.hpp"
 #include "logging.hpp"
+#include "module.hpp"
 #include "obfuscated_string.hpp"
 #include "zygisk.hpp"
 
@@ -66,16 +72,39 @@ std::mutex& getHeapMutex(std::atomic<std::mutex*>& slot) {
     return *expected;
 }
 
+// Non-allocating read-only accessor so Denylist / Excluded apps querying
+// hasActiveHooks / slabCount / forEachSlab / trimIdleStorage never leak
+// heap-allocated std::mutex objects right before musttail munmap().
+std::mutex* tryGetHeapMutex(std::atomic<std::mutex*>& slot) noexcept {
+    return slot.load(std::memory_order_acquire);
+}
+
 std::atomic<PltEngine> g_plt_engine{PltEngine::kYukiPlt};
 std::atomic<bool> g_plt_engine_initialized{false};
 
 #ifndef __riscv
 std::atomic<bool> g_yukiplt_used{false};
+std::atomic<bool> g_yukiplt_atfork_registered{false};
+std::once_flag g_yukiplt_atfork_once;
 std::once_flag g_bytehook_init_once;
+std::atomic<bool> g_bytehook_attempted{false};
 int g_bytehook_init_result = -1;
+
+// Heap-owned callback context attached to PltChain and freed only after
+// bytehook_unhook() completes, because ByteHook keeps bh_task_t live across
+// subsequent DSO reloads.
+struct ByteHookCbCtx {
+    std::atomic<void**> orig_out{nullptr};
+    std::atomic<bool> ok{false};
+};
 
 bool bytehookInit() {
     std::call_once(g_bytehook_init_once, [] {
+        // Record the attempt BEFORE bytehook_init() because bytesig_init() installs
+        // process-global SIGSEGV/SIGBUS handlers inside libzygisk.so .text before
+        // bh_cfi_disable_slowpath() can fail (INITERR_CFI), leaving live handlers
+        // even on partial-init failure.
+        g_bytehook_attempted.store(true, std::memory_order_release);
         g_bytehook_init_result = bytehook_init(BYTEHOOK_MODE_MANUAL, false);
         if (g_bytehook_init_result == 0) {
             Dl_info dli{};
@@ -100,15 +129,20 @@ extern "C" void bytehookHookedCallback(bytehook_stub_t stub, int status_code,
     (void)caller_path_name;
     (void)sym_name;
     (void)new_func;
+    auto* ctx = static_cast<ByteHookCbCtx*>(arg);
+    if (ctx == nullptr) return;
     // Handle both ORIG_ADDR (fired before the GOT write) and OK (after) so the
     // dispatch slot is populated before any concurrent caller can enter the hook.
     if ((status_code == BYTEHOOK_STATUS_CODE_ORIG_ADDR ||
          status_code == BYTEHOOK_STATUS_CODE_OK) &&
         prev_func != nullptr) {
-        auto* out = static_cast<void**>(arg);
+        void** out = ctx->orig_out.load(std::memory_order_acquire);
         if (out != nullptr && __atomic_load_n(out, __ATOMIC_RELAXED) == nullptr) {
             __atomic_store_n(out, prev_func, __ATOMIC_RELEASE);
         }
+    }
+    if (status_code == BYTEHOOK_STATUS_CODE_OK) {
+        ctx->ok.store(true, std::memory_order_release);
     }
 }
 #endif
@@ -160,15 +194,19 @@ public:
     }
 
     static size_t slabCount() {
-        std::lock_guard<std::mutex> lk(mutex());
+        std::mutex* m = tryMutex();
+        if (m == nullptr) return 0;
+        std::lock_guard<std::mutex> lk(*m);
         return slabs_.size();
     }
 
     static void forEachSlab(void (*fn)(uintptr_t code_base, size_t size, void* arg), void* arg) {
         if (fn == nullptr) return;
+        std::mutex* m = tryMutex();
+        if (m == nullptr) return;
         std::vector<std::pair<uintptr_t, size_t>> snapshot;
         {
-            std::lock_guard<std::mutex> lk(mutex());
+            std::lock_guard<std::mutex> lk(*m);
             snapshot.reserve(slabs_.size());
             for (const auto& slab : slabs_) {
                 if (slab.data_base > slab.code_base) {
@@ -182,6 +220,7 @@ public:
     }
 
     static std::mutex& mutex() { return getHeapMutex(mutex_ptr_); }
+    static std::mutex* tryMutex() noexcept { return tryGetHeapMutex(mutex_ptr_); }
 
 private:
     struct Slab {
@@ -408,6 +447,7 @@ DsoIdentity identifyDso(const void* ptr, const std::vector<znn::MapEntry>* cache
 struct InlineNode {
     void* handler = nullptr;
     StubSlot next_slot;
+    void* installer_caller = nullptr;
 };
 
 struct InlineChain {
@@ -444,6 +484,127 @@ struct UnhookCowDiscardCtx {
 UnhookCowDiscardCtx g_unhook_cow_ctx{};
 bool g_dobby_patch_ok = true;
 bool g_skip_dobby_patch = false;
+uintptr_t g_dobby_saved_page = 0;
+int g_dobby_saved_prot = 0;
+bool g_dobby_saved_valid = false;
+bool g_dobby_saved_restored = false;
+
+// Zero-allocation, stack-buffered /proc/self/maps protection query for up to 2 pages.
+// Defaults to PROT_READ | PROT_EXEC on error or spans > 2 pages. Intentionally omits
+// PROT_BTI because Dobby inline-hook trampolines do not emit BTI landing pads.
+void readPageProts(uintptr_t first_page, size_t span, size_t pg, int out_prot[2]) noexcept {
+    out_prot[0] = PROT_READ | PROT_EXEC;
+    out_prot[1] = PROT_READ | PROT_EXEC;
+    if (pg == 0 || span == 0 || span > 2 * pg) return;
+
+    const size_t num_pages = (span > pg) ? 2 : 1;
+    bool found[2] = {false, false};
+    size_t found_count = 0;
+
+    int fd = -1;
+    do {
+        fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return;
+
+    std::array<char, 4096> buf{};
+    ScopedWipe wipe_buf(buf);
+    std::array<char, 128> line{};
+    ScopedWipe wipe_line(line);
+    size_t line_len = 0;
+
+    auto process_line = [&]() {
+        if (line_len == 0) return;
+        line[line_len] = '\0';
+        uintptr_t start = 0;
+        uintptr_t end = 0;
+        char perms[8] = {};
+        if (sscanf(line.data(), "%" SCNxPTR "-%" SCNxPTR " %7s", &start, &end, perms) == 3) {
+            int p = 0;
+            if (perms[0] == 'r') p |= PROT_READ;
+            if (perms[1] == 'w') p |= PROT_WRITE;
+            if (perms[2] == 'x') p |= PROT_EXEC;
+            for (size_t i = 0; i < num_pages; ++i) {
+                if (found[i]) continue;
+                const uintptr_t page_addr = first_page + i * pg;
+                if (page_addr >= start && page_addr < end) {
+                    out_prot[i] = p;
+                    found[i] = true;
+                    ++found_count;
+                }
+            }
+        }
+        line_len = 0;
+    };
+
+    while (found_count < num_pages) {
+        ssize_t n = 0;
+        do {
+            n = read(fd, buf.data(), buf.size());
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n && found_count < num_pages; ++i) {
+            const char c = buf[static_cast<size_t>(i)];
+            if (c == '\n') {
+                process_line();
+            } else if (line_len + 1 < line.size()) {
+                line[line_len++] = c;
+            }
+        }
+    }
+    if (found_count < num_pages && line_len > 0) {
+        process_line();
+    }
+    close(fd);
+}
+
+// Captures the target page's original protection BEFORE DobbyHook() runs, because
+// Dobby's FunctionInlineHook strips PROT_WRITE via OSMemory::SetPermission(..., RX)
+// before calling DobbyCodePatch(). On 16 KiB page devices with 4 KiB-aligned ELFs,
+// stripping PROT_WRITE from a shared RX/RW boundary page faults data writes.
+// Must be constructed while holding inlineMutex().
+class ScopedDobbyPageProtGuard {
+public:
+    explicit ScopedDobbyPageProtGuard(void* target) {
+        const long raw_pg = sysconf(_SC_PAGESIZE);
+        pg_ = raw_pg > 0 ? static_cast<size_t>(raw_pg) : 4096;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(target);
+#if defined(__arm__)
+        addr &= ~uintptr_t{1};
+#endif
+        page_ = addr & ~(pg_ - 1);
+        int prots[2] = {PROT_READ | PROT_EXEC, PROT_READ | PROT_EXEC};
+        readPageProts(page_, pg_, pg_, prots);
+        saved_prot_ = prots[0];
+        g_dobby_saved_page = page_;
+        g_dobby_saved_prot = saved_prot_;
+        g_dobby_saved_valid = true;
+        g_dobby_saved_restored = false;
+    }
+
+    ~ScopedDobbyPageProtGuard() {
+        const bool already_restored = g_dobby_saved_restored;
+        g_dobby_saved_valid = false;
+        g_dobby_saved_restored = false;
+        g_dobby_saved_page = 0;
+        g_dobby_saved_prot = 0;
+        if (!already_restored && (saved_prot_ & PROT_WRITE) != 0) {
+            const int restore = saved_prot_ | PROT_READ | PROT_EXEC;
+            if (mprotect(reinterpret_cast<void*>(page_), pg_, restore) != 0) {
+                LOGW("ZN hook: failed to restore RWX page prot at %p: %s",
+                     reinterpret_cast<void*>(page_), strerror(errno));
+            }
+        }
+    }
+
+    ScopedDobbyPageProtGuard(const ScopedDobbyPageProtGuard&) = delete;
+    ScopedDobbyPageProtGuard& operator=(const ScopedDobbyPageProtGuard&) = delete;
+
+private:
+    uintptr_t page_ = 0;
+    size_t pg_ = 4096;
+    int saved_prot_ = PROT_READ | PROT_EXEC;
+};
 #endif
 
 // True when [patch_start_page, patch_end_page) belongs exclusively to a clean,
@@ -495,6 +656,8 @@ bool canDiscardCodeCowPagesLocked(uintptr_t patch_start_page, uintptr_t patch_en
 //      Private_Dirty pages in /proc/self/smaps.
 //   2. Any mprotect(RWX) failure (e.g. restricted SELinux domain or MDWE) fails
 //      closed instead of blindly calling memcpy() and crashing with SIGSEGV.
+//   3. Original per-page PROT_WRITE bits (e.g. shared RX/RW boundary pages on
+//      16 KiB page devices running 4 KiB-aligned ELFs) are preserved on restore.
 extern "C" [[gnu::visibility("hidden")]] MemoryOperationError DobbyCodePatch(
     void* address, uint8_t* buffer, uint32_t buffer_size) {
     if (zn::hook::g_skip_dobby_patch) {
@@ -536,6 +699,19 @@ extern "C" [[gnu::visibility("hidden")]] MemoryOperationError DobbyCodePatch(
         }
     }
 
+    int orig_prot[2] = {PROT_READ | PROT_EXEC, PROT_READ | PROT_EXEC};
+    zn::hook::readPageProts(patch_start_page, span, pg, orig_prot);
+    if (zn::hook::g_dobby_saved_valid) {
+        if (patch_start_page == zn::hook::g_dobby_saved_page) {
+            orig_prot[0] |= zn::hook::g_dobby_saved_prot;
+        }
+        if (span > pg && patch_start_page + pg == zn::hook::g_dobby_saved_page) {
+            orig_prot[1] |= zn::hook::g_dobby_saved_prot;
+        }
+    }
+    orig_prot[0] |= PROT_READ | PROT_EXEC;
+    orig_prot[1] |= PROT_READ | PROT_EXEC;
+
     if (mprotect(reinterpret_cast<void*>(patch_start_page), span,
                  PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         LOGW("ZN hook: DobbyCodePatch mprotect(RWX) denied for [%p, %p): %s",
@@ -547,10 +723,33 @@ extern "C" [[gnu::visibility("hidden")]] MemoryOperationError DobbyCodePatch(
 
     memcpy(address, buffer, buffer_size);
 
-    if (mprotect(reinterpret_cast<void*>(patch_start_page), span, PROT_READ | PROT_EXEC) != 0) {
-        LOGW("ZN hook: DobbyCodePatch restore mprotect(RX) failed for [%p, %p): %s",
-             reinterpret_cast<void*>(patch_start_page), reinterpret_cast<void*>(patch_end_page),
-             strerror(errno));
+    bool restore_ok = true;
+    if (span <= pg || orig_prot[0] == orig_prot[1]) {
+        if (mprotect(reinterpret_cast<void*>(patch_start_page), span, orig_prot[0]) != 0) {
+            restore_ok = false;
+            LOGW("ZN hook: DobbyCodePatch restore mprotect(0x%x) failed for [%p, %p): %s",
+                 orig_prot[0], reinterpret_cast<void*>(patch_start_page),
+                 reinterpret_cast<void*>(patch_end_page), strerror(errno));
+        }
+    } else {
+        if (mprotect(reinterpret_cast<void*>(patch_start_page), pg, orig_prot[0]) != 0) {
+            restore_ok = false;
+            LOGW("ZN hook: DobbyCodePatch restore mprotect(0x%x) failed for [%p, %p): %s",
+                 orig_prot[0], reinterpret_cast<void*>(patch_start_page),
+                 reinterpret_cast<void*>(patch_start_page + pg), strerror(errno));
+        }
+        if (mprotect(reinterpret_cast<void*>(patch_start_page + pg), span - pg, orig_prot[1]) !=
+            0) {
+            restore_ok = false;
+            LOGW("ZN hook: DobbyCodePatch restore mprotect(0x%x) failed for [%p, %p): %s",
+                 orig_prot[1], reinterpret_cast<void*>(patch_start_page + pg),
+                 reinterpret_cast<void*>(patch_end_page), strerror(errno));
+        }
+    }
+    if (restore_ok && zn::hook::g_dobby_saved_valid &&
+        (patch_start_page == zn::hook::g_dobby_saved_page ||
+         (span > pg && patch_start_page + pg == zn::hook::g_dobby_saved_page))) {
+        zn::hook::g_dobby_saved_restored = true;
     }
 
     __builtin___clear_cache(reinterpret_cast<char*>(start_addr),
@@ -569,11 +768,23 @@ namespace {
 struct PltKey {
     dev_t dev = 0;
     ino_t inode = 0;
+    uintptr_t header_offset = 0;
+    uintptr_t header = 0;
     std::string symbol;
 
     bool operator<(const PltKey& o) const {
-        return std::tie(dev, inode, symbol) < std::tie(o.dev, o.inode, o.symbol);
+        return std::tie(dev, inode, header_offset, header, symbol) <
+               std::tie(o.dev, o.inode, o.header_offset, o.header, o.symbol);
     }
+};
+
+struct PltImage {
+    dev_t dev = 0;
+    ino_t inode = 0;
+    uintptr_t header = 0;
+    uintptr_t header_offset = 0;
+    size_t file_span = 0;
+    std::string path;
 };
 
 struct PltNode {
@@ -585,10 +796,12 @@ struct PltNode {
 struct PltChain {
     PltEngine backend = PltEngine::kLsplt;
     bool uses_stub = false;
+    size_t file_span = 0;
     void* real_orig = nullptr;
     StubSlot head_slot;
 #ifndef __riscv
     bytehook_stub_t bh_stub = nullptr;
+    std::unique_ptr<ByteHookCbCtx> bh_ctx;
     yukiplt_c_handle yuki_handle{0};
 #endif
     // Front = most recently installed hook (invoked first).
@@ -599,71 +812,261 @@ std::atomic<std::mutex*> g_plt_mutex_ptr{nullptr};
 std::mutex& pltMutex() { return getHeapMutex(g_plt_mutex_ptr); }
 std::map<PltKey, PltChain> g_plt_chains;
 
-const znn::MapEntry* findTargetEntry(const std::vector<znn::MapEntry>& maps, uintptr_t base) {
-    const znn::MapEntry* hit = nullptr;
-    for (const auto& m : maps) {
+bool isRangeReadableInMaps(const std::vector<znn::MapEntry>& maps, uintptr_t addr, size_t len) {
+    if (len == 0) return true;
+    uintptr_t end = 0;
+    if (__builtin_add_overflow(addr, len, &end)) return false;
+    uintptr_t cursor = addr;
+    while (cursor < end) {
+        bool covered = false;
+        for (const auto& m : maps) {
+            if (cursor >= m.start && cursor < m.end) {
+                if ((m.perms & PROT_READ) == 0) return false;
+                cursor = m.end < end ? m.end : end;
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
+
+bool validateElfHeaderAt(const std::vector<znn::MapEntry>& maps, uintptr_t hdr_addr,
+                         size_t* out_file_span, uintptr_t* out_vaddr_span) {
+    if (!isRangeReadableInMaps(maps, hdr_addr, sizeof(ElfW(Ehdr)))) return false;
+    ElfW(Ehdr) ehdr{};
+    memcpy(&ehdr, reinterpret_cast<const void*>(hdr_addr), sizeof(ehdr));
+    constexpr uint8_t kNativeElfClass = (sizeof(void*) == 8) ? ELFCLASS64 : ELFCLASS32;
+    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != kNativeElfClass ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
+        ehdr.e_phnum == 0 || ehdr.e_phnum > 256) {
+        return false;
+    }
+
+    const size_t ph_bytes = static_cast<size_t>(ehdr.e_phnum) * sizeof(ElfW(Phdr));
+    uintptr_t ph_addr = 0;
+    if (__builtin_add_overflow(hdr_addr, static_cast<uintptr_t>(ehdr.e_phoff), &ph_addr) ||
+        !isRangeReadableInMaps(maps, ph_addr, ph_bytes)) {
+        return false;
+    }
+
+    const auto* phdrs = reinterpret_cast<const ElfW(Phdr)*>(ph_addr);
+    uintptr_t max_file_end = sizeof(ElfW(Ehdr));
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_vaddr = 0;
+    bool has_load = false;
+    for (size_t i = 0; i < ehdr.e_phnum; ++i) {
+        const auto& ph = phdrs[i];
+        if (ph.p_type != PT_LOAD) continue;
+        has_load = true;
+        uintptr_t fend = 0;
+        if (!__builtin_add_overflow(static_cast<uintptr_t>(ph.p_offset),
+                                    static_cast<uintptr_t>(ph.p_filesz), &fend) &&
+            fend > max_file_end) {
+            max_file_end = fend;
+        }
+        uintptr_t vend = 0;
+        if (!__builtin_add_overflow(static_cast<uintptr_t>(ph.p_vaddr),
+                                    static_cast<uintptr_t>(ph.p_memsz), &vend)) {
+            if (ph.p_vaddr < min_vaddr) min_vaddr = ph.p_vaddr;
+            if (vend > max_vaddr) max_vaddr = vend;
+        }
+    }
+    if (!has_load) return false;
+
+    const long raw_pg = sysconf(_SC_PAGESIZE);
+    const uintptr_t pg = raw_pg > 0 ? static_cast<uintptr_t>(raw_pg) : 4096u;
+    if (max_file_end <= UINTPTR_MAX - (pg - 1)) {
+        max_file_end = (max_file_end + pg - 1) & ~(pg - 1);
+    }
+    if (out_file_span != nullptr) *out_file_span = static_cast<size_t>(max_file_end);
+    if (out_vaddr_span != nullptr) {
+        *out_vaddr_span = (min_vaddr != UINTPTR_MAX && max_vaddr > min_vaddr)
+                              ? (max_vaddr - min_vaddr)
+                              : 0;
+    }
+    return true;
+}
+
+bool resolvePltImage(const std::vector<znn::MapEntry>& maps, uintptr_t base, PltImage& out) {
+    auto tryHeaderCandidate = [&](uintptr_t hdr_addr) -> bool {
+        for (const auto& m : maps) {
+            if (m.inode == 0 || (m.perms & PROT_READ) == 0) continue;
+            if (hdr_addr < m.start || hdr_addr >= m.end) continue;
+            size_t file_span = 0;
+            if (!validateElfHeaderAt(maps, hdr_addr, &file_span, nullptr)) return false;
+            const uintptr_t hdr_off = m.offset + (hdr_addr - m.start);
+            if (file_span > SIZE_MAX - hdr_off) {
+                file_span = SIZE_MAX - hdr_off;
+            }
+            out.dev = m.dev;
+            out.inode = m.inode;
+            out.header = hdr_addr;
+            out.header_offset = hdr_off;
+            out.file_span = file_span;
+            out.path = m.path;
+            return true;
+        }
+        return false;
+    };
+
+    // 1. Prefer dladdr() so both standalone libraries and uncompressed .so inside
+    //    APKs resolve straight to their exact ELF header without touching other
+    //    members sharing the same APK (dev, inode).
+    Dl_info dli{};
+    if (dladdr(reinterpret_cast<const void*>(base), &dli) != 0 && dli.dli_fbase != nullptr) {
+        if (tryHeaderCandidate(reinterpret_cast<uintptr_t>(dli.dli_fbase))) {
+            return true;
+        }
+    }
+
+    // 2. Caller may have passed the exact ELF header address directly (including
+    //    for unlinked/hidden libraries where dladdr() returns 0).
+    if (tryHeaderCandidate(base)) {
+        return true;
+    }
+
+    // 3. Locate the mapping containing `base` and scan backward over same-(dev, inode)
+    //    mappings to locate its owning ELF header (handles uncompressed .so in APKs
+    //    even when `base` points inside a non-header segment and dladdr() failed).
+    size_t hit_idx = maps.size();
+    for (size_t i = 0; i < maps.size(); ++i) {
+        const auto& m = maps[i];
         if (m.inode == 0) continue;
         if ((base >= m.start && base < m.end) ||
             (m.start >= m.offset && base == m.start - m.offset)) {
-            hit = &m;
+            hit_idx = i;
             break;
         }
     }
-    if (!hit) return nullptr;
-    for (const auto& m : maps) {
-        if (m.dev == hit->dev && m.inode == hit->inode && m.offset == 0) return &m;
+    if (hit_idx == maps.size()) return false;
+
+    const auto& hit = maps[hit_idx];
+    for (size_t i = hit_idx + 1; i > 0; --i) {
+        const auto& m = maps[i - 1];
+        if (m.dev != hit.dev || m.inode != hit.inode) continue;
+        if (m.offset > hit.offset || (m.perms & PROT_READ) == 0) continue;
+        size_t file_span = 0;
+        uintptr_t vaddr_span = 0;
+        if (!validateElfHeaderAt(maps, m.start, &file_span, &vaddr_span)) continue;
+        const bool within_file = (hit.offset - m.offset) < file_span;
+        const bool within_vaddr = (vaddr_span > 0 && hit.start >= m.start &&
+                                   (hit.start - m.start) < vaddr_span);
+        if (!within_file && !within_vaddr) continue;
+        if (file_span > SIZE_MAX - m.offset) {
+            file_span = SIZE_MAX - m.offset;
+        }
+        out.dev = m.dev;
+        out.inode = m.inode;
+        out.header = m.start;
+        out.header_offset = m.offset;
+        out.file_span = file_span;
+        out.path = m.path;
+        return true;
     }
-    return hit;
+
+    // 4. Fallback for offset-0 mappings when header bytes are not readable.
+    for (const auto& m : maps) {
+        if (m.dev == hit.dev && m.inode == hit.inode && m.offset == 0) {
+            out.dev = m.dev;
+            out.inode = m.inode;
+            out.header = m.start;
+            out.header_offset = 0;
+            out.file_span = 0;
+            out.path = m.path;
+            return true;
+        }
+    }
+    out.dev = hit.dev;
+    out.inode = hit.inode;
+    out.header = hit.start;
+    out.header_offset = hit.offset;
+    out.file_span = 0;
+    out.path = hit.path;
+    return true;
 }
 
-bool lspltPatchRaw(dev_t dev, ino_t inode, const char* symbol, void* replacement, void** backup_out) {
-    void* backup = nullptr;
-    if (!lsplt::RegisterHook(dev, inode, symbol, replacement, &backup)) {
+bool lspltPatchRaw(dev_t dev, ino_t inode, uintptr_t header_offset, size_t file_span,
+                   const char* symbol, void* replacement, void** backup_out,
+                   bool is_unhook = false) {
+    auto maps = scan_map_infos();
+    struct ScopedWipeLspltMaps {
+        std::vector<lsplt::MapInfo>& v;
+        ~ScopedWipeLspltMaps() noexcept { wipe_map_infos(v); }
+    } wipe_maps{maps};
+
+    // Verify an exact LSPlt-eligible target exists BEFORE calling RegisterHook()
+    // so CommitHook() is guaranteed to consume the pending entry and never leave
+    // an unmatched request in g_pending_hooks.
+    bool has_target = false;
+    for (const auto& m : maps) {
+        const bool anon = m.path.empty() || m.path[0] == '[';
+        if (!m.is_private || (m.perms & PROT_READ) == 0 || anon) continue;
+        if (m.dev == dev && m.inode == inode && m.offset == header_offset) {
+            has_target = true;
+            break;
+        }
+    }
+    if (!has_target) {
+        LOGE("ZN pltHook %s: target (dev=%lu inode=%lu off=0x%zx) not mapped for LSPlt",
+             symbol, static_cast<unsigned long>(dev), static_cast<unsigned long>(inode),
+             static_cast<size_t>(header_offset));
+        return false;
+    }
+
+    if (backup_out != nullptr) {
+        __atomic_store_n(backup_out, nullptr, __ATOMIC_RELEASE);
+    }
+
+    bool registered = false;
+    if (header_offset != 0 && file_span > 0) {
+        registered = lsplt::RegisterHook(dev, inode, header_offset, file_span, symbol, replacement,
+                                         backup_out);
+    } else {
+        registered = lsplt::RegisterHook(dev, inode, symbol, replacement, backup_out);
+    }
+    if (!registered) {
         LOGE("ZN pltHook %s: RegisterHook failed", symbol);
         return false;
     }
-    if (!lsplt::CommitHook()) {
+    if (!lsplt::CommitHook(maps, is_unhook)) {
         LOGE("ZN pltHook %s: CommitHook failed", symbol);
         return false;
     }
     if (backup_out != nullptr) {
-        if (backup == nullptr) {
+        if (__atomic_load_n(backup_out, __ATOMIC_ACQUIRE) == nullptr) {
             LOGE("ZN pltHook %s: symbol not found in PLT", symbol);
             return false;
         }
-        __atomic_store_n(backup_out, backup, __ATOMIC_RELEASE);
     }
     return true;
 }
 
 #ifndef __riscv
-bool yukipltInstall(const znn::MapEntry& entry, uintptr_t base, const char* symbol,
+bool yukipltInstall(const PltImage& image, uintptr_t base, const char* symbol,
                     void* got_target, void** orig_out, PltChain& chain) {
     // Mark YukiPLT touched before the first C API entry point because even
     // yukiplt_c_image_containing latches the owning PID inside OperationGuard.
     g_yukiplt_used.store(true, std::memory_order_release);
 
-    yukiplt_c_image image{};
+    yukiplt_c_image yuki_image{};
     yukiplt_c_error err =
-        yukiplt_c_image_containing(reinterpret_cast<const void*>(entry.start), &image);
-    if (err.code != YUKIPLT_C_SUCCESS && base != 0 && base != entry.start) {
-        err = yukiplt_c_image_containing(reinterpret_cast<const void*>(base), &image);
+        yukiplt_c_image_containing(reinterpret_cast<const void*>(image.header), &yuki_image);
+    if (err.code != YUKIPLT_C_SUCCESS && base != 0 && base != image.header) {
+        err = yukiplt_c_image_containing(reinterpret_cast<const void*>(base), &yuki_image);
     }
     if (err.code != YUKIPLT_C_SUCCESS) {
         LOGW("ZN pltHook %s: YukiPLT could not resolve image %s (%s), falling back to LSPlt",
-             symbol, entry.path.c_str(), yukiplt_c_error_name(err.code));
+             symbol, image.path.c_str(), yukiplt_c_error_name(err.code));
         return false;
     }
 
     yukiplt_c_handle handle{0};
-    const yukiplt_c_selector sel = YUKIPLT_C_SELECTOR(symbol);
-    err = yukiplt_c_hook(&image, &sel, got_target, orig_out, &handle, nullptr);
-    if (err.code == YUKIPLT_C_SYMBOL_NOT_FOUND) {
-        // Retry with opt-in GLOB_DAT + APS2 packed relocation scan (e.g. -fno-plt targets).
-        handle.token = 0;
-        const yukiplt_c_function_selector fsel = YUKIPLT_C_FUNCTION_SELECTOR(symbol);
-        err = yukiplt_c_hook_function(&image, &fsel, got_target, orig_out, &handle, nullptr);
-    }
+    err = yukiplt_c_hook_symbol(&yuki_image, symbol, got_target, orig_out, nullptr, &handle,
+                                nullptr, 0, nullptr, nullptr);
     auto releaseHandle = [](yukiplt_c_handle& h) {
         if (h.token == 0) return;
         yukiplt_c_unhook(&h, nullptr, 0);
@@ -679,14 +1082,14 @@ bool yukipltInstall(const znn::MapEntry& entry, uintptr_t base, const char* symb
             __atomic_store_n(orig_out, nullptr, __ATOMIC_RELEASE);
         }
         LOGW("ZN pltHook %s: YukiPLT hook failed for %s (%s, errno=%d), falling back to LSPlt",
-             symbol, entry.path.c_str(), yukiplt_c_error_name(err.code), err.sys_errno);
+             symbol, image.path.c_str(), yukiplt_c_error_name(err.code), err.sys_errno);
         return false;
     }
 
     void* orig = orig_out != nullptr ? yukiplt_c_load_original(orig_out) : nullptr;
     if (orig == nullptr) {
         LOGW("ZN pltHook %s: YukiPLT returned null original for %s, falling back to LSPlt", symbol,
-             entry.path.c_str());
+             image.path.c_str());
         releaseHandle(handle);
         return false;
     }
@@ -697,29 +1100,44 @@ bool yukipltInstall(const znn::MapEntry& entry, uintptr_t base, const char* symb
     return true;
 }
 
-bool bytehookInstall(const znn::MapEntry& entry, const char* symbol, void* got_target,
+bool bytehookInstall(const PltImage& image, const char* symbol, void* got_target,
                      void** orig_out, PltChain& chain) {
+    if (image.header_offset != 0 || image.path.empty()) {
+        // ByteHook matches by pathname without an APK member offset; let LSPlt
+        // handle uncompressed .so inside APKs.
+        return false;
+    }
     if (!bytehookInit()) return false;
     if (orig_out != nullptr) {
         __atomic_store_n(orig_out, nullptr, __ATOMIC_RELEASE);
     }
+    auto ctx = std::make_unique<ByteHookCbCtx>();
+    ctx->orig_out.store(orig_out, std::memory_order_release);
     const bytehook_stub_t stub =
-        bytehook_hook_single(entry.path.c_str(), nullptr, symbol, got_target,
-                             bytehookHookedCallback, orig_out);
+        bytehook_hook_single(image.path.c_str(), nullptr, symbol, got_target,
+                             bytehookHookedCallback, ctx.get());
+    // Clear orig_out right after the synchronous hook pass so any future DSO reload
+    // callback on the live bh_task_t can never write into a caller stack temporary.
+    ctx->orig_out.store(nullptr, std::memory_order_release);
     if (stub == nullptr) {
         LOGW("ZN pltHook %s: bytehook_hook_single failed for %s, falling back to LSPlt",
-             symbol, entry.path.c_str());
+             symbol, image.path.c_str());
         return false;
     }
+    const bool ok = ctx->ok.load(std::memory_order_acquire);
     void* orig = orig_out != nullptr ? __atomic_load_n(orig_out, __ATOMIC_ACQUIRE) : nullptr;
-    if (orig == nullptr) {
-        LOGW("ZN pltHook %s: ByteHook found no matching relocation in %s, falling back to LSPlt",
-             symbol, entry.path.c_str());
+    if (!ok || orig == nullptr) {
+        LOGW("ZN pltHook %s: ByteHook failed to patch %s (ok=%d), falling back to LSPlt",
+             symbol, image.path.c_str(), ok ? 1 : 0);
         bytehook_unhook(stub);
+        if (orig_out != nullptr) {
+            __atomic_store_n(orig_out, nullptr, __ATOMIC_RELEASE);
+        }
         return false;
     }
     chain.backend = PltEngine::kByteHook;
     chain.bh_stub = stub;
+    chain.bh_ctx = std::move(ctx);
     chain.real_orig = orig;
     return true;
 }
@@ -741,16 +1159,16 @@ const char* pltEngineName(PltEngine e) {
 }
 #endif
 
-bool installPltBackend(const znn::MapEntry& entry, uintptr_t base, const char* symbol,
+bool installPltBackend(const PltImage& image, uintptr_t base, const char* symbol,
                        void* got_target, void** orig_out, PltChain& chain) {
 #ifndef __riscv
     const PltEngine engine = getPltEngine();
     if (engine == PltEngine::kYukiPlt) {
-        if (yukipltInstall(entry, base, symbol, got_target, orig_out, chain)) {
+        if (yukipltInstall(image, base, symbol, got_target, orig_out, chain)) {
             return true;
         }
     } else if (engine == PltEngine::kByteHook) {
-        if (bytehookInstall(entry, symbol, got_target, orig_out, chain)) {
+        if (bytehookInstall(image, symbol, got_target, orig_out, chain)) {
             return true;
         }
     }
@@ -758,7 +1176,8 @@ bool installPltBackend(const znn::MapEntry& entry, uintptr_t base, const char* s
     (void) base;
 #endif
 
-    if (lspltPatchRaw(entry.dev, entry.inode, symbol, got_target, orig_out)) {
+    if (lspltPatchRaw(image.dev, image.inode, image.header_offset, image.file_span, symbol,
+                      got_target, orig_out)) {
         chain.backend = PltEngine::kLsplt;
         chain.real_orig = __atomic_load_n(orig_out, __ATOMIC_ACQUIRE);
         return true;
@@ -770,6 +1189,17 @@ bool uninstallPltBackend(const PltKey& key, PltChain& chain) {
 #ifndef __riscv
     if (chain.backend == PltEngine::kYukiPlt && chain.yuki_handle.token != 0) {
         const yukiplt_c_error err = yukiplt_c_unhook(&chain.yuki_handle, nullptr, 0);
+        if (err.code == YUKIPLT_C_FORK_CHILD_UNAVAILABLE) {
+            LOGW("ZN pltHook %s: yukiplt_c_unhook unavailable in fork child, falling back to LSPlt",
+                 key.symbol.c_str());
+            if (lspltPatchRaw(key.dev, key.inode, key.header_offset, chain.file_span,
+                              key.symbol.c_str(), chain.real_orig, nullptr, /*is_unhook=*/true)) {
+                chain.yuki_handle.token = 0;
+                chain.backend = PltEngine::kLsplt;
+                return true;
+            }
+            return false;
+        }
         if (err.code != YUKIPLT_C_SUCCESS && err.code != YUKIPLT_C_IMAGE_INVALIDATED) {
             LOGE("ZN pltHook %s: yukiplt_c_unhook failed: %s (errno=%d)", key.symbol.c_str(),
                  yukiplt_c_error_name(err.code), err.sys_errno);
@@ -784,10 +1214,12 @@ bool uninstallPltBackend(const PltKey& key, PltChain& chain) {
             return false;
         }
         chain.bh_stub = nullptr;
+        chain.bh_ctx.reset();
         return true;
     }
 #endif
-    return lspltPatchRaw(key.dev, key.inode, key.symbol.c_str(), chain.real_orig, nullptr);
+    return lspltPatchRaw(key.dev, key.inode, key.header_offset, chain.file_span,
+                         key.symbol.c_str(), chain.real_orig, nullptr, /*is_unhook=*/true);
 }
 
 void trimYukiStorageIfIdleLocked() {
@@ -802,58 +1234,26 @@ void trimYukiStorageIfIdleLocked() {
 }
 
 // Retargets the active GOT slot to `new_got_target` while keeping the owning backend
-// consistent. For YukiPLT / ByteHook, unhooking first restores `real_orig` so:
-//   1. Re-installing via the same backend preserves its no-mremap RELRO stealth and
-//      supports `-fno-plt` / GLOB_DAT symbols that LSPlt does not patch.
-//   2. ByteHook's per-symbol switch entry is released instead of leaking DUP failures.
-//   3. Any LSPlt fallback snapshots the clean `real_orig` page so final unhook can
-//      still restore LSPlt's `info.backup` without leaking a PROT_NONE RELRO VMA.
-bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const char* symbol,
+// consistent. For YukiPLT, uses atomic in-place yukiplt_c_rebind() so concurrent
+// threads never observe a transient unhook->rehook window. For ByteHook, unhooking
+// first releases the per-symbol switch entry cleanly before reinstalling.
+bool retargetPltBackendLocked(const PltImage& image, uintptr_t base, const char* symbol,
                               void* new_got_target, void** prev_got_out, PltChain& chain) {
+    (void)base;
 #ifndef __riscv
     void* prev_handler = chain.nodes.front().handler;
     if (chain.backend == PltEngine::kYukiPlt && chain.yuki_handle.token != 0) {
-        const yukiplt_c_error err = yukiplt_c_unhook(&chain.yuki_handle, nullptr, 0);
-        if (err.code != YUKIPLT_C_SUCCESS && err.code != YUKIPLT_C_IMAGE_INVALIDATED) {
-            LOGE("ZN pltHook %s: yukiplt_c_unhook before retarget failed: %s (errno=%d)", symbol,
-                 yukiplt_c_error_name(err.code), err.sys_errno);
-            return false;
-        }
-        chain.yuki_handle.token = 0;
-
-        PltChain reinstalled;
-        void* rehook_orig = nullptr;
-        if (yukipltInstall(entry, base, symbol, new_got_target, &rehook_orig, reinstalled)) {
-            chain.backend = PltEngine::kYukiPlt;
-            chain.yuki_handle = reinstalled.yuki_handle;
+        const yukiplt_c_error err = yukiplt_c_rebind(&chain.yuki_handle, new_got_target, nullptr,
+                                                     nullptr, 0, nullptr);
+        if (err.code == YUKIPLT_C_SUCCESS) {
             if (prev_got_out != nullptr) *prev_got_out = prev_handler;
             return true;
         }
-
-        void* lsplt_prev = nullptr;
-        if (lspltPatchRaw(entry.dev, entry.inode, symbol, new_got_target, &lsplt_prev)) {
-            chain.backend = PltEngine::kLsplt;
-            trimYukiStorageIfIdleLocked();
-            if (prev_got_out != nullptr) *prev_got_out = prev_handler;
-            return true;
-        }
-
-        // Best-effort rollback so the existing first hook remains active on error.
-        rehook_orig = nullptr;
-        if (yukipltInstall(entry, base, symbol, prev_handler, &rehook_orig, reinstalled)) {
-            chain.yuki_handle = reinstalled.yuki_handle;
-        } else if (lspltPatchRaw(entry.dev, entry.inode, symbol, prev_handler, &lsplt_prev)) {
-            chain.backend = PltEngine::kLsplt;
-            trimYukiStorageIfIdleLocked();
-        } else {
-            // Original YukiPLT handle was already unhooked; clear dead state so
-            // trimYukiStorageIfIdleLocked() and future teardown do not see a stale handle.
-            chain.yuki_handle.token = 0;
-            chain.backend = PltEngine::kLsplt;
-            trimYukiStorageIfIdleLocked();
-            LOGE("ZN pltHook %s: retarget and rollback both failed; cleared dead YukiPLT handle",
-                 symbol);
-        }
+        LOGE("ZN pltHook %s: yukiplt_c_rebind failed: %s (errno=%d)", symbol,
+             yukiplt_c_error_name(err.code), err.sys_errno);
+        // Leave chain.yuki_handle intact (kInstalled with prev_handler still active,
+        // or kIndeterminate for later recovery on uninstallPltBackend()); do not zero
+        // the token and do not fall back to lspltPatchRaw.
         return false;
     }
 
@@ -863,18 +1263,21 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
             return false;
         }
         chain.bh_stub = nullptr;
+        chain.bh_ctx.reset();
 
         PltChain reinstalled;
         void* rehook_orig = nullptr;
-        if (bytehookInstall(entry, symbol, new_got_target, &rehook_orig, reinstalled)) {
+        if (bytehookInstall(image, symbol, new_got_target, &rehook_orig, reinstalled)) {
             chain.backend = PltEngine::kByteHook;
             chain.bh_stub = reinstalled.bh_stub;
+            chain.bh_ctx = std::move(reinstalled.bh_ctx);
             if (prev_got_out != nullptr) *prev_got_out = prev_handler;
             return true;
         }
 
         void* lsplt_prev = nullptr;
-        if (lspltPatchRaw(entry.dev, entry.inode, symbol, new_got_target, &lsplt_prev)) {
+        if (lspltPatchRaw(image.dev, image.inode, image.header_offset, image.file_span, symbol,
+                          new_got_target, &lsplt_prev)) {
             chain.backend = PltEngine::kLsplt;
             if (prev_got_out != nullptr) *prev_got_out = prev_handler;
             return true;
@@ -882,13 +1285,16 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
 
         // Best-effort rollback so the existing first hook remains active on error.
         rehook_orig = nullptr;
-        if (bytehookInstall(entry, symbol, prev_handler, &rehook_orig, reinstalled)) {
+        if (bytehookInstall(image, symbol, prev_handler, &rehook_orig, reinstalled)) {
             chain.bh_stub = reinstalled.bh_stub;
-        } else if (lspltPatchRaw(entry.dev, entry.inode, symbol, prev_handler, &lsplt_prev)) {
+            chain.bh_ctx = std::move(reinstalled.bh_ctx);
+        } else if (lspltPatchRaw(image.dev, image.inode, image.header_offset, image.file_span,
+                                 symbol, prev_handler, &lsplt_prev)) {
             chain.backend = PltEngine::kLsplt;
         } else {
             // Original ByteHook stub was already unhooked; clear dead state cleanly.
             chain.bh_stub = nullptr;
+            chain.bh_ctx.reset();
             chain.backend = PltEngine::kLsplt;
             LOGE("ZN pltHook %s: retarget and rollback both failed; cleared dead ByteHook stub",
                  symbol);
@@ -896,11 +1302,11 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
         return false;
     }
 #else
-    (void) base;
     (void) chain;
 #endif
     void* patched_prev = nullptr;
-    if (!lspltPatchRaw(entry.dev, entry.inode, symbol, new_got_target, &patched_prev)) {
+    if (!lspltPatchRaw(image.dev, image.inode, image.header_offset, image.file_span, symbol,
+                       new_got_target, &patched_prev)) {
         return false;
     }
     if (prev_got_out != nullptr) *prev_got_out = patched_prev;
@@ -959,15 +1365,56 @@ PltEngine getPltEngine() {
 #ifndef __riscv
 // Protected by pltMutex(), held continuously from prepareFork() through afterFork*().
 bool g_fork_yuki_prepared = false;
+bool g_yuki_atfork_armed = false;
+
+void yukiAtForkPrepare() {
+    g_yuki_atfork_armed = prepareFork();
+}
+
+void yukiAtForkParent() {
+    if (g_yuki_atfork_armed) {
+        g_yuki_atfork_armed = false;
+        afterForkParent();
+    }
+}
+
+void yukiAtForkChild() {
+    if (g_yuki_atfork_armed) {
+        g_yuki_atfork_armed = false;
+        afterForkChild();
+    }
+}
+
+void registerYukiAtForkIfNeeded() {
+    if (!g_yukiplt_used.load(std::memory_order_acquire) ||
+        g_yukiplt_atfork_registered.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::call_once(g_yukiplt_atfork_once, [] {
+        pthread_atfork(yukiAtForkPrepare, yukiAtForkParent, yukiAtForkChild);
+        g_yukiplt_atfork_registered.store(true, std::memory_order_release);
+    });
+}
 #endif
+
+// Re-entrancy guard: tracks the TID currently holding the fork lock hierarchy so
+// nested fork handlers (e.g. libandroid_runtime.so:fork() calling prepareFork()
+// followed by libc fork() invoking pthread_atfork handlers on the same thread) do
+// not self-deadlock while concurrent threads still synchronize on pltMutex().
+std::atomic<pid_t> g_fork_lock_owner{0};
 
 // Lock hierarchy (strictly preserved across all call paths and clean.cpp):
 //   pltMutex() -> inlineMutex() -> StubPool::mutex() -> yukiplt_c_prepare_fork()
 //                                  (and StubPool::mutex() -> CfiGranuleRefTable::lock)
 bool prepareFork() {
+    const pid_t tid = static_cast<pid_t>(syscall(__NR_gettid));
+    if (g_fork_lock_owner.load(std::memory_order_acquire) == tid) {
+        return false;
+    }
     pltMutex().lock();
     inlineMutex().lock();
     StubPool::mutex().lock();
+    g_fork_lock_owner.store(tid, std::memory_order_release);
 #ifndef __riscv
     g_fork_yuki_prepared = false;
     if (g_yukiplt_used.load(std::memory_order_acquire)) {
@@ -990,6 +1437,7 @@ void afterForkParent() {
         yukiplt_c_after_fork_parent();
     }
 #endif
+    g_fork_lock_owner.store(0, std::memory_order_release);
     StubPool::mutex().unlock();
     inlineMutex().unlock();
     pltMutex().unlock();
@@ -1002,6 +1450,7 @@ void afterForkChild() {
         yukiplt_c_after_fork_child();
     }
 #endif
+    g_fork_lock_owner.store(0, std::memory_order_release);
     StubPool::mutex().unlock();
     inlineMutex().unlock();
     pltMutex().unlock();
@@ -1009,17 +1458,20 @@ void afterForkChild() {
 
 bool hasActiveHooks() {
 #ifndef __riscv
-    // Once bytehook_init() succeeds, ByteHook installs process-global hub/signal state
-    // backed by code and data inside libzygisk.so; unmapping libzygisk.so afterwards
-    // would leave dangling global handlers even after individual stubs are unhooked.
-    if (g_bytehook_init_result == 0) return true;
+    // Once bytehook_init() is attempted, ByteHook installs process-global signal
+    // handlers (bytesig_handler for SIGSEGV/SIGBUS inside libzygisk.so .text) even
+    // if bh_cfi_disable_slowpath() later fails; unmapping libzygisk.so afterwards
+    // would leave dangling global handlers.
+    if (g_bytehook_attempted.load(std::memory_order_acquire) || g_bytehook_init_result == 0) {
+        return true;
+    }
 #endif
-    {
-        std::lock_guard<std::mutex> lk(inlineMutex());
+    if (std::mutex* m = tryGetHeapMutex(g_inline_mutex_ptr)) {
+        std::lock_guard<std::mutex> lk(*m);
         if (!g_inline_chains.empty() || !g_direct_inline_targets.empty()) return true;
     }
-    {
-        std::lock_guard<std::mutex> lk(pltMutex());
+    if (std::mutex* m = tryGetHeapMutex(g_plt_mutex_ptr)) {
+        std::lock_guard<std::mutex> lk(*m);
         if (!g_plt_chains.empty()) return true;
     }
     return false;
@@ -1028,13 +1480,32 @@ bool hasActiveHooks() {
 void trimIdleStorage() {
 #ifndef __riscv
     if (!g_yukiplt_used.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(pltMutex());
+    std::mutex* m = tryGetHeapMutex(g_plt_mutex_ptr);
+    if (m == nullptr) {
+        yukiplt_c_trim_idle_storage();
+        return;
+    }
+    std::lock_guard<std::mutex> lk(*m);
     trimYukiStorageIfIdleLocked();
 #endif
 }
 
-bool inlineHook(void* target, void* addr, void** original) {
+void withHookLocksHeld(void (*fn)(void* arg), void* arg) {
+    if (fn == nullptr) return;
+    std::lock_guard<std::mutex> plt_lk(pltMutex());
+    std::lock_guard<std::mutex> inline_lk(inlineMutex());
+    std::lock_guard<std::mutex> stub_lk(StubPool::mutex());
+    fn(arg);
+}
+
+bool inlineHook(void* target, void* addr, void** original, void* caller_addr) {
     if (!target || !addr) return false;
+    if (original != nullptr &&
+        (reinterpret_cast<uintptr_t>(original) % alignof(void*)) != 0) {
+        LOGE("ZN inlineHook %p: misaligned original pointer %p", target,
+             static_cast<const void*>(original));
+        return false;
+    }
 
     const uintptr_t key = normalizeTargetKey(target);
     std::lock_guard<std::mutex> lk(inlineMutex());
@@ -1063,9 +1534,9 @@ bool inlineHook(void* target, void* addr, void** original) {
         // Publish *original before switching the head so a concurrent thread entering
         // `addr` immediately observes a valid trampoline to the previous hook.
         if (original != nullptr) {
-            *original = next_slot.code;
+            __atomic_store_n(original, next_slot.code, __ATOMIC_RELEASE);
         }
-        chain.nodes.push_front(InlineNode{addr, next_slot});
+        chain.nodes.push_front(InlineNode{addr, next_slot, caller_addr});
         __atomic_store_n(chain.head_slot.data, addr, __ATOMIC_RELEASE);
 
         LOGI("ZN inlineHook %p: chained handler %p (depth=%zu)", target, addr, chain.nodes.size());
@@ -1079,11 +1550,12 @@ bool inlineHook(void* target, void* addr, void** original) {
         LOGW("ZN inlineHook %p: stub pool unavailable, falling back to direct hook", target);
 #ifndef __riscv
         g_dobby_patch_ok = true;
-#endif
-        const bool direct_ok =
-            DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(addr),
-                      reinterpret_cast<dobby_dummy_func_t*>(original)) == RT_SUCCESS;
-#ifndef __riscv
+        bool direct_ok = false;
+        {
+            ScopedDobbyPageProtGuard prot_guard(target);
+            direct_ok = DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(addr),
+                                  reinterpret_cast<dobby_dummy_func_t*>(original)) == RT_SUCCESS;
+        }
         if (direct_ok && !g_dobby_patch_ok) {
             g_skip_dobby_patch = true;
             DobbyDestroy(target);
@@ -1091,6 +1563,10 @@ bool inlineHook(void* target, void* addr, void** original) {
             if (original != nullptr) *original = nullptr;
             return false;
         }
+#else
+        const bool direct_ok =
+            DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(addr),
+                      reinterpret_cast<dobby_dummy_func_t*>(original)) == RT_SUCCESS;
 #endif
         if (direct_ok) {
             g_direct_inline_targets.insert(key);
@@ -1101,14 +1577,16 @@ bool inlineHook(void* target, void* addr, void** original) {
     // Pre-publish *original and let Dobby write the relocated trampoline directly into
     // *next_slot.data BEFORE routing->Commit() patches `target`.
     if (original != nullptr) {
-        *original = next_slot.code;
+        __atomic_store_n(original, next_slot.code, __ATOMIC_RELEASE);
     }
 #ifndef __riscv
     g_dobby_patch_ok = true;
-#endif
-    const int hook_rc = DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(head_slot.code),
-                                  reinterpret_cast<dobby_dummy_func_t*>(next_slot.data));
-#ifndef __riscv
+    int hook_rc = RT_FAILED;
+    {
+        ScopedDobbyPageProtGuard prot_guard(target);
+        hook_rc = DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(head_slot.code),
+                            reinterpret_cast<dobby_dummy_func_t*>(next_slot.data));
+    }
     if (hook_rc == RT_SUCCESS && !g_dobby_patch_ok) {
         g_skip_dobby_patch = true;
         DobbyDestroy(target);
@@ -1117,6 +1595,9 @@ bool inlineHook(void* target, void* addr, void** original) {
         LOGE("ZN inlineHook %p: code patch failed (execmem/execmod denied)", target);
         return false;
     }
+#else
+    const int hook_rc = DobbyHook(target, reinterpret_cast<dobby_dummy_func_t>(head_slot.code),
+                                  reinterpret_cast<dobby_dummy_func_t*>(next_slot.data));
 #endif
     if (hook_rc != RT_SUCCESS) {
         if (original != nullptr) *original = nullptr;
@@ -1129,7 +1610,7 @@ bool inlineHook(void* target, void* addr, void** original) {
     chain.raw_target = target;
     chain.real_orig = real_orig;
     chain.head_slot = head_slot;
-    chain.nodes.push_front(InlineNode{addr, next_slot});
+    chain.nodes.push_front(InlineNode{addr, next_slot, caller_addr});
     g_inline_chains.emplace(key, std::move(chain));
 
     LOGI("ZN inlineHook %p: installed chain head %p (real_orig=%p)", target, addr, real_orig);
@@ -1195,16 +1676,24 @@ bool inlineUnhook(void* target, void* caller_addr) {
     }
 
     size_t remove_idx = 0;
-    if (chain.nodes.size() > 1 && caller_addr != nullptr) {
+    if (caller_addr != nullptr) {
         auto maps = znn::parseMaps("self");
         ScopedWipeMapEntries wipe_maps{maps};
         const DsoIdentity caller_dso = identifyDso(caller_addr, &maps);
         if (caller_dso.valid()) {
+            remove_idx = chain.nodes.size();
             for (size_t i = 0; i < chain.nodes.size(); ++i) {
-                if (identifyDso(chain.nodes[i].handler, &maps) == caller_dso) {
+                if (identifyDso(chain.nodes[i].handler, &maps) == caller_dso ||
+                    (chain.nodes[i].installer_caller != nullptr &&
+                     identifyDso(chain.nodes[i].installer_caller, &maps) == caller_dso)) {
                     remove_idx = i;
                     break;
                 }
+            }
+            if (remove_idx == chain.nodes.size()) {
+                LOGW("ZN inlineUnhook %p: caller %p does not own any hook in chain", target,
+                     caller_addr);
+                return false;
             }
         }
     }
@@ -1251,18 +1740,40 @@ bool inlineUnhook(void* target, void* caller_addr) {
 
 bool pltHook(void* base, const char* symbol, void* hook, void** original) {
     if (!base || !symbol || !hook) return false;
-
-    const uintptr_t b = reinterpret_cast<uintptr_t>(base);
-    auto maps = znn::parseMaps("self");
-    ScopedWipeMapEntries wipe_maps{maps};
-    const znn::MapEntry* entry = findTargetEntry(maps, b);
-    if (!entry) {
-        LOGE("ZN pltHook %s: base %p not found in maps", symbol, base);
+    if (original != nullptr &&
+        (reinterpret_cast<uintptr_t>(original) % alignof(void*)) != 0) {
+        LOGE("ZN pltHook %s: misaligned original pointer %p", symbol,
+             static_cast<const void*>(original));
         return false;
     }
 
-    const PltKey key{entry->dev, entry->inode, std::string(symbol)};
-    LOGI("ZN pltHook base=%p symbol=%s (path=%s)", base, symbol, entry->path.c_str());
+    const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+    PltImage image;
+    struct ScopedWipeImagePath {
+        std::string& p;
+        ~ScopedWipeImagePath() noexcept { wipe_buffer(p); }
+    } wipe_image_path{image.path};
+    {
+        auto maps = znn::parseMaps("self");
+        ScopedWipeMapEntries wipe_maps{maps};
+        if (!resolvePltImage(maps, b, image)) {
+            LOGE("ZN pltHook %s: base %p not found in maps", symbol, base);
+            return false;
+        }
+    }
+
+    const PltKey key{image.dev, image.inode, image.header_offset, image.header,
+                     std::string(symbol)};
+    LOGI("ZN pltHook base=%p symbol=%s (path=%s, off=0x%zx)", base, symbol, image.path.c_str(),
+         static_cast<size_t>(image.header_offset));
+
+#ifndef __riscv
+    // Register one-time pthread_atfork AFTER pltMutex() unlocks so we never invert
+    // lock order against Bionic's internal atfork_list lock during a concurrent fork().
+    struct ScopedYukiAtForkRegister {
+        ~ScopedYukiAtForkRegister() { registerYukiAtForkIfNeeded(); }
+    } register_yuki_atfork;
+#endif
 
     std::lock_guard<std::mutex> lk(pltMutex());
 
@@ -1287,6 +1798,10 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
                 const bool was_yuki = (chain.backend == PltEngine::kYukiPlt);
                 const bool ok = uninstallPltBackend(key, chain);
                 if (!ok) {
+                    if (chain.uses_stub) {
+                        __atomic_store_n(chain.head_slot.data, chain.nodes[0].handler,
+                                         __ATOMIC_RELEASE);
+                    }
                     LOGW("ZN pltHook %s: backend uninstall failed; retaining chain tracking",
                          symbol);
                     return false;
@@ -1321,7 +1836,7 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
                 // other modules' saved direct function pointers.
                 if (i == 0) {
                     void* restore_to = chain.nodes[0].direct_prev;
-                    if (!retargetPltBackendLocked(*entry, b, symbol, restore_to, nullptr, chain)) {
+                    if (!retargetPltBackendLocked(image, b, symbol, restore_to, nullptr, chain)) {
                         return false;
                     }
                     chain.nodes.pop_front();
@@ -1333,7 +1848,7 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
             }
         }
 
-        // 2. New module hooking the same (dev, inode, symbol).
+        // 2. New module hooking the same (dev, inode, header_offset, header, symbol).
         if (chain.uses_stub && hook == chain.head_slot.code) {
             LOGW("ZN pltHook %s: rejecting recursive handler %p", symbol, hook);
             return false;
@@ -1352,7 +1867,9 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
                 LOGE("ZN pltHook %s: failed to allocate chain slot", symbol);
                 return false;
             }
-            if (original != nullptr) *original = next_slot.code;
+            if (original != nullptr) {
+                __atomic_store_n(original, next_slot.code, __ATOMIC_RELEASE);
+            }
             chain.nodes.push_front(PltNode{hook, next_slot, nullptr});
             __atomic_store_n(chain.head_slot.data, hook, __ATOMIC_RELEASE);
             LOGI("ZN pltHook %s: chained handler %p (depth=%zu)", symbol, hook, chain.nodes.size());
@@ -1369,9 +1886,13 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
             StubSlot next_slot = head_slot ? StubPool::alloc(first_handler) : StubSlot{};
             if (head_slot && next_slot) {
                 void* saved_orig_out = (original != nullptr) ? *original : nullptr;
-                if (original != nullptr) *original = next_slot.code;
-                if (!retargetPltBackendLocked(*entry, b, symbol, head_slot.code, nullptr, chain)) {
-                    if (original != nullptr) *original = saved_orig_out;
+                if (original != nullptr) {
+                    __atomic_store_n(original, next_slot.code, __ATOMIC_RELEASE);
+                }
+                if (!retargetPltBackendLocked(image, b, symbol, head_slot.code, nullptr, chain)) {
+                    if (original != nullptr) {
+                        __atomic_store_n(original, saved_orig_out, __ATOMIC_RELEASE);
+                    }
                     return false;
                 }
                 chain.uses_stub = true;
@@ -1385,25 +1906,39 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
         }
 
         // No-execmem fallback: directly chain GOT (LIFO unhook only).
+        // Pre-publish *original BEFORE patching GOT so a concurrent caller entering
+        // `hook` immediately observes the previous handler rather than null/stale.
+        void* expected_prev = chain.nodes.front().handler;
+        void* saved_orig_out = (original != nullptr) ? *original : nullptr;
+        if (original != nullptr) {
+            __atomic_store_n(original, expected_prev, __ATOMIC_RELEASE);
+        }
         void* prev_got = nullptr;
-        if (!retargetPltBackendLocked(*entry, b, symbol, hook, &prev_got, chain)) {
+        if (!retargetPltBackendLocked(image, b, symbol, hook, &prev_got, chain)) {
+            if (original != nullptr) {
+                __atomic_store_n(original, saved_orig_out, __ATOMIC_RELEASE);
+            }
             return false;
         }
-        if (original != nullptr) *original = prev_got;
-        chain.nodes.push_front(PltNode{hook, {}, prev_got});
+        void* actual_prev = prev_got != nullptr ? prev_got : expected_prev;
+        if (original != nullptr && actual_prev != expected_prev) {
+            __atomic_store_n(original, actual_prev, __ATOMIC_RELEASE);
+        }
+        chain.nodes.push_front(PltNode{hook, {}, actual_prev});
         LOGI("ZN pltHook %s: direct-chained handler %p (depth=%zu)", symbol, hook,
              chain.nodes.size());
         return true;
     }
 
-    // First hook for this (dev, inode, symbol): patch GOT directly without touching
-    // StubPool so single-module PLT hooks allocate zero RX/RW stub pages and incur
-    // no extra indirect branch. A second hook on the same key lazily upgrades above.
+    // First hook for this (dev, inode, header_offset, header, symbol): patch GOT directly
+    // without touching StubPool so single-module PLT hooks allocate zero RX/RW stub pages
+    // and incur no extra indirect branch. A second hook on the same key lazily upgrades above.
     PltChain chain;
+    chain.file_span = image.file_span;
     void* direct_orig = nullptr;
     void** orig_slot = (original != nullptr) ? original : &direct_orig;
-    *orig_slot = nullptr;
-    if (!installPltBackend(*entry, b, symbol, hook, orig_slot, chain)) {
+    __atomic_store_n(orig_slot, nullptr, __ATOMIC_RELEASE);
+    if (!installPltBackend(image, b, symbol, hook, orig_slot, chain)) {
         return false;
     }
     void* real_orig = chain.real_orig;

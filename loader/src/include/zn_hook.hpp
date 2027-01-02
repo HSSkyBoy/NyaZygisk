@@ -34,6 +34,11 @@ bool hasActiveHooks();
 // has no active hooks remaining (no-op if YukiPLT was never initialized).
 void trimIdleStorage();
 
+// Invokes `fn(arg)` while holding pltMutex() -> inlineMutex() -> StubPool::mutex()
+// in canonical lock order, serializing resident .data/.bss mremap against concurrent
+// hook mutations.
+void withHookLocksHeld(void (*fn)(void* arg), void* arg);
+
 // Multi-module chain-capable PLT hook. Calling with hook == previously returned
 // *original unhooks that module's entry without disrupting other modules in the chain.
 bool pltHook(void* base, const char* symbol, void* hook, void** original);
@@ -41,7 +46,7 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original);
 // Multi-module chain-capable inline hook. Multiple modules may hook the same target
 // address; each receives an *original trampoline that chains to the previous hook
 // (and ultimately to the relocated original function).
-bool inlineHook(void* target, void* addr, void** original);
+bool inlineHook(void* target, void* addr, void** original, void* caller_addr = nullptr);
 
 // Unhooks a single module's inline hook on `target` (matching `caller_addr`'s DSO
 // when multiple hooks are stacked, or popping the latest hook otherwise). Calls the

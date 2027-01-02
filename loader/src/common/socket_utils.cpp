@@ -101,7 +101,7 @@ void* recv_fds(int sockfd, char* cmsgbuf, size_t bufsz, int cnt) {
     // --- IO Failed or Stream Desync ---
     if (rec != static_cast<ssize_t>(sizeof(dummy_data))) {
         PLOGE("recv_fds: IO failure. Read %zd bytes, expected %zu", rec, sizeof(dummy_data));
-        if (rec > 0) close_attached_fds(&msg);
+        if (rec >= 0) close_attached_fds(&msg);
         return nullptr;
     }
 
@@ -183,7 +183,7 @@ bool write_string(int fd, std::string_view str) {
 }
 
 int recv_fd(int sockfd) {
-    char cmsgbuf[CMSG_SPACE(sizeof(int))] = {};
+    alignas(struct cmsghdr) char cmsgbuf[CMSG_SPACE(sizeof(int))] = {};
 
     void* data = recv_fds(sockfd, cmsgbuf, sizeof(cmsgbuf), 1);
     if (data == nullptr) return -1;

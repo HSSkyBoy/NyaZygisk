@@ -5,8 +5,8 @@
 using namespace std::string_view_literals;
 
 void file_readline(bool trim, FILE *fp, const std::function<bool(std::string_view)> &fn) {
-    size_t len = 1024;
-    char *buf = (char *) malloc(len);
+    size_t len = 0;
+    char *buf = nullptr;
     char *start;
     ssize_t read;
     while ((read = getline(&buf, &len, fp)) >= 0) {

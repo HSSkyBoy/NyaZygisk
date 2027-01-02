@@ -252,6 +252,9 @@ void loadAllModules(unsigned char connect_retry) {
     // one module fell back to the system loader.
     if (system_loaded > 0) {
         clean_linker_trace(kZnModuleMemfdName, system_loaded, system_unloaded, /*unload_soinfo=*/true);
+        if (system_unloaded > 0) {
+            clean_libc_trace();
+        }
     }
 }
 
@@ -296,19 +299,23 @@ bool loadModulesFromBootstrapFd(int boot_fd) {
 
     for (size_t i = 0; i < count; ++i) {
         std::string lib_path = socket_utils::read_string(boot_fd);
+        if (lib_path.empty()) {
+            LOGE("ZN bootstrap: failed to read lib_path for module %zu/%zu", i, count);
+            break;
+        }
         uint8_t companion = socket_utils::read_u8(boot_fd);
         int lib_fd = socket_utils::recv_fd(boot_fd);
         int broker_fd = -1;
-        if (companion) {
+        if (companion && lib_fd >= 0) {
             uint8_t has_broker = socket_utils::read_u8(boot_fd);
             if (has_broker) {
                 broker_fd = socket_utils::recv_fd(boot_fd);
             }
         }
-        if (lib_path.empty() || lib_fd < 0) {
-            if (lib_fd >= 0) close(lib_fd);
+        if (lib_fd < 0) {
+            LOGE("ZN bootstrap: failed to receive lib_fd for %s", lib_path.c_str());
             if (broker_fd >= 0) close(broker_fd);
-            continue;
+            break;
         }
         BootItem item;
         item.entry = zygiskd::ZnPlanEntry(std::move(lib_path), companion != 0, lib_fd);
@@ -354,6 +361,9 @@ bool loadModulesFromBootstrapFd(int boot_fd) {
         const bool dropped_staged = Linker::dropSoPath("zn_libs", true);
         const bool dropped = dropped_memfd || dropped_staged;
         Linker::resetCounters(system_loaded, dropped ? system_loaded : system_unloaded);
+        if (system_unloaded > 0) {
+            clean_libc_trace();
+        }
     }
     return true;
 }

@@ -3,6 +3,7 @@
 #include <linux/un.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -102,10 +103,33 @@ size_t GetSockSalt(char *out, size_t out_cap) noexcept {
     }
     return len;
 }
-}  // namespace
 
-static constants::ShmLayout *g_shm_base = nullptr;
-static bool g_shm_init_attempted = false;
+// Heap-allocated SHM state so anonymous_memory mremap of libzygisk.so's .bss
+// never tears a live FUTEX_PRIVATE word and concurrent GetProcessFlags /
+// UnmapSharedMemory calls stay serialized.
+struct ShmState {
+    std::mutex lock;
+    constants::ShmLayout *base = nullptr;
+    bool init_attempted = false;
+    bool unmapped = false;
+};
+
+std::atomic<ShmState *> g_shm_state_ptr{nullptr};
+std::atomic<bool> g_shm_mapped{false};
+
+ShmState &GetShmState() {
+    ShmState *s = g_shm_state_ptr.load(std::memory_order_acquire);
+    if (s != nullptr) return *s;
+    auto *fresh = new ShmState();
+    ShmState *expected = nullptr;
+    if (g_shm_state_ptr.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+        return *fresh;
+    }
+    delete fresh;
+    return *expected;
+}
+}  // namespace
 
 void Init(const char *path) {
     g_sock_salt_enc.fill(0);
@@ -148,10 +172,16 @@ void Init(const char *path) {
 }
 
 void UnmapSharedMemory() {
-    if (g_shm_base) {
-        munmap(g_shm_base, sizeof(constants::ShmLayout));
-        g_shm_base = nullptr;
+    ShmState *state = g_shm_state_ptr.load(std::memory_order_acquire);
+    if (state == nullptr) return;
+    std::lock_guard<std::mutex> lk(state->lock);
+    if (state->base != nullptr) {
+        munmap(state->base, sizeof(constants::ShmLayout));
+        state->base = nullptr;
     }
+    state->init_attempted = true;
+    state->unmapped = true;
+    g_shm_mapped.store(false, std::memory_order_release);
 }
 
 size_t GetTmpPath(char *out, size_t out_cap) {
@@ -231,18 +261,27 @@ int Connect(uint8_t retry) {
         offsetof(struct sockaddr_un, sun_path) + 1 + static_cast<size_t>(name_len));
 
     while (retry--) {
-        UniqueFd fd{socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
-        if (!fd) {
-            return -1;
+        int eintr_retries = 0;
+        constexpr int kMaxConnectEintrRetries = 5;
+        for (;;) {
+            UniqueFd fd{socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+            if (!fd) {
+                return -1;
+            }
+            int r = connect(fd.get(), reinterpret_cast<struct sockaddr *>(&addr), socklen);
+            if (r == 0) {
+                SetSocketTimeout(fd.get(), kDaemonIoTimeoutMs);
+                return fd.release();
+            }
+            const int saved_errno = errno;
+            fd.reset();
+            if (saved_errno == EINTR && eintr_retries < kMaxConnectEintrRetries) {
+                ++eintr_retries;
+                continue;
+            }
+            errno = saved_errno;
+            break;
         }
-        int r = connect(fd.get(), reinterpret_cast<struct sockaddr *>(&addr), socklen);
-        if (r == 0) {
-            SetSocketTimeout(fd.get(), kDaemonIoTimeoutMs);
-            return fd.release();
-        }
-        const int saved_errno = errno;
-        fd.reset();
-        errno = saved_errno;
         if (retry) {
             LOGW("retrying to connect to zygiskd, sleep 1s");
             sleep(1);
@@ -267,58 +306,90 @@ bool PingHeartbeat(uint64_t build_id) {
 }
 
 bool InitSharedMemory() {
-    if (g_shm_base != nullptr) return true;
-    if (g_shm_init_attempted) return false;
-    g_shm_init_attempted = true;
+    ShmState &state = GetShmState();
+    {
+        std::lock_guard<std::mutex> lk(state.lock);
+        if (state.base != nullptr) return true;
+        if (state.init_attempted || state.unmapped) return false;
+        state.init_attempted = true;
+    }
     UniqueFd shm_fd{GetSharedMemoryFd()};
     if (!shm_fd) return false;
+    struct stat st{};
+    if (fstat(shm_fd.get(), &st) != 0 ||
+        st.st_size < static_cast<off_t>(sizeof(constants::ShmLayout))) {
+        LOGE("zygiskd: shared memory cache too small or fstat failed (size=%lld)",
+             static_cast<long long>(st.st_size));
+        return false;
+    }
     void *mapped = mmap(nullptr, sizeof(constants::ShmLayout), PROT_READ, MAP_SHARED,
                         shm_fd.get(), 0);
     if (mapped == MAP_FAILED) {
         PLOGE("mmap shared memory cache");
         return false;
     }
-    g_shm_base = static_cast<constants::ShmLayout *>(mapped);
+    {
+        std::lock_guard<std::mutex> lk(state.lock);
+        if (state.unmapped) {
+            munmap(mapped, sizeof(constants::ShmLayout));
+            return false;
+        }
+        if (state.base != nullptr) {
+            munmap(mapped, sizeof(constants::ShmLayout));
+            return true;
+        }
+        state.base = static_cast<constants::ShmLayout *>(mapped);
+        g_shm_mapped.store(true, std::memory_order_release);
+    }
     LOGV("zygiskd: mapped shared memory cache for ProcessFlags");
     return true;
 }
 
 uint32_t GetProcessFlags(uid_t uid) {
-    if (!g_shm_init_attempted) {
+    ShmState &state = GetShmState();
+    bool need_init = false;
+    {
+        std::lock_guard<std::mutex> lk(state.lock);
+        need_init = !state.init_attempted && !state.unmapped && state.base == nullptr;
+    }
+    if (need_init) {
         static_cast<void>(InitSharedMemory());
     }
 
-    if (g_shm_base) {
-        uint32_t version_before = g_shm_base->version.load(std::memory_order_acquire);
-        if ((version_before & 1U) == 0) {
-            const size_t mask = constants::SHM_HASH_MAP_SIZE - 1;
-            size_t index = static_cast<size_t>(uid) & mask;
-            const size_t start = index;
-            bool found = false;
-            uint32_t cached_flags = 0;
+    if (g_shm_mapped.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(state.lock);
+        if (state.base != nullptr) {
+            uint32_t version_before = state.base->version.load(std::memory_order_acquire);
+            if ((version_before & 1U) == 0) {
+                const size_t mask = constants::SHM_HASH_MAP_SIZE - 1;
+                size_t index = static_cast<size_t>(uid) & mask;
+                const size_t start = index;
+                bool found = false;
+                uint32_t cached_flags = 0;
 
-            do {
-                const uint32_t current_uid =
-                    g_shm_base->entries[index].uid.load(std::memory_order_relaxed);
-                if (current_uid == static_cast<uint32_t>(uid)) {
-                    cached_flags =
-                        g_shm_base->entries[index].flags.load(std::memory_order_relaxed);
-                    found = true;
-                    break;
-                }
-                if (current_uid == UINT32_MAX) {
-                    break;
-                }
-                index = (index + 1) & mask;
-            } while (index != start);
+                do {
+                    const uint32_t current_uid =
+                        state.base->entries[index].uid.load(std::memory_order_relaxed);
+                    if (current_uid == static_cast<uint32_t>(uid)) {
+                        cached_flags =
+                            state.base->entries[index].flags.load(std::memory_order_relaxed);
+                        found = true;
+                        break;
+                    }
+                    if (current_uid == UINT32_MAX) {
+                        break;
+                    }
+                    index = (index + 1) & mask;
+                } while (index != start);
 
-            if (found) {
-                // Keep entry reads ahead of the validation load on weakly ordered CPUs.
-                std::atomic_thread_fence(std::memory_order_acquire);
-                uint32_t version_after =
-                    g_shm_base->version.load(std::memory_order_relaxed);
-                if (version_before == version_after) {
-                    return cached_flags;
+                if (found) {
+                    // Keep entry reads ahead of the validation load on weakly ordered CPUs.
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    uint32_t version_after =
+                        state.base->version.load(std::memory_order_relaxed);
+                    if (version_before == version_after) {
+                        return cached_flags;
+                    }
                 }
             }
         }
@@ -329,8 +400,11 @@ uint32_t GetProcessFlags(uid_t uid) {
         PLOGE("GetProcessFlags");
         return 0;
     }
-    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetProcessFlags));
-    socket_utils::write_u32(fd.get(), uid);
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetProcessFlags)) ||
+        !socket_utils::write_u32(fd.get(), uid)) {
+        PLOGE("GetProcessFlags: write request");
+        return 0;
+    }
     return socket_utils::read_u32(fd.get());
 }
 
@@ -395,6 +469,7 @@ UniqueFd GetCleanMountNamespace(bool is_child_zygote) {
         PLOGE("GetCleanMountNamespace");
         return UniqueFd{};
     }
+    SetSocketTimeout(fd.get(), 8000);
     if (!socket_utils::write_u8(fd.get(),
                                 static_cast<uint8_t>(SocketAction::UpdateMountNamespace)) ||
         !socket_utils::write_u8(fd.get(), is_child_zygote ? 1 : 0)) {
@@ -443,7 +518,10 @@ std::vector<Module> ReadModules() {
         PLOGE("ReadModules");
         return modules;
     }
-    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::ReadModules));
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::ReadModules))) {
+        PLOGE("ReadModules: write request");
+        return modules;
+    }
     size_t len = socket_utils::read_usize(fd.get());
     if (len > 4096) return modules;
     for (size_t i = 0; i < len; i++) {
@@ -488,8 +566,12 @@ int ConnectCompanion(size_t index) {
         return -1;
     }
     SetSocketTimeout(fd.get(), kCompanionAckTimeoutMs);
-    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::RequestCompanionSocket));
-    socket_utils::write_usize(fd.get(), index);
+    if (!socket_utils::write_u8(fd.get(),
+                                static_cast<uint8_t>(SocketAction::RequestCompanionSocket)) ||
+        !socket_utils::write_usize(fd.get(), index)) {
+        PLOGE("ConnectCompanion: write request");
+        return -1;
+    }
     if (socket_utils::read_u8(fd.get()) == 1) {
         // Past this point the fd is handed to the module's own companion protocol,
         // which may legitimately block far longer than our daemon handshake timeout.
@@ -651,8 +733,11 @@ int GetModuleDir(size_t index) {
         PLOGE("GetModuleDir");
         return -1;
     }
-    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetModuleDir));
-    socket_utils::write_usize(fd.get(), index);
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetModuleDir)) ||
+        !socket_utils::write_usize(fd.get(), index)) {
+        PLOGE("GetModuleDir: write request");
+        return -1;
+    }
     return socket_utils::recv_fd(fd.get());
 }
 
@@ -704,7 +789,10 @@ int GetSharedMemoryFd() {
         PLOGE("GetSharedMemoryFd");
         return -1;
     }
-    socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetSharedMemoryFd));
+    if (!socket_utils::write_u8(fd.get(), static_cast<uint8_t>(SocketAction::GetSharedMemoryFd))) {
+        PLOGE("GetSharedMemoryFd: write request");
+        return -1;
+    }
 
     const uint8_t status = socket_utils::read_u8(fd.get());
     if (status == 0) {

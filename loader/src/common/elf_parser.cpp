@@ -41,7 +41,7 @@ ElfImage::ElfImage(std::string_view path, uintptr_t mapping_base)
     mapFile();
 }
 
-ElfImage::ElfImage(std::string_view path, uintptr_t mapping_base, dev_t dev, ino_t inode)
+ElfImage::ElfImage(std::string_view path, uintptr_t mapping_base, dev_t dev, uint64_t inode)
     : library_path_(path),
       base_address_(reinterpret_cast<void*>(mapping_base)),
       expected_dev_(dev),
@@ -214,7 +214,8 @@ void ElfImage::mapFile() {
     // interpreting the file's contents.
     if (fstat(fd, &file_stat) || file_stat.st_size < static_cast<off_t>(sizeof(ElfW(Ehdr))) ||
         (expected_inode_ &&
-         (expected_dev_ != file_stat.st_dev || expected_inode_ != file_stat.st_ino))) {
+         (expected_dev_ != file_stat.st_dev ||
+          expected_inode_ != static_cast<uint64_t>(file_stat.st_ino)))) {
         close(fd);
         return;
     }

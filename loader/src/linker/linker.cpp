@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__aarch64__)
 #include <asm/hwcap.h>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include "elf_compat.hpp"
@@ -118,8 +120,6 @@ ElfW(Addr) CallIfuncResolver(uintptr_t resolver_addr) {
 #endif
 }
 
-uintptr_t AlignUp(uintptr_t v, uintptr_t a) { return (v + a - 1) & ~(a - 1); }
-
 uint32_t ReadU32(const uint8_t *p) {
     uint32_t v;
     memcpy(&v, p, sizeof(v));
@@ -165,11 +165,63 @@ bool Image::InMappedRange(uintptr_t addr, size_t len) const {
     return offset <= map_size_ && len <= map_size_ - offset;
 }
 
+bool Image::InLoadSegment(uintptr_t addr, size_t len, ElfW(Word) req_flags) const {
+    if (phdr_ == nullptr || phnum_ == 0 || !InMappedRange(addr, len)) return false;
+    for (size_t i = 0; i < phnum_; ++i) {
+        const auto &ph = phdr_[i];
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        if ((ph.p_flags & req_flags) != req_flags) continue;
+        if (ph.p_vaddr < min_vaddr_) continue;
+        const uintptr_t seg_rel = static_cast<uintptr_t>(ph.p_vaddr - min_vaddr_);
+        if (seg_rel > map_size_) continue;
+        const uintptr_t seg_start = map_start_ + seg_rel;
+        if (addr < seg_start) continue;
+        const uintptr_t off = addr - seg_start;
+        if (off <= ph.p_memsz && len <= ph.p_memsz - off) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Image::VaddrToRuntime(ElfW(Addr) vaddr, size_t len, ElfW(Word) req_flags,
+                           uintptr_t *out) const {
+    if (map_size_ == 0 || vaddr < min_vaddr_) return false;
+    const uintptr_t rel = static_cast<uintptr_t>(vaddr - min_vaddr_);
+    if (rel > map_size_ || len > map_size_ - rel) return false;
+    const uintptr_t addr = map_start_ + rel;
+    if (req_flags != 0 && !InLoadSegment(addr, len, req_flags)) return false;
+    if (out != nullptr) *out = addr;
+    return true;
+}
+
+bool Image::IsExecutableInImage(uintptr_t addr) const {
+#if defined(__arm__)
+    addr &= ~uintptr_t{1};
+#endif
+    return InLoadSegment(addr, 1, PF_X);
+}
+
 const char *Image::StrtabString(size_t off) const {
     if (strtab_ == nullptr) return nullptr;
     const auto strtab_addr = reinterpret_cast<uintptr_t>(strtab_);
-    if (!InMappedRange(strtab_addr, 1)) return nullptr;
-    const size_t max_len = (strsz_ > 0) ? strsz_ : (map_start_ + map_size_ - strtab_addr);
+    if (!InLoadSegment(strtab_addr, 1, PF_R)) return nullptr;
+    size_t max_len = strsz_;
+    if (max_len == 0 && phdr_ != nullptr) {
+        for (size_t i = 0; i < phnum_; ++i) {
+            const auto &ph = phdr_[i];
+            if (ph.p_type != PT_LOAD || ph.p_memsz == 0 || (ph.p_flags & PF_R) == 0 ||
+                ph.p_vaddr < min_vaddr_) {
+                continue;
+            }
+            const uintptr_t seg_start = map_start_ + static_cast<uintptr_t>(ph.p_vaddr - min_vaddr_);
+            const uintptr_t seg_end = seg_start + ph.p_memsz;
+            if (strtab_addr >= seg_start && strtab_addr < seg_end) {
+                max_len = seg_end - strtab_addr;
+                break;
+            }
+        }
+    }
     if (off >= max_len) return nullptr;
     const char *s = strtab_ + off;
     if (memchr(s, '\0', max_len - off) == nullptr) return nullptr;
@@ -183,6 +235,16 @@ const char *Image::StrtabString(size_t off) const {
 bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(Phdr)> &phdrs,
                         bool anonymous, LoadError *err) {
     const size_t pg = PageSize();
+    constexpr size_t kMaxSegmentAlign = size_t{16} * 1024 * 1024;  // 16 MiB
+    constexpr size_t kMaxImageSpan = size_t{256} * 1024 * 1024;    // 256 MiB
+
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(ElfW(Ehdr)))) {
+        LOGE("linker: fstat failed or truncated ELF for %s: %s", name_.c_str(), strerror(errno));
+        *err = LoadError::kError;
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
 
     // The reservation must honour the maximum p_align across loadable segments
     // (riscv64 ships 64 KiB-aligned segments), not just the system page size.
@@ -197,6 +259,14 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
             *err = LoadError::kError;
             return false;
         }
+        uint64_t file_end = 0;
+        if (__builtin_add_overflow(static_cast<uint64_t>(ph.p_offset),
+                                   static_cast<uint64_t>(ph.p_filesz), &file_end) ||
+            file_end > file_size) {
+            LOGE("linker: PT_LOAD file range exceeds file size in %s", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
         uintptr_t seg_end = 0;
         if (__builtin_add_overflow(static_cast<uintptr_t>(ph.p_vaddr),
                                    static_cast<uintptr_t>(ph.p_memsz), &seg_end)) {
@@ -204,8 +274,16 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
             *err = LoadError::kError;
             return false;
         }
-        if (ph.p_align > max_align && (ph.p_align & (ph.p_align - 1)) == 0) {
-            max_align = ph.p_align;
+        if (ph.p_align > 1) {
+            if ((ph.p_align & (ph.p_align - 1)) != 0 || ph.p_align > kMaxSegmentAlign) {
+                LOGE("linker: invalid/excessive PT_LOAD p_align=0x%llx in %s",
+                     static_cast<unsigned long long>(ph.p_align), name_.c_str());
+                *err = LoadError::kError;
+                return false;
+            }
+            if (ph.p_align > max_align) {
+                max_align = ph.p_align;
+            }
         }
         if (ph.p_vaddr < min_vaddr) min_vaddr = ph.p_vaddr;
         if (seg_end > max_vaddr) max_vaddr = seg_end;
@@ -235,7 +313,13 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
 
     // Over-reserve by one alignment unit so we can align the base up inside the
     // reservation, then trim the slack on both sides.
-    size_t reserve = span + max_align;
+    size_t reserve = 0;
+    if (span == 0 || span > kMaxImageSpan ||
+        __builtin_add_overflow(span, max_align, &reserve)) {
+        LOGE("linker: image span %zu exceeds limit or overflows in %s", span, name_.c_str());
+        *err = LoadError::kError;
+        return false;
+    }
     void *raw = mmap(nullptr, reserve, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw == MAP_FAILED) {
         LOGE("linker: reservation mmap failed for %s: %s", name_.c_str(), strerror(errno));
@@ -254,6 +338,7 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
 
     map_start_ = aligned;
     map_size_ = span;
+    min_vaddr_ = min_vaddr;
     load_bias_ = aligned - min_vaddr;
 
     // Fill each PT_LOAD. Two strategies (see Load's `anonymous` doc):
@@ -321,9 +406,33 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
 
     // Locate the program headers in the mapped image (for dl_iterate_phdr).
     phnum_ = ehdr.e_phnum;
+    size_t phdr_bytes = 0;
+    if (__builtin_mul_overflow(phnum_, sizeof(ElfW(Phdr)), &phdr_bytes)) {
+        LOGE("linker: program header size overflow in %s", name_.c_str());
+        *err = LoadError::kError;
+        return false;
+    }
+    auto vaddr_in_readable_load = [&](ElfW(Addr) vaddr, size_t len, uintptr_t *out) -> bool {
+        if (vaddr < min_vaddr_) return false;
+        const uintptr_t rel = static_cast<uintptr_t>(vaddr - min_vaddr_);
+        if (rel > map_size_ || len > map_size_ - rel) return false;
+        const uintptr_t addr = map_start_ + rel;
+        for (const auto &lph : phdrs) {
+            if (lph.p_type != PT_LOAD || lph.p_memsz == 0 || (lph.p_flags & PF_R) == 0) continue;
+            if (vaddr >= lph.p_vaddr && vaddr - lph.p_vaddr <= lph.p_memsz &&
+                len <= lph.p_memsz - (vaddr - lph.p_vaddr)) {
+                *out = addr;
+                return true;
+            }
+        }
+        return false;
+    };
+    uintptr_t phdr_addr = 0;
     for (const auto &ph : phdrs) {
         if (ph.p_type == PT_PHDR) {
-            phdr_ = reinterpret_cast<const ElfW(Phdr) *>(load_bias_ + ph.p_vaddr);
+            if (vaddr_in_readable_load(ph.p_vaddr, phdr_bytes, &phdr_addr)) {
+                phdr_ = reinterpret_cast<const ElfW(Phdr) *>(phdr_addr);
+            }
             break;
         }
     }
@@ -331,16 +440,16 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
         // Fall back to finding phdrs inside a PT_LOAD by file offset.
         for (const auto &ph : phdrs) {
             if (ph.p_type == PT_LOAD && ph.p_offset <= ehdr.e_phoff &&
-                ehdr.e_phoff < ph.p_offset + ph.p_filesz) {
-                phdr_ = reinterpret_cast<const ElfW(Phdr) *>(load_bias_ + ph.p_vaddr +
-                                                             (ehdr.e_phoff - ph.p_offset));
-                break;
+                phdr_bytes <= ph.p_filesz && ehdr.e_phoff - ph.p_offset <= ph.p_filesz - phdr_bytes) {
+                const ElfW(Addr) ph_vaddr = ph.p_vaddr + (ehdr.e_phoff - ph.p_offset);
+                if (vaddr_in_readable_load(ph_vaddr, phdr_bytes, &phdr_addr)) {
+                    phdr_ = reinterpret_cast<const ElfW(Phdr) *>(phdr_addr);
+                    break;
+                }
             }
         }
     }
-    size_t phdr_bytes = 0;
-    if (phdr_ == nullptr || __builtin_mul_overflow(phnum_, sizeof(ElfW(Phdr)), &phdr_bytes) ||
-        !InMappedRange(reinterpret_cast<uintptr_t>(phdr_), phdr_bytes)) {
+    if (phdr_ == nullptr) {
         LOGE("linker: cannot locate valid mapped program headers in %s", name_.c_str());
         *err = LoadError::kError;
         return false;
@@ -350,9 +459,9 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
     // executable segments; doing so on a module without landing pads would fault.
     for (const auto &ph : phdrs) {
         if (ph.p_type == PT_GNU_PROPERTY) {
-            const uintptr_t note_addr = load_bias_ + ph.p_vaddr;
-            if (!InMappedRange(note_addr, ph.p_memsz)) {
-                LOGE("linker: PT_GNU_PROPERTY out of mapped range in %s", name_.c_str());
+            uintptr_t note_addr = 0;
+            if (!VaddrToRuntime(ph.p_vaddr, ph.p_memsz, PF_R, &note_addr)) {
+                LOGE("linker: PT_GNU_PROPERTY out of readable PT_LOAD in %s", name_.c_str());
                 *err = LoadError::kError;
                 return false;
             }
@@ -382,16 +491,27 @@ bool Image::ParseDynamic(LoadError *err) {
         *err = LoadError::kError;
         return false;
     }
-    const uintptr_t dyn_addr = load_bias_ + dyn_ph->p_vaddr;
-    if (!InMappedRange(dyn_addr, dyn_ph->p_memsz)) {
-        LOGE("linker: PT_DYNAMIC out of mapped range in %s", name_.c_str());
+    uintptr_t dyn_addr = 0;
+    if (!VaddrToRuntime(dyn_ph->p_vaddr, dyn_ph->p_memsz, PF_R, &dyn_addr)) {
+        LOGE("linker: PT_DYNAMIC out of readable PT_LOAD in %s", name_.c_str());
         *err = LoadError::kError;
         return false;
     }
     dynamic_ = reinterpret_cast<const ElfW(Dyn) *>(dyn_addr);
     const size_t dyn_count = dyn_ph->p_memsz / sizeof(ElfW(Dyn));
 
-    const ElfW(Addr) bias = load_bias_;
+    bool has_strtab = false, has_symtab = false;
+    bool has_rela = false, has_rel = false, has_plt_rel = false;
+    bool has_android_rel = false, has_relr = false;
+    bool has_init_func = false, has_fini_func = false;
+    bool has_init_array = false, has_fini_array = false;
+    bool has_gnu_hash_tag = false, has_sysv_hash_tag = false;
+    ElfW(Addr) strtab_vaddr = 0, symtab_vaddr = 0;
+    ElfW(Addr) rela_vaddr = 0, rel_vaddr = 0, plt_rel_vaddr = 0;
+    ElfW(Addr) android_rel_vaddr = 0, relr_vaddr = 0;
+    ElfW(Addr) init_func_vaddr = 0, fini_func_vaddr = 0;
+    ElfW(Addr) init_array_vaddr = 0, fini_array_vaddr = 0;
+    ElfW(Addr) gnu_hash_vaddr = 0, sysv_hash_vaddr = 0;
     size_t plt_rel_type = 0;
     size_t syment = sizeof(ElfW(Sym));
     size_t relaent = sizeof(ElfW(Rela));
@@ -402,32 +522,35 @@ bool Image::ParseDynamic(LoadError *err) {
     size_t relr_size = 0;
     size_t init_array_size = 0;
     size_t fini_array_size = 0;
-    uintptr_t gnu_hash_addr = 0;
-    uintptr_t sysv_hash_addr = 0;
 
     for (size_t di = 0; di < dyn_count && dynamic_[di].d_tag != DT_NULL; ++di) {
         const ElfW(Dyn) *d = &dynamic_[di];
         switch (d->d_tag) {
             case DT_STRTAB:
-                strtab_ = reinterpret_cast<const char *>(bias + d->d_un.d_ptr);
+                strtab_vaddr = d->d_un.d_ptr;
+                has_strtab = true;
                 break;
             case DT_STRSZ:
                 strsz_ = d->d_un.d_val;
                 break;
             case DT_SYMTAB:
-                symtab_ = reinterpret_cast<const ElfW(Sym) *>(bias + d->d_un.d_ptr);
+                symtab_vaddr = d->d_un.d_ptr;
+                has_symtab = true;
                 break;
             case DT_SYMENT:
                 syment = d->d_un.d_val;
                 break;
             case DT_GNU_HASH:
-                gnu_hash_addr = bias + d->d_un.d_ptr;
+                gnu_hash_vaddr = d->d_un.d_ptr;
+                has_gnu_hash_tag = true;
                 break;
             case DT_HASH:
-                sysv_hash_addr = bias + d->d_un.d_ptr;
+                sysv_hash_vaddr = d->d_un.d_ptr;
+                has_sysv_hash_tag = true;
                 break;
             case DT_RELA:
-                rela_ = reinterpret_cast<const ElfW(Rela) *>(bias + d->d_un.d_ptr);
+                rela_vaddr = d->d_un.d_ptr;
+                has_rela = true;
                 break;
             case DT_RELASZ:
                 rela_size = d->d_un.d_val;
@@ -436,7 +559,8 @@ bool Image::ParseDynamic(LoadError *err) {
                 relaent = d->d_un.d_val;
                 break;
             case DT_REL:
-                rel_ = reinterpret_cast<const ElfW(Rel) *>(bias + d->d_un.d_ptr);
+                rel_vaddr = d->d_un.d_ptr;
+                has_rel = true;
                 break;
             case DT_RELSZ:
                 rel_size = d->d_un.d_val;
@@ -445,7 +569,8 @@ bool Image::ParseDynamic(LoadError *err) {
                 relent = d->d_un.d_val;
                 break;
             case DT_JMPREL:
-                plt_rel_ = reinterpret_cast<const uint8_t *>(bias + d->d_un.d_ptr);
+                plt_rel_vaddr = d->d_un.d_ptr;
+                has_plt_rel = true;
                 break;
             case DT_PLTRELSZ:
                 plt_rel_size_ = d->d_un.d_val;
@@ -455,8 +580,9 @@ bool Image::ParseDynamic(LoadError *err) {
                 break;
             case DT_ANDROID_RELA:
             case DT_ANDROID_REL:
-                android_rel_ = reinterpret_cast<const uint8_t *>(bias + d->d_un.d_ptr);
+                android_rel_vaddr = d->d_un.d_ptr;
                 android_is_rela_ = (d->d_tag == DT_ANDROID_RELA);
+                has_android_rel = true;
                 break;
             case DT_ANDROID_RELASZ:
             case DT_ANDROID_RELSZ:
@@ -464,7 +590,8 @@ bool Image::ParseDynamic(LoadError *err) {
                 break;
             case DT_RELR:
             case DT_ANDROID_RELR:
-                relr_ = reinterpret_cast<const ElfW(Relr) *>(bias + d->d_un.d_ptr);
+                relr_vaddr = d->d_un.d_ptr;
+                has_relr = true;
                 break;
             case DT_RELRSZ:
             case DT_ANDROID_RELRSZ:
@@ -475,19 +602,27 @@ bool Image::ParseDynamic(LoadError *err) {
                 relrent = d->d_un.d_val;
                 break;
             case DT_INIT:
-                init_func_ = reinterpret_cast<void (*)()>(bias + d->d_un.d_ptr);
+                if (d->d_un.d_ptr != 0) {
+                    init_func_vaddr = d->d_un.d_ptr;
+                    has_init_func = true;
+                }
                 break;
             case DT_FINI:
-                fini_func_ = reinterpret_cast<void (*)()>(bias + d->d_un.d_ptr);
+                if (d->d_un.d_ptr != 0) {
+                    fini_func_vaddr = d->d_un.d_ptr;
+                    has_fini_func = true;
+                }
                 break;
             case DT_INIT_ARRAY:
-                init_array_ = reinterpret_cast<ElfW(Addr) *>(bias + d->d_un.d_ptr);
+                init_array_vaddr = d->d_un.d_ptr;
+                has_init_array = true;
                 break;
             case DT_INIT_ARRAYSZ:
                 init_array_size = d->d_un.d_val;
                 break;
             case DT_FINI_ARRAY:
-                fini_array_ = reinterpret_cast<ElfW(Addr) *>(bias + d->d_un.d_ptr);
+                fini_array_vaddr = d->d_un.d_ptr;
+                has_fini_array = true;
                 break;
             case DT_FINI_ARRAYSZ:
                 fini_array_size = d->d_un.d_val;
@@ -515,92 +650,129 @@ bool Image::ParseDynamic(LoadError *err) {
         }
     }
 
-    if (strtab_ == nullptr || symtab_ == nullptr) {
+    if (!has_strtab || !has_symtab) {
         LOGE("linker: %s missing strtab/symtab", name_.c_str());
         *err = LoadError::kError;
         return false;
     }
-    if (!InMappedRange(reinterpret_cast<uintptr_t>(strtab_), strsz_ > 0 ? strsz_ : 1) ||
-        !InMappedRange(reinterpret_cast<uintptr_t>(symtab_), sizeof(ElfW(Sym)))) {
-        LOGE("linker: %s strtab/symtab out of mapped range", name_.c_str());
+    uintptr_t strtab_addr = 0;
+    uintptr_t symtab_addr = 0;
+    if (!VaddrToRuntime(strtab_vaddr, strsz_ > 0 ? strsz_ : 1, PF_R, &strtab_addr) ||
+        !VaddrToRuntime(symtab_vaddr, sizeof(ElfW(Sym)), PF_R, &symtab_addr)) {
+        LOGE("linker: %s strtab/symtab out of readable PT_LOAD", name_.c_str());
         *err = LoadError::kError;
         return false;
     }
+    strtab_ = reinterpret_cast<const char *>(strtab_addr);
+    symtab_ = reinterpret_cast<const ElfW(Sym) *>(symtab_addr);
     if (syment != sizeof(ElfW(Sym))) {
         LOGE("linker: %s invalid DT_SYMENT=%zu", name_.c_str(), syment);
         *err = LoadError::kError;
         return false;
     }
-    if (rela_ != nullptr && rela_size > 0) {
-        if (relaent != sizeof(ElfW(Rela)) ||
-            !InMappedRange(reinterpret_cast<uintptr_t>(rela_), rela_size)) {
+    if (has_rela && rela_size > 0) {
+        uintptr_t addr = 0;
+        if (relaent != sizeof(ElfW(Rela)) || !VaddrToRuntime(rela_vaddr, rela_size, PF_R, &addr)) {
             LOGE("linker: %s invalid DT_RELA table", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
+        rela_ = reinterpret_cast<const ElfW(Rela) *>(addr);
         rela_count_ = rela_size / sizeof(ElfW(Rela));
     }
-    if (rel_ != nullptr && rel_size > 0) {
-        if (relent != sizeof(ElfW(Rel)) ||
-            !InMappedRange(reinterpret_cast<uintptr_t>(rel_), rel_size)) {
+    if (has_rel && rel_size > 0) {
+        uintptr_t addr = 0;
+        if (relent != sizeof(ElfW(Rel)) || !VaddrToRuntime(rel_vaddr, rel_size, PF_R, &addr)) {
             LOGE("linker: %s invalid DT_REL table", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
+        rel_ = reinterpret_cast<const ElfW(Rel) *>(addr);
         rel_count_ = rel_size / sizeof(ElfW(Rel));
     }
-    if (plt_rel_ != nullptr && plt_rel_size_ > 0) {
+    if (has_plt_rel && plt_rel_size_ > 0) {
+        uintptr_t addr = 0;
         if ((plt_rel_type != DT_REL && plt_rel_type != DT_RELA) ||
-            !InMappedRange(reinterpret_cast<uintptr_t>(plt_rel_), plt_rel_size_)) {
+            !VaddrToRuntime(plt_rel_vaddr, plt_rel_size_, PF_R, &addr)) {
             LOGE("linker: %s invalid DT_JMPREL/DT_PLTREL table", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
+        plt_rel_ = reinterpret_cast<const uint8_t *>(addr);
     }
-    if (android_rel_ != nullptr && android_rel_size_ > 0 &&
-        !InMappedRange(reinterpret_cast<uintptr_t>(android_rel_), android_rel_size_)) {
-        LOGE("linker: %s DT_ANDROID_REL[A] out of mapped range", name_.c_str());
-        *err = LoadError::kError;
-        return false;
+    if (has_android_rel && android_rel_size_ > 0) {
+        uintptr_t addr = 0;
+        if (!VaddrToRuntime(android_rel_vaddr, android_rel_size_, PF_R, &addr)) {
+            LOGE("linker: %s DT_ANDROID_REL[A] out of readable PT_LOAD", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        android_rel_ = reinterpret_cast<const uint8_t *>(addr);
     }
-    if (relr_ != nullptr && relr_size > 0) {
-        if (relrent != sizeof(ElfW(Relr)) ||
-            !InMappedRange(reinterpret_cast<uintptr_t>(relr_), relr_size)) {
+    if (has_relr && relr_size > 0) {
+        uintptr_t addr = 0;
+        if (relrent != sizeof(ElfW(Relr)) || !VaddrToRuntime(relr_vaddr, relr_size, PF_R, &addr)) {
             LOGE("linker: %s invalid DT_RELR table", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
+        relr_ = reinterpret_cast<const ElfW(Relr) *>(addr);
         relr_count_ = relr_size / sizeof(ElfW(Relr));
     }
-    if ((init_func_ != nullptr && !InMappedRange(reinterpret_cast<uintptr_t>(init_func_), 1)) ||
-        (fini_func_ != nullptr && !InMappedRange(reinterpret_cast<uintptr_t>(fini_func_), 1))) {
-        LOGE("linker: %s DT_INIT/DT_FINI out of mapped range", name_.c_str());
-        *err = LoadError::kError;
-        return false;
-    }
-    if (init_array_ != nullptr && init_array_size > 0) {
-        if (!InMappedRange(reinterpret_cast<uintptr_t>(init_array_), init_array_size)) {
-            LOGE("linker: %s DT_INIT_ARRAY out of mapped range", name_.c_str());
+    if (has_init_func) {
+        ElfW(Addr) check_vaddr = init_func_vaddr;
+#if defined(__arm__)
+        check_vaddr &= ~static_cast<ElfW(Addr)>(1);
+#endif
+        uintptr_t checked = 0;
+        if (!VaddrToRuntime(check_vaddr, 1, PF_X, &checked)) {
+            LOGE("linker: %s DT_INIT out of executable PT_LOAD", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
+        init_func_ = reinterpret_cast<void (*)()>(load_bias_ + init_func_vaddr);
+    }
+    if (has_fini_func) {
+        ElfW(Addr) check_vaddr = fini_func_vaddr;
+#if defined(__arm__)
+        check_vaddr &= ~static_cast<ElfW(Addr)>(1);
+#endif
+        uintptr_t checked = 0;
+        if (!VaddrToRuntime(check_vaddr, 1, PF_X, &checked)) {
+            LOGE("linker: %s DT_FINI out of executable PT_LOAD", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        fini_func_ = reinterpret_cast<void (*)()>(load_bias_ + fini_func_vaddr);
+    }
+    if (has_init_array && init_array_size > 0) {
+        uintptr_t addr = 0;
+        if (!VaddrToRuntime(init_array_vaddr, init_array_size, PF_R, &addr)) {
+            LOGE("linker: %s DT_INIT_ARRAY out of readable PT_LOAD", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        init_array_ = reinterpret_cast<ElfW(Addr) *>(addr);
         init_array_count_ = init_array_size / sizeof(ElfW(Addr));
     }
-    if (fini_array_ != nullptr && fini_array_size > 0) {
-        if (!InMappedRange(reinterpret_cast<uintptr_t>(fini_array_), fini_array_size)) {
-            LOGE("linker: %s DT_FINI_ARRAY out of mapped range", name_.c_str());
+    if (has_fini_array && fini_array_size > 0) {
+        uintptr_t addr = 0;
+        if (!VaddrToRuntime(fini_array_vaddr, fini_array_size, PF_R, &addr)) {
+            LOGE("linker: %s DT_FINI_ARRAY out of readable PT_LOAD", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
+        fini_array_ = reinterpret_cast<ElfW(Addr) *>(addr);
         fini_array_count_ = fini_array_size / sizeof(ElfW(Addr));
     }
 
     plt_is_rela_ = (plt_rel_type == DT_RELA);
 
     // Validate hash tables and derive dynsym_count_.
-    if (gnu_hash_addr != 0) {
-        if (!InMappedRange(gnu_hash_addr, 4 * sizeof(uint32_t))) {
-            LOGE("linker: %s DT_GNU_HASH header out of mapped range", name_.c_str());
+    if (has_gnu_hash_tag) {
+        uintptr_t gnu_hash_addr = 0;
+        if (!VaddrToRuntime(gnu_hash_vaddr, 4 * sizeof(uint32_t), PF_R, &gnu_hash_addr)) {
+            LOGE("linker: %s DT_GNU_HASH header out of readable PT_LOAD", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
@@ -612,6 +784,7 @@ bool Image::ParseDynamic(LoadError *err) {
         size_t bloom_bytes = 0;
         size_t bucket_bytes = 0;
         if (gnu_nbucket_ == 0 || gnu_maskwords_ == 0 || !std::has_single_bit(gnu_maskwords_) ||
+            gnu_shift2_ >= 32 ||
             __builtin_mul_overflow(static_cast<size_t>(gnu_maskwords_), sizeof(ElfW(Addr)),
                                    &bloom_bytes) ||
             __builtin_mul_overflow(gnu_nbucket_, sizeof(uint32_t), &bucket_bytes)) {
@@ -619,20 +792,45 @@ bool Image::ParseDynamic(LoadError *err) {
             *err = LoadError::kError;
             return false;
         }
-        const uintptr_t bloom_addr = gnu_hash_addr + 4 * sizeof(uint32_t);
-        const uintptr_t bucket_addr = bloom_addr + bloom_bytes;
-        const uintptr_t chain_base_addr = bucket_addr + bucket_bytes;
-        if (!InMappedRange(bloom_addr, bloom_bytes) || !InMappedRange(bucket_addr, bucket_bytes) ||
-            chain_base_addr > map_start_ + map_size_) {
-            LOGE("linker: %s DT_GNU_HASH tables out of mapped range", name_.c_str());
+        uintptr_t bloom_addr = 0;
+        uintptr_t bucket_addr = 0;
+        uintptr_t chain_base_addr = 0;
+        if (__builtin_add_overflow(gnu_hash_addr, 4 * sizeof(uint32_t), &bloom_addr) ||
+            __builtin_add_overflow(bloom_addr, bloom_bytes, &bucket_addr) ||
+            __builtin_add_overflow(bucket_addr, bucket_bytes, &chain_base_addr) ||
+            !InLoadSegment(bloom_addr, bloom_bytes, PF_R) ||
+            !InLoadSegment(bucket_addr, bucket_bytes, PF_R)) {
+            LOGE("linker: %s DT_GNU_HASH tables out of readable PT_LOAD", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        size_t chain_avail_bytes = 0;
+        bool chain_in_seg = false;
+        for (size_t i = 0; i < phnum_; ++i) {
+            const auto &ph = phdr_[i];
+            if (ph.p_type != PT_LOAD || ph.p_memsz == 0 || (ph.p_flags & PF_R) == 0 ||
+                ph.p_vaddr < min_vaddr_) {
+                continue;
+            }
+            const uintptr_t seg_start = map_start_ + static_cast<uintptr_t>(ph.p_vaddr - min_vaddr_);
+            const uintptr_t seg_end = seg_start + ph.p_memsz;
+            if (chain_base_addr >= seg_start && chain_base_addr <= seg_end) {
+                chain_avail_bytes = seg_end - chain_base_addr;
+                chain_in_seg = true;
+                break;
+            }
+        }
+        if (!chain_in_seg) {
+            LOGE("linker: %s DT_GNU_HASH chain out of readable PT_LOAD", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
         gnu_bloom_ = reinterpret_cast<const ElfW(Addr) *>(bloom_addr);
         gnu_bucket_ = reinterpret_cast<const uint32_t *>(bucket_addr);
         const auto *chain_base = reinterpret_cast<const uint32_t *>(chain_base_addr);
-        const size_t max_chains = (map_start_ + map_size_ - chain_base_addr) / sizeof(uint32_t);
-        gnu_chain_ = chain_base - gnu_symndx_;
+        const size_t max_chains = chain_avail_bytes / sizeof(uint32_t);
+        gnu_chain_base_ = chain_base;
+        gnu_chain_count_ = max_chains;
         has_gnu_hash_ = true;
 
         uint32_t max_idx = 0;
@@ -660,9 +858,10 @@ bool Image::ParseDynamic(LoadError *err) {
         }
     }
 
-    if (sysv_hash_addr != 0) {
-        if (!InMappedRange(sysv_hash_addr, 2 * sizeof(uint32_t))) {
-            LOGE("linker: %s DT_HASH header out of mapped range", name_.c_str());
+    if (has_sysv_hash_tag) {
+        uintptr_t sysv_hash_addr = 0;
+        if (!VaddrToRuntime(sysv_hash_vaddr, 2 * sizeof(uint32_t), PF_R, &sysv_hash_addr)) {
+            LOGE("linker: %s DT_HASH header out of readable PT_LOAD", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
@@ -674,8 +873,8 @@ bool Image::ParseDynamic(LoadError *err) {
         if (__builtin_add_overflow(sysv_nbucket_, sysv_nchain_, &total_words) ||
             __builtin_add_overflow(total_words, size_t{2}, &total_words) ||
             __builtin_mul_overflow(total_words, sizeof(uint32_t), &hash_bytes) ||
-            !InMappedRange(sysv_hash_addr, hash_bytes)) {
-            LOGE("linker: %s DT_HASH table out of mapped range", name_.c_str());
+            !InLoadSegment(sysv_hash_addr, hash_bytes, PF_R)) {
+            LOGE("linker: %s DT_HASH table out of readable PT_LOAD", name_.c_str());
             *err = LoadError::kError;
             return false;
         }
@@ -689,8 +888,8 @@ bool Image::ParseDynamic(LoadError *err) {
     size_t symtab_bytes = 0;
     if (dynsym_count_ > 0 &&
         (__builtin_mul_overflow(dynsym_count_, sizeof(ElfW(Sym)), &symtab_bytes) ||
-         !InMappedRange(reinterpret_cast<uintptr_t>(symtab_), symtab_bytes))) {
-        LOGE("linker: %s symtab (%zu entries) out of mapped range", name_.c_str(), dynsym_count_);
+         !InLoadSegment(reinterpret_cast<uintptr_t>(symtab_), symtab_bytes, PF_R))) {
+        LOGE("linker: %s symtab (%zu entries) out of readable PT_LOAD", name_.c_str(), dynsym_count_);
         *err = LoadError::kError;
         return false;
     }
@@ -738,10 +937,10 @@ static uint32_t SysvHash(const char *name) {
 static const ElfW(Sym) *
     LookupInImage(const ElfW(Sym) * symtab, size_t dynsym_count, const char *strtab,
                   size_t strtab_limit, const char *name, bool has_gnu, const uint32_t *gnu_bucket,
-                  const uint32_t *gnu_chain, size_t gnu_nbucket, uint32_t gnu_symndx,
-                  uint32_t gnu_maskwords, uint32_t gnu_shift2, const ElfW(Addr) *gnu_bloom,
-                  const uint32_t *sysv_bucket, const uint32_t *sysv_chain, size_t sysv_nbucket,
-                  size_t sysv_nchain) {
+                  const uint32_t *gnu_chain_base, size_t gnu_chain_count, size_t gnu_nbucket,
+                  uint32_t gnu_symndx, uint32_t gnu_maskwords, uint32_t gnu_shift2,
+                  const ElfW(Addr) *gnu_bloom, const uint32_t *sysv_bucket,
+                  const uint32_t *sysv_chain, size_t sysv_nbucket, size_t sysv_nchain) {
     if (name == nullptr || dynsym_count == 0) return nullptr;
     auto matches_name = [&](const ElfW(Sym) *s) -> bool {
         if (s->st_name >= strtab_limit) return false;
@@ -751,7 +950,10 @@ static const ElfW(Sym) *
     };
 
     if (has_gnu) {
-        if (gnu_maskwords == 0 || gnu_nbucket == 0) return nullptr;
+        if (gnu_maskwords == 0 || gnu_nbucket == 0 || gnu_shift2 >= 32 ||
+            gnu_chain_base == nullptr) {
+            return nullptr;
+        }
         uint32_t hash = GnuHash(name);
         constexpr uint32_t kBits = sizeof(ElfW(Addr)) * 8;
         ElfW(Addr) word = gnu_bloom[(hash / kBits) & (gnu_maskwords - 1)];
@@ -762,14 +964,18 @@ static const ElfW(Sym) *
         uint32_t n = gnu_bucket[hash % gnu_nbucket];
         if (n < gnu_symndx) return nullptr;
         while (n < dynsym_count) {
-            if ((gnu_chain[n] | 1) == (hash | 1)) {
+            const size_t chain_idx = static_cast<size_t>(n - gnu_symndx);
+            if (chain_idx >= gnu_chain_count) break;
+            const uint32_t chain_val = gnu_chain_base[chain_idx];
+            if ((chain_val | 1u) == (hash | 1u)) {
                 const ElfW(Sym) *s = &symtab[n];
                 if (s->st_shndx != SHN_UNDEF && ELF_ST_BIND(s->st_info) != STB_LOCAL &&
                     matches_name(s)) {
                     return s;
                 }
             }
-            if ((gnu_chain[n++] & 1) != 0) break;
+            if ((chain_val & 1u) != 0) break;
+            ++n;
         }
         return nullptr;
     }
@@ -791,16 +997,42 @@ static const ElfW(Sym) *
 }
 
 void *Image::Symbol(const char *name) const {
-    const size_t strtab_limit =
-        (strsz_ > 0) ? strsz_ : (map_start_ + map_size_ - reinterpret_cast<uintptr_t>(strtab_));
+    const auto strtab_addr = reinterpret_cast<uintptr_t>(strtab_);
+    size_t strtab_limit = strsz_;
+    if (strtab_limit == 0 && phdr_ != nullptr) {
+        for (size_t i = 0; i < phnum_; ++i) {
+            const auto &ph = phdr_[i];
+            if (ph.p_type != PT_LOAD || ph.p_memsz == 0 || (ph.p_flags & PF_R) == 0 ||
+                ph.p_vaddr < min_vaddr_) {
+                continue;
+            }
+            const uintptr_t seg_start = map_start_ + static_cast<uintptr_t>(ph.p_vaddr - min_vaddr_);
+            const uintptr_t seg_end = seg_start + ph.p_memsz;
+            if (strtab_addr >= seg_start && strtab_addr < seg_end) {
+                strtab_limit = seg_end - strtab_addr;
+                break;
+            }
+        }
+    }
     const ElfW(Sym) *s = LookupInImage(
-        symtab_, dynsym_count_, strtab_, strtab_limit, name, has_gnu_hash_, gnu_bucket_, gnu_chain_,
-        gnu_nbucket_, gnu_symndx_, gnu_maskwords_, gnu_shift2_, gnu_bloom_, sysv_bucket_,
-        sysv_chain_, sysv_nbucket_, sysv_nchain_);
+        symtab_, dynsym_count_, strtab_, strtab_limit, name, has_gnu_hash_, gnu_bucket_,
+        gnu_chain_base_, gnu_chain_count_, gnu_nbucket_, gnu_symndx_, gnu_maskwords_, gnu_shift2_,
+        gnu_bloom_, sysv_bucket_, sysv_chain_, sysv_nbucket_, sysv_nchain_);
     if (s == nullptr) return nullptr;
     ElfW(Addr) addr = load_bias_ + s->st_value;
     // Mirror dlsym: an exported ifunc resolves to the address its resolver picks.
-    if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) addr = CallIfuncResolver(addr);
+    if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) {
+        ElfW(Addr) check_vaddr = s->st_value;
+#if defined(__arm__)
+        check_vaddr &= ~static_cast<ElfW(Addr)>(1);
+#endif
+        if (!VaddrToRuntime(check_vaddr, 1, PF_X, nullptr)) {
+            LOGE("linker: %s IFUNC resolver for '%s' out of executable PT_LOAD", name_.c_str(),
+                 name ? name : "");
+            return nullptr;
+        }
+        addr = CallIfuncResolver(addr);
+    }
     return reinterpret_cast<void *>(addr);
 }
 
@@ -891,20 +1123,25 @@ bool Image::Relocate(LoadError *err) {
 
     bool ok = true;
 
-    auto apply = [&](ElfW(Addr) offset, uint64_t info, int64_t addend, bool has_explicit_addend) {
-        uint32_t type = RELOC_R_TYPE(info);
-        uint32_t sym = RELOC_R_SYM(info);
-        auto *where = reinterpret_cast<ElfW(Addr) *>(load_bias_ + offset);
-
-        auto where_addr = reinterpret_cast<uintptr_t>(where);
-        if (where_addr < map_start_ || where_addr > map_start_ + map_size_ - sizeof(ElfW(Addr))) {
-            LOGE("linker: %s relocation target %p out of mapped range [%p,%p), type=%u",
-                 name_.c_str(), where, reinterpret_cast<void *>(map_start_),
-                 reinterpret_cast<void *>(map_start_ + map_size_), type);
+    auto queue_ifunc = [&](ElfW(Addr) *where, ElfW(Addr) resolver_vaddr, int64_t addend) {
+        ElfW(Addr) check_vaddr = resolver_vaddr;
+#if defined(__arm__)
+        check_vaddr &= ~static_cast<ElfW(Addr)>(1);
+#endif
+        if (!VaddrToRuntime(check_vaddr, 1, PF_X, nullptr)) {
+            LOGE("linker: %s IFUNC resolver vaddr 0x%llx not in executable PT_LOAD", name_.c_str(),
+                 static_cast<unsigned long long>(resolver_vaddr));
             *err = LoadError::kError;
             ok = false;
             return;
         }
+        pending_ifuncs.push_back(
+            PendingIfunc{where, static_cast<uintptr_t>(load_bias_ + resolver_vaddr), addend});
+    };
+
+    auto apply = [&](ElfW(Addr) offset, uint64_t info, int64_t addend, bool has_explicit_addend) {
+        uint32_t type = RELOC_R_TYPE(info);
+        uint32_t sym = RELOC_R_SYM(info);
 
         if (type == 0) return;
 
@@ -914,6 +1151,16 @@ bool Image::Relocate(LoadError *err) {
             ok = false;
             return;
         }
+
+        uintptr_t where_addr = 0;
+        if (!VaddrToRuntime(offset, sizeof(ElfW(Addr)), PF_W, &where_addr)) {
+            LOGE("linker: %s relocation target offset 0x%llx not in writable PT_LOAD, type=%u",
+                 name_.c_str(), static_cast<unsigned long long>(offset), type);
+            *err = LoadError::kError;
+            ok = false;
+            return;
+        }
+        auto *where = reinterpret_cast<ElfW(Addr) *>(where_addr);
 
         // On REL targets (ARM32/i386), JUMP_SLOT and GLOB_DAT resolve to S only (no
         // implicit addend in *where), whereas ABS/RELATIVE/IRELATIVE carry an in-place
@@ -927,13 +1174,20 @@ bool Image::Relocate(LoadError *err) {
             return;
         }
         if (type == RELOC_IRELATIVE) {
-            pending_ifuncs.push_back(
-                PendingIfunc{where, static_cast<uintptr_t>(load_bias_ + addend), 0});
+            if (addend < 0) {
+                LOGE("linker: %s negative IRELATIVE resolver addend %lld", name_.c_str(),
+                     static_cast<long long>(addend));
+                *err = LoadError::kError;
+                ok = false;
+                return;
+            }
+            queue_ifunc(where, static_cast<ElfW(Addr)>(addend), 0);
             return;
         }
 
         // Symbol-based relocation. Per ELF spec, symbol index 0 (STN_UNDEF) resolves to 0.
         ElfW(Addr) value = 0;
+        ElfW(Addr) local_ifunc_vaddr = 0;
         bool is_local_ifunc = false;
         if (sym != 0) {
             if (sym >= dynsym_count_) {
@@ -952,6 +1206,7 @@ bool Image::Relocate(LoadError *err) {
                 value = load_bias_ + s->st_value;
                 if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) {
                     is_local_ifunc = true;
+                    local_ifunc_vaddr = s->st_value;
                 }
             } else {
                 // Undefined here: resolve externally. dlsym already runs an ifunc
@@ -985,15 +1240,14 @@ bool Image::Relocate(LoadError *err) {
                 // S only: on REL targets the in-place value is a PLT stub, not
                 // an addend; on RELA targets the addend is 0.
                 if (is_local_ifunc) {
-                    pending_ifuncs.push_back(PendingIfunc{where, static_cast<uintptr_t>(value), 0});
+                    queue_ifunc(where, local_ifunc_vaddr, 0);
                 } else {
                     *where = value;
                 }
                 break;
             case RELOC_GLOB_DAT:
                 if (is_local_ifunc) {
-                    pending_ifuncs.push_back(
-                        PendingIfunc{where, static_cast<uintptr_t>(value), addend});
+                    queue_ifunc(where, local_ifunc_vaddr, addend);
                 } else {
                     *where = value + addend;
                 }
@@ -1001,8 +1255,7 @@ bool Image::Relocate(LoadError *err) {
 #if (RELOC_ABS) != (RELOC_GLOB_DAT)
             case RELOC_ABS:
                 if (is_local_ifunc) {
-                    pending_ifuncs.push_back(
-                        PendingIfunc{where, static_cast<uintptr_t>(value), addend});
+                    queue_ifunc(where, local_ifunc_vaddr, addend);
                 } else {
                     *where = value + addend;
                 }
@@ -1021,8 +1274,8 @@ bool Image::Relocate(LoadError *err) {
         if (!ForEachRelr(relr_, relr_count_, load_bias_, [&](ElfW(Addr) *w) {
                 if (!ok) return;
                 auto wa = reinterpret_cast<uintptr_t>(w);
-                if (!InMappedRange(wa, sizeof(ElfW(Addr)))) {
-                    LOGE("linker: %s RELR target %p out of mapped range", name_.c_str(), w);
+                if (!InLoadSegment(wa, sizeof(ElfW(Addr)), PF_W)) {
+                    LOGE("linker: %s RELR target %p not in writable PT_LOAD", name_.c_str(), w);
                     *err = LoadError::kError;
                     ok = false;
                     return;
@@ -1081,6 +1334,12 @@ bool Image::Relocate(LoadError *err) {
     // populated the image's GOT/data pointers.
     if (ok) {
         for (const auto &entry : pending_ifuncs) {
+            if (!IsExecutableInImage(entry.resolver)) {
+                LOGE("linker: %s IFUNC resolver %p not in executable PT_LOAD", name_.c_str(),
+                     reinterpret_cast<void *>(entry.resolver));
+                *err = LoadError::kError;
+                return false;
+            }
             *entry.where =
                 CallIfuncResolver(entry.resolver) + static_cast<ElfW(Addr)>(entry.addend);
         }
@@ -1317,7 +1576,12 @@ Image *Image::Load(int fd, const char *name, bool anonymous, LoadError *err) {
         }
     }
 
-    std::shared_ptr<Image> img(new Image());
+    Image *raw_img = new (std::nothrow) Image();
+    if (raw_img == nullptr) {
+        *err = LoadError::kError;
+        return nullptr;
+    }
+    std::shared_ptr<Image> img(raw_img);
     img->name_ = name ? name : "(anonymous)";
 
     if (!img->MapSegments(fd, ehdr, phdrs, anonymous, err) || !img->ParseDynamic(err)) {
@@ -1478,34 +1742,60 @@ void ForEachImage(void (*fn)(Image *, void *), void *arg) {
 }
 
 bool GnuPropertyNoteHasBti(const uint8_t *note, size_t size) {
+    if (note == nullptr) return false;
+    auto align_up_rem = [](size_t val, size_t align, size_t rem, size_t *out) -> bool {
+        if (val > rem) return false;
+        const size_t mask = align - 1;
+        if (val > SIZE_MAX - mask) return false;
+        const size_t aligned = (val + mask) & ~mask;
+        if (aligned > rem) return false;
+        *out = aligned;
+        return true;
+    };
+
     const uint8_t *p = note;
-    const uint8_t *end = note + size;
-    while (p + 12 <= end) {
-        uint32_t namesz = ReadU32(p);
-        uint32_t descsz = ReadU32(p + 4);
-        uint32_t ntype = ReadU32(p + 8);
-        const uint8_t *name = p + 12;
-        const uint8_t *desc = name + AlignUp(namesz, 4);
-        if (desc > end) break;
+    size_t rem = size;
+    while (rem >= 12) {
+        const uint32_t namesz = ReadU32(p);
+        const uint32_t descsz = ReadU32(p + 4);
+        const uint32_t ntype = ReadU32(p + 8);
+        p += 12;
+        rem -= 12;
+
+        size_t name_step = 0;
+        if (!align_up_rem(namesz, 4, rem, &name_step)) break;
+        const uint8_t *name = p;
+        p += name_step;
+        rem -= name_step;
+
+        if (descsz > rem) break;
+        const uint8_t *desc = p;
 
         if (ntype == NT_GNU_PROPERTY_TYPE_0 && namesz == 4 && memcmp(name, "GNU", 4) == 0) {
             const uint8_t *pp = desc;
-            const uint8_t *pend = desc + descsz;
-            if (pend > end) pend = end;
+            size_t prem = descsz;
             // Each property: pr_type (u32), pr_datasz (u32), data, padded to a
-            // pointer-size boundary (8 on LP64).
-            while (pp + 8 <= pend) {
-                uint32_t pr_type = ReadU32(pp);
-                uint32_t pr_datasz = ReadU32(pp + 4);
-                const uint8_t *pr_data = pp + 8;
-                if (pr_data + pr_datasz > pend) break;
+            // pointer-size boundary (8 on LP64, 4 on ILP32).
+            while (prem >= 8) {
+                const uint32_t pr_type = ReadU32(pp);
+                const uint32_t pr_datasz = ReadU32(pp + 4);
+                pp += 8;
+                prem -= 8;
+                if (pr_datasz > prem) break;
                 if (pr_type == GNU_PROPERTY_AARCH64_FEATURE_1_AND && pr_datasz >= 4) {
-                    if (ReadU32(pr_data) & GNU_PROPERTY_AARCH64_FEATURE_1_BTI) return true;
+                    if (ReadU32(pp) & GNU_PROPERTY_AARCH64_FEATURE_1_BTI) return true;
                 }
-                pp = pr_data + AlignUp(pr_datasz, sizeof(ElfW(Addr)));
+                size_t pr_step = 0;
+                if (!align_up_rem(pr_datasz, sizeof(ElfW(Addr)), prem, &pr_step)) break;
+                pp += pr_step;
+                prem -= pr_step;
             }
         }
-        p = desc + AlignUp(descsz, 4);
+
+        size_t desc_step = 0;
+        if (!align_up_rem(descsz, 4, rem, &desc_step)) break;
+        p += desc_step;
+        rem -= desc_step;
     }
     return false;
 }

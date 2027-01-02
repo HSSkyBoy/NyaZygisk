@@ -3,6 +3,7 @@
 #include "daemon.hpp"
 
 #include "elf_util.h"
+#include "hyos_process.hpp"
 #include "logging.hpp"
 #include "module_loader.hpp"
 #include "zn_hook.hpp"
@@ -25,6 +26,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -51,7 +53,8 @@ int api_pltHook(void* base, const char* symbol, void* hook, void** original) {
 
 int api_inlineHook(void* target, void* addr, void** original) {
     if (!target || !addr) return ZN_FAILED;
-    return zn::hook::inlineHook(target, addr, original) ? ZN_SUCCESS : ZN_FAILED;
+    return zn::hook::inlineHook(target, addr, original, __builtin_return_address(0)) ? ZN_SUCCESS
+                                                                                     : ZN_FAILED;
 }
 
 int api_inlineUnhook(void* target) {
@@ -254,11 +257,6 @@ bool readProcCmdline(char* out, size_t max_len) {
     return complete;
 }
 
-bool isSpawnerCmdline(std::string_view cmdline) {
-    return cmdline.empty() || cmdline == "usap64" || cmdline == "usap32" ||
-           cmdline == "hyos_spawner" || cmdline.ends_with("/hyos_spawner");
-}
-
 void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
     const int module_count = g_hyos_module_count.load(std::memory_order_acquire);
     if (!hyosInChild() || module_count == 0) return;
@@ -272,23 +270,23 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
     strlcpy(se_info_buf, se_info ? se_info : "", sizeof(se_info_buf));
 
     char cmdline_buf[256] = {};
-    if (readProcCmdline(cmdline_buf, sizeof(cmdline_buf)) && !isSpawnerCmdline(cmdline_buf)) {
-        strlcpy(process_name, cmdline_buf, sizeof(process_name));
-    } else if (g_cap_has_process_name.load(std::memory_order_acquire) &&
-               g_cap_process_name[0] != '\0') {
-        std::string_view cap(g_cap_process_name);
-        std::string_view pkg(package_name);
-        // pthread_setname_np is capped at 15 chars (TASK_COMM_LEN - 1) and hyos_spawner
-        // passes the trailing 15 chars (e.g. "m.miui.weather2" for "com.miui.weather2").
-        if (cap.size() == 15 && pkg.size() > 15 && pkg.ends_with(cap)) {
-            strlcpy(process_name, package_name, sizeof(process_name));
-        } else {
-            strlcpy(process_name, g_cap_process_name, sizeof(process_name));
-        }
-    } else if (prctl(PR_GET_NAME, process_name, 0, 0, 0) != 0 || process_name[0] == '\0') {
-        strlcpy(process_name, package_name[0] != '\0' ? package_name : "hyos_app",
-                sizeof(process_name));
-    }
+    const std::string_view cmdline =
+        readProcCmdline(cmdline_buf, sizeof(cmdline_buf)) ? std::string_view(cmdline_buf)
+                                                          : std::string_view{};
+    const std::string_view captured =
+        (g_cap_has_process_name.load(std::memory_order_acquire) && g_cap_process_name[0] != '\0')
+            ? std::string_view(g_cap_process_name)
+            : std::string_view{};
+    char comm_buf[32] = {};
+    const std::string_view comm =
+        (prctl(PR_GET_NAME, comm_buf, 0, 0, 0) == 0 && comm_buf[0] != '\0')
+            ? std::string_view(comm_buf, strnlen(comm_buf, sizeof(comm_buf) - 1))
+            : std::string_view{};
+    const std::string_view selected =
+        selectHyosProcessName(cmdline, captured, comm, std::string_view(package_name));
+    const size_t copy_len = std::min(selected.size(), sizeof(process_name) - 1);
+    memcpy(process_name, selected.data(), copy_len);
+    process_name[copy_len] = '\0';
 
     hyosCleanupChildHooks();
 
@@ -296,10 +294,14 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
     // re-run anonymization now that the child has transitioned into appdomain and
     // before module callbacks can spawn threads that mutate .data/.bss mid-mremap.
     if (g_hyos_anon_mem) {
-        modloader::WithImagesLocked(
+        zn::hook::withHookLocksHeld(
             [](void*) {
-                spoof_self_library_maps(/*clear_write_permission=*/false);
-                spoof_module_maps(/*clear_write_permission=*/true);
+                modloader::WithImagesLocked(
+                    [](void*) {
+                        spoof_self_library_maps(/*clear_write_permission=*/false);
+                        spoof_module_maps(/*clear_write_permission=*/true);
+                    },
+                    nullptr);
             },
             nullptr);
     }

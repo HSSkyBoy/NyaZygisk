@@ -24,7 +24,7 @@ void *Dlopen(int memfd, const char *name, bool *via_system, const char *custom_n
         const bool anonymous = is_anonymous_memory_enabled();
         linker::LoadError err = linker::LoadError::kNone;
         if (void *h = linker::Dlopen(memfd, linker_name, anonymous, &err)) {
-            *via_system = false;
+            if (via_system != nullptr) *via_system = false;
             LOGI("modloader: %s loaded by custom linker", linker_name ? linker_name : "(module)");
             return h;
         }
@@ -41,8 +41,9 @@ void *Dlopen(int memfd, const char *name, bool *via_system, const char *custom_n
              linker_name ? linker_name : "(module)");
     }
 
-    *via_system = true;
-    return DlopenMem(memfd, RTLD_NOW, name);
+    void *h = DlopenMem(memfd, RTLD_NOW, name);
+    if (via_system != nullptr) *via_system = (h != nullptr);
+    return h;
 }
 
 void *Dlsym(void *handle, const char *name) {
