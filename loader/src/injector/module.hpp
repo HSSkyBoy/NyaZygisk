@@ -52,7 +52,6 @@ struct AppSpecializeArgs_v3 {
     jstring &instruction_set;
     jstring &app_data_dir;
 
-    jintArray *fds_to_close = nullptr;
     jintArray *fds_to_ignore = nullptr;
     jboolean *is_child_zygote = nullptr;
     jboolean *is_top_app = nullptr;
@@ -271,7 +270,8 @@ struct ZygiskContext {
         ServerSpecializeArgs_v1 *server;
     } args;
 
-    const char *process;
+    const char *process = nullptr;
+    char process_buf[256]{};
     std::list<ZygiskModule> modules;
 
     pid_t pid;
@@ -307,6 +307,7 @@ struct ZygiskContext {
     ZygiskContext(JNIEnv *env, void *args);
     ~ZygiskContext();
 
+    void capture_process_name();
     void run_modules_pre();
     void run_modules_post();
     DCL_PRE_POST(fork)
@@ -378,7 +379,11 @@ struct HookContext {
     bool skip_hooking_unloader = false;
     bool unloader_hooked = false;
     bool unloader_attempted = false;
+    bool zygote_jni_hooked = false;
+    bool natives_stuck = false;
     bool mount_ns_cached = false;
+    bool mount_ns_post_preload_checked = false;
+    bool cfi_shadow_cached = false;
     bool zygote_text_hooked = false;
     // True once the .text detour path was taken: restore must never fall back to
     // RegisterNatives after this point.
@@ -411,7 +416,7 @@ struct HookContext {
     bool hook_unloader();
     void restore_plt_hook();
     void restore_android_runtime_plt_hooks();
-    void hook_zygote_jni();
+    bool hook_zygote_jni();
     void restore_zygote_hook(JNIEnv *env);
     bool restore_zygote_text_hook() noexcept;
     void hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods methods);

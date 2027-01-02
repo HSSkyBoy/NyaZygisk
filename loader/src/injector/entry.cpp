@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstring>
 
 #include "daemon.hpp"
 #include "logging.hpp"
@@ -30,6 +31,15 @@ using namespace std;
 }
 #endif
 
+static void spoof_self_library_maps_locked() {
+    zn::hook::withHookLocksHeld(
+        [](void*) {
+            modloader::WithImagesLocked(
+                [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); }, nullptr);
+        },
+        nullptr);
+}
+
 extern "C" [[gnu::visibility("default")]] [[clang::no_stack_protector]]
 int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t config_bits) {
     LOGI("zygisk library injected, version %s [mode: %d]", ZKSU_VERSION, mode);
@@ -41,6 +51,9 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
             static_cast<int>((config_bits >> kEntryConfigPltShift) & kEntryConfigPltMask);
         set_config_overrides(anon_mem, custom_linker, plt_engine);
     }
+    const bool should_clear_ptrace_msg =
+        (config_bits & kEntryConfigValid) == 0 ||
+        (config_bits & kEntryConfigClearPtraceMsg) != 0;
 
     if (mode == TraceMode::ZN_OTHER) {
         int boot_fd = static_cast<int>(reinterpret_cast<uintptr_t>(path));
@@ -55,17 +68,13 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         clean_libc_trace();
         if (zn::hasResidentState() || modloader::HasLoadedImages()) {
             if (is_anonymous_memory_enabled()) {
-                modloader::WithImagesLocked(
-                    [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
-                    nullptr);
+                spoof_self_library_maps_locked();
             }
             return 1;
         }
         if (!linker_cleaned || addr == nullptr || size == 0) {
             if (is_anonymous_memory_enabled()) {
-                modloader::WithImagesLocked(
-                    [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
-                    nullptr);
+                spoof_self_library_maps_locked();
             }
             return 0;
         }
@@ -77,16 +86,16 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
 #if defined(__aarch64__)
         static_cast<void>(lsplt::ResetState());
         // Only clear the CFI shadow when the munmap below really happens.
-        clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(addr), unmap_size);
+        // Never fold shadow pages to PROT_NONE in multi-threaded ZN_OTHER processes.
+        clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(addr), unmap_size,
+                                   /*allow_page_fold=*/false);
         [[clang::musttail]] return zn_munmap_tail(addr, unmap_size, path, mode, config_bits);
 #else
         // No tail-munmap on this ABI: stay mapped and anonymize ourselves, keeping the
         // CFI shadow (kCfiUncheckedShadow) intact for the still-reachable library.
         (void) unmap_size;
         if (is_anonymous_memory_enabled()) {
-            modloader::WithImagesLocked(
-                [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
-                nullptr);
+            spoof_self_library_maps_locked();
         }
         return 0;
 #endif
@@ -107,9 +116,7 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         wipe_buffer(tmp_path);
         clean_libc_trace();
         if (is_anonymous_memory_enabled()) {
-            modloader::WithImagesLocked(
-                [](void*) { spoof_self_library_maps(/*clear_write_permission=*/false); },
-                nullptr);
+            spoof_self_library_maps_locked();
         }
         return 1;
     }
@@ -129,20 +136,26 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
     case TraceMode::STANDALONE:
         if (!hook_entry(addr, size)) return 0;
         static_cast<void>(zygiskd::InitSharedMemory());
-        send_seccomp_event_if_needed();
+        if (should_clear_ptrace_msg) {
+            send_seccomp_event_if_needed();
+        }
+        // A zygote caught at its entry point runs these itself on the way up. One that
+        // was already running is past that point, so drive them here before loading ZN
+        // modules (which may spawn threads and preclude single-threaded .text hooking).
+        if (!trigger_zygote_hooks()) return 0;
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();
-        // A zygote caught at its entry point runs these itself on the way up. One that
-        // was already running is past that point, so drive them here.
-        if (!trigger_zygote_hooks()) return 0;
         if (g_hook != nullptr) {
             static_cast<void>(g_hook->cache_clean_mount_namespace());
         }
+        cache_cfi_shadow_for_unmap();
         return 1;
     default:
         if (!hook_entry(addr, size)) return 0;
         static_cast<void>(zygiskd::InitSharedMemory());
-        send_seccomp_event_if_needed();
+        if (should_clear_ptrace_msg) {
+            send_seccomp_event_if_needed();
+        }
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();
         return 1;
@@ -162,7 +175,8 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
  * @return int Always returns 0 to indicate success, tricking the caller into thinking
  *             the handler was registered while we have actually blocked it.
  */
-extern "C" int __cxa_atexit(void (*func)(void*), void* arg, void* dso) {
+extern "C" [[gnu::visibility("hidden")]] int __cxa_atexit(void (*func)(void*), void* arg,
+                                                          void* dso) {
 #if !defined(NDEBUG) && !defined(ZYGISK_INJECTOR_NO_LOG)
     // Dl_info will be filled with information about the library
     // containing the function pointer 'func'.

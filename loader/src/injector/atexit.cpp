@@ -3,6 +3,11 @@
 #include <errno.h>
 #include <sched.h>
 
+#include <atomic>
+#include <cstddef>
+#include <cstring>
+#include <type_traits>
+
 #include "elf_parser.hpp"
 #include "logging.hpp"
 
@@ -15,6 +20,54 @@ namespace {
 // finish. We never block on it: a fork can hand us a mutex that was locked by a thread this
 // process did not inherit, and waiting on that would hang the app for good.
 constexpr int kLockAttempts = 8;
+constexpr size_t kMaxReasonableAtexitEntries = 4096 * 16;
+
+// Mirrors AtexitArray's private data layout for strict-aliasing-free structural validation
+// via memcpy() and LTO-split symbol offset checks.
+struct AtexitArrayLayout {
+    AtexitEntry *array;
+    size_t size;
+    size_t extracted_count;
+    size_t capacity;
+    uint64_t total_appends;
+};
+
+static_assert(std::is_standard_layout_v<AtexitArray>);
+static_assert(std::is_trivially_copyable_v<AtexitArray>);
+static_assert(sizeof(AtexitArrayLayout) == sizeof(AtexitArray));
+static_assert(alignof(AtexitArrayLayout) == alignof(AtexitArray));
+
+enum class ResolveState : uint8_t {
+    kUnresolved = 0,
+    kResolved = 1,
+    kNoArray = 2,
+    kNoLock = 3,
+};
+
+std::atomic<uint8_t> g_resolve_state{static_cast<uint8_t>(ResolveState::kUnresolved)};
+std::atomic<AtexitArray *> g_cached_array{nullptr};
+std::atomic<pthread_mutex_t *> g_cached_lock{nullptr};
+
+bool validateArrayInvariants(const AtexitArray *g_array, AtexitArrayLayout *out_layout = nullptr) {
+    if (g_array == nullptr) return false;
+    AtexitArrayLayout layout{};
+    memcpy(&layout, g_array, sizeof(layout));
+    if (out_layout != nullptr) *out_layout = layout;
+
+    if (layout.capacity >= kMaxReasonableAtexitEntries) return false;
+    if (layout.size > layout.capacity) return false;
+    if (layout.extracted_count > layout.size) return false;
+    if (layout.total_appends < layout.size) return false;
+
+    const uintptr_t array_addr = reinterpret_cast<uintptr_t>(layout.array);
+    if (layout.capacity == 0) {
+        if (array_addr != 0) return false;
+    } else {
+        const size_t pg = page_size();
+        if (array_addr == 0 || (array_addr & (pg - 1)) != 0) return false;
+    }
+    return true;
+}
 
 AtexitArray *findArray(const ElfParser::ElfImage &libc) {
     AtexitArray *g_array = nullptr;
@@ -26,6 +79,26 @@ AtexitArray *findArray(const ElfParser::ElfImage &libc) {
     auto p_array_start = ElfParser::findDirectSymbol<void *>(libc, "_ZL7g_array.0");
     if (p_array_start != nullptr) {
         LOGV("found modern atexit symbol '_ZL7g_array.0' at %p", p_array_start);
+        struct SplitField {
+            const char *sym;
+            size_t expected_offset;
+        };
+        constexpr SplitField kSplitFields[] = {
+            {"_ZL7g_array.1", offsetof(AtexitArrayLayout, size)},
+            {"_ZL7g_array.2", offsetof(AtexitArrayLayout, extracted_count)},
+            {"_ZL7g_array.3", offsetof(AtexitArrayLayout, capacity)},
+            {"_ZL7g_array.4", offsetof(AtexitArrayLayout, total_appends)},
+        };
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p_array_start);
+        for (const auto &field : kSplitFields) {
+            const auto field_addr = static_cast<uintptr_t>(libc.findSymbolAddress(field.sym));
+            if (field_addr != 0 && field_addr != base_addr + field.expected_offset) {
+                LOGE("atexit split symbol '%s' at %p does not match expected offset %zu from %p",
+                     field.sym, reinterpret_cast<void *>(field_addr), field.expected_offset,
+                     p_array_start);
+                return nullptr;
+            }
+        }
         g_array = reinterpret_cast<AtexitArray *>(p_array_start);
     } else {
         // --- Fallback Method: Legacy, monolithic symbol ---
@@ -40,16 +113,17 @@ AtexitArray *findArray(const ElfParser::ElfImage &libc) {
         return nullptr;
     }
 
-    // A sanity check to ensure we are pointing to a valid structure and not
-    // garbage memory. An abnormally large size is a strong indicator of an error.
-    constexpr size_t MAX_REASONABLE_ATEXIT_ENTRIES = 4096 * 16;
-    if (g_array->size() < MAX_REASONABLE_ATEXIT_ENTRIES) {
-        LOGV("successfully validated atexit array at %p with size: %zu", g_array, g_array->size());
-    } else {
-        LOGE("found atexit array symbol at %p, but its size (%zu) is unreasonably large", g_array,
-             g_array->size());
+    // Structural sanity check to ensure we are pointing to a contiguous AtexitArray and not
+    // LTO/BOLT-reordered or garbage memory.
+    AtexitArrayLayout layout{};
+    if (!validateArrayInvariants(g_array, &layout)) {
+        LOGE("found atexit array symbol at %p, but invariants failed "
+             "(array=%p size=%zu extracted=%zu cap=%zu appends=%llu)",
+             g_array, static_cast<void *>(layout.array), layout.size, layout.extracted_count,
+             layout.capacity, static_cast<unsigned long long>(layout.total_appends));
         return nullptr;
     }
+    LOGV("successfully validated atexit array at %p with size: %zu", g_array, layout.size);
 
     return g_array;
 }
@@ -176,19 +250,48 @@ const char *describe(ScrubStatus status) {
 }
 
 ScrubStatus scrubFingerprint() {
-    ElfParser::ElfImage libc("libc.so");
-    if (!libc.isValid()) {
-        PLOGE("load libc.so");
+    auto state = static_cast<ResolveState>(g_resolve_state.load(std::memory_order_acquire));
+    AtexitArray *g_array = nullptr;
+    pthread_mutex_t *lock = nullptr;
+
+    if (state == ResolveState::kUnresolved) {
+        ElfParser::ElfImage libc("libc.so");
+        if (!libc.isValid()) {
+            PLOGE("load libc.so");
+            return ScrubStatus::kNoArray;
+        }
+
+        g_array = findArray(libc);
+        if (g_array == nullptr) {
+            g_resolve_state.store(static_cast<uint8_t>(ResolveState::kNoArray),
+                                  std::memory_order_release);
+            return ScrubStatus::kNoArray;
+        }
+
+        // The lock is resolved together with the array: without it we have no safe way to mutate
+        // libc's state, and leaving the fingerprint behind beats crashing the app.
+        lock = findLock(libc);
+        if (lock == nullptr) {
+            g_resolve_state.store(static_cast<uint8_t>(ResolveState::kNoLock),
+                                  std::memory_order_release);
+            return ScrubStatus::kNoLock;
+        }
+
+        g_cached_array.store(g_array, std::memory_order_relaxed);
+        g_cached_lock.store(lock, std::memory_order_relaxed);
+        g_resolve_state.store(static_cast<uint8_t>(ResolveState::kResolved),
+                              std::memory_order_release);
+    } else if (state == ResolveState::kNoArray) {
         return ScrubStatus::kNoArray;
+    } else if (state == ResolveState::kNoLock) {
+        return ScrubStatus::kNoLock;
+    } else {
+        g_array = g_cached_array.load(std::memory_order_relaxed);
+        lock = g_cached_lock.load(std::memory_order_relaxed);
+        if (g_array == nullptr || lock == nullptr) {
+            return ScrubStatus::kNoArray;
+        }
     }
-
-    AtexitArray *g_array = findArray(libc);
-    if (g_array == nullptr) return ScrubStatus::kNoArray;
-
-    // The lock is resolved together with the array: without it we have no safe way to mutate
-    // libc's state, and leaving the fingerprint behind beats crashing the app.
-    pthread_mutex_t *lock = findLock(libc);
-    if (lock == nullptr) return ScrubStatus::kNoLock;
 
     LOGV("g_array before scrub: %s", g_array->format_state_string().c_str());
 
@@ -201,6 +304,12 @@ ScrubStatus scrubFingerprint() {
         }
     }
     if (!locked) return ScrubStatus::kLockBusy;
+
+    if (!validateArrayInvariants(g_array)) {
+        pthread_mutex_unlock(lock);
+        LOGE("atexit array invariants failed under lock at %p; skipping scrub", g_array);
+        return ScrubStatus::kNoArray;
+    }
 
     int protect_errno = 0;
     const ScrubStatus status = g_array->recompact(protect_errno);

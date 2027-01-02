@@ -180,7 +180,8 @@ void* run_system_server_hooks(void*) {
     // 2. Prepare JNI-compliant variables
     jint uid = static_cast<jint>(getuid());
     jint gid = static_cast<jint>(getgid());
-    jintArray gids = fetch_gids(env);
+    jintArray orig_gids = fetch_gids(env);
+    jintArray gids = orig_gids;
     jint runtime_flags = RuntimeFlags::LATE_INJECT;
     jlong permitted_capabilities = 0;
     jlong effective_capabilities = 0;
@@ -223,8 +224,8 @@ void* run_system_server_hooks(void*) {
     }
 
     // 5. Clean up the local JNI reference to prevent memory leaks in the ART
-    if (gids) {
-        env->DeleteLocalRef(gids);
+    if (orig_gids) {
+        env->DeleteLocalRef(orig_gids);
     }
     return nullptr;
 }

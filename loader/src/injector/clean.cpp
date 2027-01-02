@@ -4,6 +4,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -36,6 +37,7 @@
 #include "fossil.hpp"
 #include "linker.hpp"
 #include "logging.hpp"
+#include "module.hpp"
 #include "obfuscated_string.hpp"
 #include "solist.hpp"
 #include "zn_hook.hpp"
@@ -325,12 +327,189 @@ std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
     return false;
 }
 
+struct CfiUnmapCache {
+    enum class Mode : uint8_t {
+        kUnknown = 0,
+        kNoShadow = 1,
+        kExclusivePage = 2,
+    };
+
+    Mode mode = Mode::kUnknown;
+    pid_t zygote_pid = 0;
+    bool kernel_ge_5_17 = false;
+    uintptr_t lib_base = 0;
+    size_t lib_size = 0;
+    uintptr_t shadow_start = 0;
+    uintptr_t shadow_end = 0;
+    uintptr_t shadow_page = 0;
+    size_t shadow_page_size = 0;
+    uintptr_t win_start = 0;
+    uintptr_t win_end = 0;
+    int orig_prot = PROT_NONE;
+};
+
+CfiUnmapCache g_cfi_unmap_cache{};
+
+[[nodiscard]] bool detect_kernel_at_least_5_17() noexcept {
+    struct utsname uts{};
+    if (uname(&uts) != 0) return false;
+    int major = 0;
+    int minor = 0;
+    if (sscanf(uts.release, "%d.%d", &major, &minor) != 2) return false;
+    return major > 5 || (major == 5 && minor >= 17);
+}
+
+#if defined(__LP64__)
+[[nodiscard]] bool compute_single_cfi_window(uintptr_t base, size_t size, size_t pg,
+                                             uintptr_t *out_win_start,
+                                             uintptr_t *out_win_end) noexcept {
+    if (base == 0 || size == 0 || size - 1 > UINTPTR_MAX - base) return false;
+    if (pg < 4096 || (pg & (pg - 1)) != 0) return false;
+    if (pg > (UINTPTR_MAX >> 17)) return false;
+
+    const uintptr_t win_size = static_cast<uintptr_t>(pg) << 17;  // 512 MiB (4K) / 2 GiB (16K)
+    const uintptr_t win_start = base & ~(win_size - 1);
+    if (win_size > UINTPTR_MAX - win_start) return false;
+    const uintptr_t win_end = win_start + win_size;
+    if (base + size > win_end) return false;
+
+    *out_win_start = win_start;
+    *out_win_end = win_end;
+    return true;
+}
+#endif
+
+[[nodiscard]] bool any_span_overlaps_window(std::span<const AddrSpan> spans, uintptr_t win_start,
+                                            uintptr_t win_end) noexcept {
+    if (win_end <= win_start) return false;
+    for (const auto &s : spans) {
+        if (s.end <= s.start) continue;
+        if (s.start < win_end && s.end > win_start) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool table_has_ref_in_window(const CfiGranuleRefTable *table, uintptr_t win_start,
+                                           uintptr_t win_end) noexcept {
+    if (table == nullptr || win_end <= win_start) return false;
+    const uintptr_t win_first_g = win_start >> kCfiShadowGranularity;
+    const uintptr_t win_last_g = (win_end - 1) >> kCfiShadowGranularity;
+    auto it = std::lower_bound(
+        table->entries.begin(), table->entries.end(), win_first_g,
+        [](const auto &e, uintptr_t g) { return e.first < g; });
+    while (it != table->entries.end() && it->first <= win_last_g) {
+        if (it->second > 0) return true;
+        ++it;
+    }
+    return false;
+}
+
+[[nodiscard]] bool verify_shadow_page_exclusive(uintptr_t shadow_page, size_t pg,
+                                                uintptr_t first_slot,
+                                                uintptr_t last_slot) noexcept {
+    if (shadow_page == 0 || pg == 0 || (pg & (kCfiShadowEntrySize - 1)) != 0) return false;
+    const uintptr_t page_end = shadow_page + pg;
+    if (first_slot < shadow_page || last_slot >= page_end || last_slot < first_slot) return false;
+
+    for (uintptr_t p = shadow_page; p < page_end; p += kCfiShadowEntrySize) {
+        const uint16_t val = *reinterpret_cast<const uint16_t *>(p);
+        if (p < first_slot || p > last_slot) {
+            if (val != linker::kCfiInvalidShadow) return false;
+        } else {
+            if (val != linker::kCfiInvalidShadow && val != linker::kCfiUncheckedShadow) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Zero-syscall in-memory walk over all linker-loaded ELFs (libzygisk.so was already
+// unlinked from solist when linker_trace_cleaned is true).
+[[nodiscard]] bool has_loaded_elf_in_window(uintptr_t win_start, uintptr_t win_end) noexcept {
+    if (win_end <= win_start) return false;
+    struct PhdrWindowCheck {
+        uintptr_t win_start;
+        uintptr_t win_end;
+        bool overlap;
+    } ctx{win_start, win_end, false};
+
+    dl_iterate_phdr(
+        [](struct dl_phdr_info *info, size_t, void *data) -> int {
+            auto *check = static_cast<PhdrWindowCheck *>(data);
+            if (info == nullptr || info->dlpi_phdr == nullptr) return 0;
+            for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+                const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+                const uintptr_t seg_start = elf_runtime_address(info->dlpi_addr, ph.p_vaddr);
+                if (ph.p_memsz > UINTPTR_MAX - seg_start) continue;
+                const uintptr_t seg_end = seg_start + ph.p_memsz;
+                if (seg_start < check->win_end && seg_end > check->win_start) {
+                    check->overlap = true;
+                    return 1;
+                }
+            }
+            return 0;
+        },
+        &ctx);
+    return ctx.overlap;
+}
+
+// Fold a proven-exclusive single CFI shadow page back to PROT_NONE.
+// Must ONLY be called on the single-threaded child unmap path (never in resident or
+// multi-threaded processes such as unregister_cfi_unchecked() or ZN_OTHER).
+[[nodiscard]] bool fold_exclusive_cfi_shadow_page(uintptr_t shadow_page, size_t pg, int orig_prot,
+                                                  bool kernel_ge_5_17) noexcept {
+    if (kernel_ge_5_17) {
+        // On Linux >= 5.17 the kernel copies the anon VMA name into kernel memory, so
+        // recreating the page with MAP_FIXED | MAP_NORESERVE and naming it "cfi shadow"
+        // collapses the 3 split VMAs back into a single untouched ---p [anon:cfi shadow]
+        // without leaving a dangling userspace name pointer after libzygisk.so unmaps.
+        void *p = mmap(reinterpret_cast<void *>(shadow_page), pg, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        if (p == reinterpret_cast<void *>(shadow_page)) {
+            static_cast<void>(prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                                    reinterpret_cast<void *>(shadow_page), pg, "cfi shadow"));
+            return true;
+        }
+    }
+
+    // Linux < 5.17 (or MAP_FIXED failure): clear slots, release CoW dirty page via
+    // MADV_DONTNEED, and fold to PROT_NONE, restoring PROT_READ on error so the page
+    // is never left writable.
+    const bool need_mprotect = (orig_prot & PROT_WRITE) == 0;
+    if (need_mprotect &&
+        mprotect(reinterpret_cast<void *>(shadow_page), pg, PROT_READ | PROT_WRITE) != 0) {
+        LOGE("cfi-shadow: fold make writable failed");
+        return false;
+    }
+    memset(reinterpret_cast<void *>(shadow_page), 0, pg);
+    static_cast<void>(madvise(reinterpret_cast<void *>(shadow_page), pg, MADV_DONTNEED));
+    if (mprotect(reinterpret_cast<void *>(shadow_page), pg, PROT_NONE) != 0) {
+        LOGE("cfi-shadow: fold restore PROT_NONE failed");
+        if (need_mprotect) {
+            const int safe_prot = (orig_prot & PROT_READ) != 0 ? orig_prot : PROT_READ;
+            static_cast<void>(mprotect(reinterpret_cast<void *>(shadow_page), pg, safe_prot));
+        }
+        return false;
+    }
+    return true;
+}
+
 // Single-pass /proc/self/maps scan: locates "[anon:cfi shadow]" recording each
-// sub-VMA's exact original permissions, and optionally collects all PROT_EXEC VMAs
-// outside [exclude_base, exclude_base + exclude_size).
+// sub-VMA's exact original permissions, optionally collects all PROT_EXEC VMAs
+// outside [exclude_base, exclude_base + exclude_size), and optionally checks whether
+// any VMA outside [exclude_base, exclude_base + exclude_size) overlaps
+// [check_win_start, check_win_end) with zero extra heap allocations.
 [[nodiscard]] bool scan_cfi_maps(CfiShadowRange *out_shadow,
                                  std::vector<AddrSpan> *out_other_exec_spans = nullptr,
-                                 uintptr_t exclude_base = 0, size_t exclude_size = 0) {
+                                 uintptr_t exclude_base = 0, size_t exclude_size = 0,
+                                 uintptr_t check_win_start = 0, uintptr_t check_win_end = 0,
+                                 bool *out_win_has_other_vma = nullptr) {
+    if (out_win_has_other_vma != nullptr) *out_win_has_other_vma = false;
+
     std::array<char, 4096> io_buf{};
     ScopedWipe wipe_io(io_buf);
     ScopedFile fp{fopen("/proc/self/maps", "re")};
@@ -355,6 +534,20 @@ std::atomic<CfiGranuleRefTable *> g_cfi_ref_table{nullptr};
         std::array<char, 5> perms{};
         if (sscanf(line.data(), "%lx-%lx %4s", &start, &end, perms.data()) < 3) continue;
         if (end <= start) continue;
+
+        if (out_win_has_other_vma != nullptr && check_win_end > check_win_start &&
+            !*out_win_has_other_vma) {
+            if (exclude_end > exclude_base) {
+                const uintptr_t pre_end = std::min<uintptr_t>(end, exclude_base);
+                const uintptr_t post_start = std::max<uintptr_t>(start, exclude_end);
+                if ((start < pre_end && start < check_win_end && pre_end > check_win_start) ||
+                    (post_start < end && post_start < check_win_end && end > check_win_start)) {
+                    *out_win_has_other_vma = true;
+                }
+            } else if (start < check_win_end && end > check_win_start) {
+                *out_win_has_other_vma = true;
+            }
+        }
 
         const int prot = (perms[0] == 'r' ? PROT_READ : 0) |
                          (perms[1] == 'w' ? PROT_WRITE : 0) |
@@ -427,15 +620,83 @@ void collect_active_runtime_spans(uintptr_t exclude_base, size_t exclude_size,
         &out);
 }
 
+// Zero-/proc/self/maps-read fast path using the post-preload parent-zygote cache.
+// Returns true if the shadow was handled (either no shadow exists on this device/ABI, or
+// the exclusive shadow page was verified via in-memory dl_iterate_phdr and folded cleanly).
+[[nodiscard]] bool fast_clear_cfi_shadow_for_unmap(uintptr_t base, size_t size,
+                                                   const std::vector<AddrSpan> &runtime_spans,
+                                                   const CfiGranuleRefTable *table,
+                                                   bool allow_page_fold,
+                                                   bool elf_window_clear) noexcept {
+    const CfiUnmapCache &cache = g_cfi_unmap_cache;
+    if (cache.mode == CfiUnmapCache::Mode::kNoShadow && cache.zygote_pid != 0) {
+        return true;
+    }
+    if (!allow_page_fold || cache.mode != CfiUnmapCache::Mode::kExclusivePage) {
+        return false;
+    }
+    if (cache.zygote_pid == 0 || getpid() == cache.zygote_pid) {
+        return false;
+    }
+    if (base != cache.lib_base || size != cache.lib_size) {
+        return false;
+    }
+    if (!elf_window_clear) {
+        return false;
+    }
+    if (any_span_overlaps_window(runtime_spans, cache.win_start, cache.win_end)) {
+        return false;
+    }
+    if (table_has_ref_in_window(table, cache.win_start, cache.win_end)) {
+        return false;
+    }
+    if ((cache.orig_prot & PROT_READ) == 0) {
+        return true;
+    }
+
+    const uintptr_t first_slot = cache.shadow_start + ((base >> kCfiShadowGranularity) << 1);
+    const uintptr_t last_slot =
+        cache.shadow_start + (((base + size - 1) >> kCfiShadowGranularity) << 1);
+    if (!verify_shadow_page_exclusive(cache.shadow_page, cache.shadow_page_size, first_slot,
+                                      last_slot)) {
+        return false;
+    }
+
+    if (!fold_exclusive_cfi_shadow_page(cache.shadow_page, cache.shadow_page_size, cache.orig_prot,
+                                        cache.kernel_ge_5_17)) {
+        return false;
+    }
+
+    LOGV("cfi-shadow: fast-folded exclusive shadow page %p for [%p, %p]",
+         reinterpret_cast<void *>(cache.shadow_page), reinterpret_cast<void *>(base),
+         reinterpret_cast<void *>(base + size));
+    return true;
+}
+
 void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
                                     std::vector<uintptr_t> candidates,
                                     const std::vector<AddrSpan> &runtime_spans,
-                                    const CfiGranuleRefTable *table) {
+                                    const CfiGranuleRefTable *table, bool allow_page_fold) {
     if (candidates.empty()) return;
+
+    const size_t pg = page_size();
+    uintptr_t check_win_start = 0;
+    uintptr_t check_win_end = 0;
+    bool has_single_window = false;
+#if defined(__LP64__)
+    if (allow_page_fold) {
+        has_single_window = compute_single_cfi_window(exclude_base, exclude_size, pg,
+                                                      &check_win_start, &check_win_end);
+    }
+#endif
+    bool win_has_other_vma = true;
 
     CfiShadowRange shadow;
     std::vector<AddrSpan> occupied_spans = runtime_spans;
-    if (!scan_cfi_maps(&shadow, &occupied_spans, exclude_base, exclude_size)) return;
+    if (!scan_cfi_maps(&shadow, &occupied_spans, exclude_base, exclude_size, check_win_start,
+                       check_win_end, has_single_window ? &win_has_other_vma : nullptr)) {
+        return;
+    }
 
     const uintptr_t shadow_bytes = shadow.end - shadow.start;
     std::sort(candidates.begin(), candidates.end());
@@ -453,7 +714,15 @@ void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
     }
     if (safe_granules.empty()) return;
 
-    const size_t pg = page_size();
+    const bool can_fold_single_window =
+        allow_page_fold && has_single_window && !win_has_other_vma &&
+        (shadow.start & (pg - 1)) == 0 &&
+        !any_span_overlaps_window(runtime_spans, check_win_start, check_win_end) &&
+        !table_has_ref_in_window(table, check_win_start, check_win_end);
+    const bool kernel_ge_5_17 = (g_cfi_unmap_cache.zygote_pid != 0)
+                                    ? g_cfi_unmap_cache.kernel_ge_5_17
+                                    : (can_fold_single_window && detect_kernel_at_least_5_17());
+
     int total_cleared = 0;
     size_t idx = 0;
     while (idx < safe_granules.size()) {
@@ -502,8 +771,11 @@ void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
         total_cleared += cleared;
         const bool page_empty = cleared > 0 && is_page_all_zero(page_addr, pg);
 
-        // Never mprotect back to PROT_NONE without Bionic's g_dl_mutex; keep orig_prot
-        // (which has PROT_READ) so concurrent __cfi_slowpath reads see 0 without faulting.
+        // Never mprotect back to PROT_NONE without Bionic's g_dl_mutex in resident or
+        // multi-threaded callers; keep orig_prot (which has PROT_READ) so concurrent
+        // __cfi_slowpath reads see 0 without faulting. Only fold to PROT_NONE when
+        // allow_page_fold is true (single-threaded child unmap) and window exclusivity
+        // was proven across all VMAs and runtime spans.
         bool prot_restored = true;
         if (need_mprotect &&
             mprotect(reinterpret_cast<void *>(page_addr), pg, orig_prot) != 0) {
@@ -511,6 +783,11 @@ void clear_safe_cfi_granules_locked(uintptr_t exclude_base, size_t exclude_size,
             prot_restored = false;
         }
         if (page_empty && need_mprotect && prot_restored) {
+            if (can_fold_single_window &&
+                fold_exclusive_cfi_shadow_page(page_addr, pg, orig_prot, kernel_ge_5_17)) {
+                idx = next;
+                continue;
+            }
             static_cast<void>(madvise(reinterpret_cast<void *>(page_addr), pg, MADV_DONTNEED));
         }
 
@@ -713,31 +990,146 @@ void unregister_cfi_unchecked(uintptr_t base, size_t size) {
     std::lock_guard<std::mutex> lk(table->lock);
     std::vector<uintptr_t> candidates;
     table->decrement_range_and_collect_zero(first_granule, last_granule, candidates);
-    clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, table);
+    clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, table,
+                                   /*allow_page_fold=*/false);
 }
 
-void clear_cfi_shadow_for_unmap(uintptr_t base, size_t size) {
+void cache_cfi_shadow_for_unmap() {
+    if (g_hook == nullptr || g_hook->start_addr == nullptr || g_hook->block_size == 0) return;
+
+    const pid_t self_pid = getpid();
+    if (g_cfi_unmap_cache.zygote_pid == self_pid) return;
+
+    const uintptr_t lib_base = reinterpret_cast<uintptr_t>(g_hook->start_addr);
+    const size_t lib_size = g_hook->block_size;
+    if (lib_size - 1 > UINTPTR_MAX - lib_base) return;
+
+    uintptr_t win_start = 0;
+    uintptr_t win_end = 0;
+    bool has_single_window = false;
+#if defined(__LP64__)
+    const size_t pg = page_size();
+    has_single_window = compute_single_cfi_window(lib_base, lib_size, pg, &win_start, &win_end);
+#endif
+
+    CfiShadowRange shadow;
+    bool win_has_other_vma = true;
+    if (!scan_cfi_maps(&shadow, nullptr, lib_base, lib_size, win_start, win_end,
+                       has_single_window ? &win_has_other_vma : nullptr)) {
+        CfiUnmapCache next{};
+        next.mode = CfiUnmapCache::Mode::kNoShadow;
+        next.zygote_pid = self_pid;
+        g_cfi_unmap_cache = next;
+        LOGV("cfi-shadow: cached kNoShadow for zygote pid=%d", self_pid);
+        return;
+    }
+
+    const bool kernel_ge_5_17 = detect_kernel_at_least_5_17();
+    CfiUnmapCache next{};
+    next.mode = CfiUnmapCache::Mode::kUnknown;
+    next.zygote_pid = self_pid;
+    next.kernel_ge_5_17 = kernel_ge_5_17;
+
+#if defined(__LP64__)
+    if (has_single_window && !win_has_other_vma && (shadow.start & (pg - 1)) == 0) {
+        const uintptr_t shadow_bytes = shadow.end - shadow.start;
+        const uintptr_t first_granule = lib_base >> kCfiShadowGranularity;
+        const uintptr_t last_granule = (lib_base + lib_size - 1) >> kCfiShadowGranularity;
+        const uintptr_t first_off = first_granule << 1;
+        const uintptr_t last_off = last_granule << 1;
+        if (first_granule <= (UINTPTR_MAX >> 1) && last_granule <= (UINTPTR_MAX >> 1) &&
+            first_off < shadow_bytes && last_off <= shadow_bytes - kCfiShadowEntrySize) {
+            const uintptr_t first_slot = shadow.start + first_off;
+            const uintptr_t last_slot = shadow.start + last_off;
+            const uintptr_t shadow_page = page_down(first_slot, pg);
+            if (page_down(last_slot, pg) == shadow_page && shadow_page >= shadow.start &&
+                shadow_page + pg <= shadow.end) {
+                std::vector<AddrSpan> runtime_spans;
+                collect_active_runtime_spans(lib_base, lib_size, runtime_spans);
+
+                bool table_has_ref = false;
+                if (auto *table = try_get_cfi_ref_table()) {
+                    std::lock_guard<std::mutex> lk(table->lock);
+                    table_has_ref = table_has_ref_in_window(table, win_start, win_end);
+                }
+
+                const int orig_prot = span_prot_at(shadow, shadow_page);
+                const bool slots_ok =
+                    (orig_prot & PROT_READ) == 0 ||
+                    verify_shadow_page_exclusive(shadow_page, pg, first_slot, last_slot);
+
+                if (!any_span_overlaps_window(runtime_spans, win_start, win_end) &&
+                    !table_has_ref && slots_ok) {
+                    next.mode = CfiUnmapCache::Mode::kExclusivePage;
+                    next.lib_base = lib_base;
+                    next.lib_size = lib_size;
+                    next.shadow_start = shadow.start;
+                    next.shadow_end = shadow.end;
+                    next.shadow_page = shadow_page;
+                    next.shadow_page_size = pg;
+                    next.win_start = win_start;
+                    next.win_end = win_end;
+                    next.orig_prot = orig_prot;
+                    LOGV("cfi-shadow: cached exclusive shadow page %p for [%p, %p] "
+                         "(win=[%p, %p], ge517=%d)",
+                         reinterpret_cast<void *>(shadow_page),
+                         reinterpret_cast<void *>(lib_base),
+                         reinterpret_cast<void *>(lib_base + lib_size),
+                         reinterpret_cast<void *>(win_start),
+                         reinterpret_cast<void *>(win_end), kernel_ge_5_17 ? 1 : 0);
+                }
+            }
+        }
+    }
+#endif
+
+    g_cfi_unmap_cache = next;
+}
+
+void clear_cfi_shadow_for_unmap(uintptr_t base, size_t size, bool allow_page_fold) {
     if (base == 0 || size == 0 || size - 1 > UINTPTR_MAX - base) return;
+
+    if (g_cfi_unmap_cache.mode == CfiUnmapCache::Mode::kNoShadow &&
+        g_cfi_unmap_cache.zygote_pid != 0) {
+        return;
+    }
 
     std::vector<AddrSpan> runtime_spans;
     collect_active_runtime_spans(base, size, runtime_spans);
 
-    const uintptr_t first_granule = base >> kCfiShadowGranularity;
-    const uintptr_t last_granule = (base + size - 1) >> kCfiShadowGranularity;
-    std::vector<uintptr_t> candidates;
-    if (last_granule >= first_granule) {
-        candidates.reserve(static_cast<size_t>(last_granule - first_granule) + 1);
-        for (uintptr_t g = first_granule; g <= last_granule; ++g) {
-            candidates.push_back(g);
-            if (g == UINTPTR_MAX) break;
-        }
+    // Run zero-syscall dl_iterate_phdr check before acquiring CfiGranuleRefTable::lock.
+    bool elf_window_clear = false;
+    if (allow_page_fold && g_cfi_unmap_cache.mode == CfiUnmapCache::Mode::kExclusivePage &&
+        g_cfi_unmap_cache.zygote_pid != 0 && getpid() != g_cfi_unmap_cache.zygote_pid &&
+        base == g_cfi_unmap_cache.lib_base && size == g_cfi_unmap_cache.lib_size) {
+        elf_window_clear =
+            !has_loaded_elf_in_window(g_cfi_unmap_cache.win_start, g_cfi_unmap_cache.win_end);
     }
+
+    auto run_clear = [&](const CfiGranuleRefTable *table) {
+        if (fast_clear_cfi_shadow_for_unmap(base, size, runtime_spans, table, allow_page_fold,
+                                            elf_window_clear)) {
+            return;
+        }
+        const uintptr_t first_granule = base >> kCfiShadowGranularity;
+        const uintptr_t last_granule = (base + size - 1) >> kCfiShadowGranularity;
+        std::vector<uintptr_t> candidates;
+        if (last_granule >= first_granule) {
+            candidates.reserve(static_cast<size_t>(last_granule - first_granule) + 1);
+            for (uintptr_t g = first_granule; g <= last_granule; ++g) {
+                candidates.push_back(g);
+                if (g == UINTPTR_MAX) break;
+            }
+        }
+        clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, table,
+                                       allow_page_fold);
+    };
 
     if (auto *table = try_get_cfi_ref_table()) {
         std::lock_guard<std::mutex> lk(table->lock);
-        clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, table);
+        run_clear(table);
     } else {
-        clear_safe_cfi_granules_locked(base, size, std::move(candidates), runtime_spans, nullptr);
+        run_clear(nullptr);
     }
 }
 
@@ -982,7 +1374,7 @@ int spoof_fd_maps(int fd, bool private_only) {
             if (maps_parse::parse_line(line, fields, perms, maps_path) < 7)
                 continue;
             if (makedev(fields.dev_major, fields.dev_minor) != st.st_dev ||
-                static_cast<ino_t>(fields.inode) != st.st_ino)
+                fields.inode != static_cast<uint64_t>(st.st_ino))
                 continue;
             if (private_only && perms[3] != 'p')
                 continue;

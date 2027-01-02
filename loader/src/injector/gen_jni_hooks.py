@@ -113,8 +113,8 @@ class ForkAndSpec(JNIHook):
         return decl
 
 class SpecApp(ForkAndSpec):
-    def __init__(self, ver, args):
-        super().__init__(ver, args)
+    def __init__(self, ver, args, arg_exprs = None):
+        super().__init__(ver, args, arg_exprs)
         self.ret = Return('', void)
 
     def base_name(self):
@@ -155,7 +155,7 @@ rlimits = Argument('rlimits', JArray(jintArray))
 mount_external = Argument('mount_external', jint)
 se_info = Argument('se_info', jstring)
 nice_name = Argument('nice_name', jstring)
-fds_to_close = Argument('fds_to_close', jintArray, True)
+fds_to_close = Argument('fds_to_close', jintArray)
 instruction_set = Argument('instruction_set', jstring)
 app_data_dir = Argument('app_data_dir', jstring)
 
@@ -167,6 +167,9 @@ is_child_zygote = Argument('is_child_zygote', jboolean, True)
 
 # q_alt
 is_top_app = Argument('is_top_app', jboolean, True)
+
+# xr
+is_perception_app = Argument('is_perception_app', jboolean)
 
 # r
 pkg_data_info_list = Argument('pkg_data_info_list', JArray(jstring), True)
@@ -250,6 +253,12 @@ fas_grapheneos_u = ForkAndSpec('grapheneos_u', [uid, gid, gids, runtime_flags, r
     is_top_app, pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs,
     mount_sysprop_overrides, Anon(jlongArray)])
 
+# GrapheneOS 16 QPR2 added use_fifo_ui while keeping extraLongArgs at the end
+fas_grapheneos_16_qpr2 = ForkAndSpec('grapheneos_16_qpr2', [uid, gid, gids, runtime_flags, rlimits,
+    mount_external, se_info, nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set,
+    app_data_dir, is_top_app, use_fifo_ui, pkg_data_info_list, whitelisted_data_info_list,
+    mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides, Anon(jlongArray)])
+
 # GrapheneOS 17 moved extraLongArgs to the front and added a use_fifo_ui boolean
 fas_grapheneos_17 = ForkAndSpec('grapheneos_17', [Anon(jlongArray), uid, gid, gids, runtime_flags, rlimits,
     mount_external, se_info, nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set,
@@ -282,10 +291,26 @@ spec_u_oem_str = SpecApp('u_oem_str', [uid, gid, gids, runtime_flags, rlimits, m
     whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides,
     Anon(jstring)])
 
+# Android 17 / OEM variants adding use_fifo_ui (or Samsung One UI 8 boolean before is_top_app)
+spec_c = SpecApp('c', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info, nice_name,
+    is_child_zygote, instruction_set, app_data_dir, is_top_app, use_fifo_ui, pkg_data_info_list,
+    whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides],
+    arg_exprs={'is_top_app': 'is_samsung_b_zygote() ? &use_fifo_ui : &is_top_app'})
+
+spec_c_oem_str = SpecApp('c_oem_str', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+    nice_name, is_child_zygote, instruction_set, app_data_dir, is_top_app, use_fifo_ui,
+    pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs,
+    mount_sysprop_overrides, Anon(jstring)])
+
 # Android 17 QPR2 inserted cgroup_uid between uid and gid; Android 17 itself keeps the u signature
 spec_c_qpr2 = SpecApp('c_qpr2', [uid, cgroup_uid, gid, gids, runtime_flags, rlimits, mount_external,
     se_info, nice_name, is_child_zygote, instruction_set, app_data_dir, is_top_app, pkg_data_info_list,
     whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
+
+# Android XR adds is_perception_app after is_top_app without mount_sysprop_overrides
+spec_xr_u = SpecApp('xr_u', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+    nice_name, is_child_zygote, instruction_set, app_data_dir, is_top_app, is_perception_app,
+    pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs])
 
 spec_samsung_q = SpecApp('samsung_q', [uid, gid, gids, runtime_flags, rlimits, mount_external,
     se_info, Anon(jint), Anon(jint), nice_name, is_child_zygote, instruction_set, app_data_dir])
@@ -352,8 +377,9 @@ def render_header():
         gen_jni_def('zygote', [
             fas_l, fas_o, fas_p, fas_q_alt, fas_r, fas_u, fas_u_oem_str, fas_c, fas_c_oem_str,
             fas_c_qpr2, fas_samsung_m, fas_samsung_n, fas_samsung_o, fas_samsung_p,
-            fas_grapheneos_u, fas_grapheneos_17, fas_grapheneos_17_qpr2,
-            spec_q, spec_q_alt, spec_r, spec_u, spec_u_oem_str, spec_c_qpr2, spec_samsung_q,
+            fas_grapheneos_u, fas_grapheneos_16_qpr2, fas_grapheneos_17, fas_grapheneos_17_qpr2,
+            spec_q, spec_q_alt, spec_r, spec_u, spec_u_oem_str, spec_c, spec_c_oem_str,
+            spec_c_qpr2, spec_xr_u, spec_samsung_q,
             spec_grapheneos_u, spec_grapheneos_17, spec_grapheneos_17_qpr2,
             server_l, server_samsung_q, init_mount_o, init_mount_r, init_mount_t]),
         '\n',

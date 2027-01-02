@@ -1,5 +1,8 @@
 #pragma once
 
+#include <sys/mman.h>
+
+#include <cstddef>
 #include <string>
 
 #include "elf_parser.hpp"
@@ -63,29 +66,52 @@ public:
 class ProtectedDataGuard {
 public:
     ProtectedDataGuard() {
-        if (ctor != nullptr) (this->*ctor)();
+        if (ctor != nullptr) {
+            (this->*ctor)();
+        } else if (ref_count != nullptr && protect_data != nullptr) {
+            if ((*ref_count)++ == 0) {
+                (this->*protect_data)(PROT_READ | PROT_WRITE);
+            }
+        }
     }
 
     ~ProtectedDataGuard() {
-        if (dtor != nullptr) (this->*dtor)();
+        if (dtor != nullptr) {
+            (this->*dtor)();
+        } else if (ref_count != nullptr && protect_data != nullptr) {
+            if (*ref_count > 0 && --(*ref_count) == 0) {
+                (this->*protect_data)(PROT_READ);
+            }
+        }
     }
 
     static bool setup(const ElfParser::ElfImage &linker) {
-        // Helper lambda to attempt a primary symbol, then a fallback symbol
-        auto resolve = [&linker](const char *primary, const char *fallback) -> FuncType {
-            auto addr = linker.findSymbolAddress(primary);
-            if (!addr) {
-                addr = linker.findSymbolAddress(fallback);
-            }
+        ctor = nullptr;
+        dtor = nullptr;
+        ref_count = nullptr;
+        protect_data = nullptr;
 
-            return addr ? MemFunc{.data = {.p = reinterpret_cast<void *>(addr), .adj = 0}}.f
-                        : nullptr;
-        };
+        ctor = resolveMemFunc<FuncType>(linker, "__dl__ZN18ProtectedDataGuardC2Ev",
+                                        "__dl__ZN18ProtectedDataGuardC1Ev");
+        dtor = resolveMemFunc<FuncType>(linker, "__dl__ZN18ProtectedDataGuardD2Ev",
+                                        "__dl__ZN18ProtectedDataGuardD1Ev");
 
-        ctor = resolve("__dl__ZN18ProtectedDataGuardC2Ev", "__dl__ZN18ProtectedDataGuardC1Ev");
-        dtor = resolve("__dl__ZN18ProtectedDataGuardD2Ev", "__dl__ZN18ProtectedDataGuardD1Ev");
+        if (ctor == nullptr || dtor == nullptr) {
+            ref_count = ElfParser::findDirectSymbol<size_t>(
+                linker, "__dl__ZN18ProtectedDataGuard10ref_count_E");
+            protect_data = resolveMemFunc<ProtectFuncType>(
+                linker, "__dl__ZN18ProtectedDataGuard12protect_dataEi", nullptr);
+        }
 
-        return ctor != nullptr && dtor != nullptr;
+        const bool fallback_ready = (ref_count != nullptr && protect_data != nullptr);
+        const bool ok = (ctor != nullptr || fallback_ready) && (dtor != nullptr || fallback_ready);
+        if (!ok) {
+            ctor = nullptr;
+            dtor = nullptr;
+            ref_count = nullptr;
+            protect_data = nullptr;
+        }
+        return ok;
     }
 
     ProtectedDataGuard(const ProtectedDataGuard &) = delete;
@@ -94,18 +120,34 @@ public:
 
 private:
     using FuncType = void (ProtectedDataGuard::*)();
+    using ProtectFuncType = void (ProtectedDataGuard::*)(int);
 
-    inline static FuncType ctor = nullptr;
-    inline static FuncType dtor = nullptr;
-
+    template <typename T>
     union MemFunc {
-        FuncType f;
+        T f;
 
         struct {
             void *p;
             std::ptrdiff_t adj;
         } data;
     };
+
+    template <typename T>
+    static T resolveMemFunc(const ElfParser::ElfImage &linker, const char *primary,
+                            const char *fallback) {
+        auto addr = linker.findSymbolAddress(primary);
+        if (!addr && fallback != nullptr) {
+            addr = linker.findSymbolAddress(fallback);
+        }
+
+        return addr ? MemFunc<T>{.data = {.p = reinterpret_cast<void *>(addr), .adj = 0}}.f
+                    : nullptr;
+    }
+
+    inline static FuncType ctor = nullptr;
+    inline static FuncType dtor = nullptr;
+    inline static size_t *ref_count = nullptr;
+    inline static ProtectFuncType protect_data = nullptr;
 };
 
 struct HeuristicOffsets {

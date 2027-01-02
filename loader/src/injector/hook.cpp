@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <initializer_list>
+#include <link.h>
 #include <pthread.h>
 #include <sched.h>
 #include <strings.h>
@@ -257,6 +258,16 @@ constexpr const char *kZygote = "com/android/internal/os/Zygote";
 ZygiskContext *g_ctx;
 HookContext *g_hook;
 
+static void spoof_self_library_maps_locked() {
+    zn::hook::withHookLocksHeld(
+        [](void *) {
+            modloader::WithImagesLocked(
+                [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
+                nullptr);
+        },
+        nullptr);
+}
+
 // -----------------------------------------------------------------
 
 #define DCL_HOOK_FUNC(ret, func, ...)                                                              \
@@ -265,15 +276,17 @@ HookContext *g_hook;
 
 DCL_HOOK_FUNC(static char *, strdup, const char *str) {
     static std::atomic<bool> zygote_hooked{false};
-    
-    if (!zygote_hooked.load(std::memory_order_acquire) && str != nullptr) {
+
+    if (!zygote_hooked.load(std::memory_order_acquire) && str != nullptr && g_hook != nullptr) {
         if (str[0] == kZygoteInit[0] && strcmp(kZygoteInit, str) == 0) {
             bool expected = false;
             if (zygote_hooked.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-                g_hook->hook_zygote_jni();
-                wipe_map_infos(g_hook->cached_map_infos);
-                g_hook->cached_map_infos =
-                    scan_target_map_infos({"/libandroid_runtime.so", "/libart.so"});
+                if (g_hook != nullptr) {
+                    static_cast<void>(g_hook->hook_zygote_jni());
+                    wipe_map_infos(g_hook->cached_map_infos);
+                    g_hook->cached_map_infos =
+                        scan_target_map_infos({"/libandroid_runtime.so", "/libart.so"});
+                }
             }
         }
     }
@@ -351,7 +364,7 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
 }
 
 // Fallback for isolated / webview_zygote / MOUNT_EXTERNAL_NONE processes that drop
-// privileges via setresgid() without ever calling unshare(CLONE_NEWNS).
+// privileges via setresgid()/setresuid() without ever calling unshare(CLONE_NEWNS).
 // Pure setns() (without an extra unshare) preserves stock AOSP's shared-namespace
 // topology so long-lived webview_zygote/app_zygote remain live-cleaned by nsdaemon,
 // while nsdaemon's one-time initial re-unshare already provides contiguous mount IDs.
@@ -363,13 +376,24 @@ DCL_HOOK_FUNC(static int, setresgid, gid_t rgid, gid_t egid, gid_t sgid) {
     return old_setresgid(rgid, egid, sgid);
 }
 
+DCL_HOOK_FUNC(static int, setresuid, uid_t ruid, uid_t euid, uid_t suid) {
+    {
+        ScopedErrno restore_errno;
+        static_cast<void>(maybe_switch_to_clean_ns());
+    }
+    return old_setresuid(ruid, euid, suid);
+}
+
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
     static std::atomic<bool> unloader_triggered{false};
-    
+
+    if (g_hook == nullptr) {
+        return old_property_get(key, value, default_value);
+    }
+
     bool expected = false;
     if (unloader_triggered.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        
-        if (!g_hook->skip_hooking_unloader) {
+        if (g_hook != nullptr && !g_hook->skip_hooking_unloader && !g_hook->unloader_hooked) {
             if (!g_hook->hook_unloader()) {
                 unloader_triggered.store(false, std::memory_order_release);
                 return old_property_get(key, value, default_value);
@@ -399,12 +423,18 @@ DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *defau
 static int (*old_pthread_attr_setstacksize)(void *target, size_t size);
 [[clang::no_stack_protector]]
 static int new_pthread_attr_setstacksize(void *target, size_t size) {
+    // Manual inflight tracking (never RAII across [[clang::musttail]]).
+    static std::atomic<int> inflight{0};
+    inflight.fetch_add(1, std::memory_order_acq_rel);
+
     int res = old_pthread_attr_setstacksize(static_cast<pthread_attr_t *>(target), size);
 
+    // Evaluate `res == 0 && gettid() == getpid()` BEFORE touching `g_hook` so sibling
+    // threads never race with the main thread deleting `g_hook` during teardown.
     // teardown_armed, not should_unmap, gates this block: should_unmap means "safe to
     // musttail munmap" and is cleared whenever a restore step fails, which must not
     // disable the remaining cleanup or the retry of the restore below.
-    if (g_hook != nullptr && g_hook->teardown_armed && gettid() == getpid()) {
+    if (res == 0 && gettid() == getpid() && g_hook != nullptr && g_hook->teardown_armed) {
         // Only perform unloading on the main thread
         if (g_hook->zygote_text_hooked) {
             if (!g_hook->restore_zygote_text_hook()) {
@@ -414,6 +444,22 @@ static int new_pthread_attr_setstacksize(void *target, size_t size) {
         }
 
         g_hook->restore_plt_hook();
+        if (g_hook->should_unmap) {
+            constexpr int kMaxWaitSpins = 256;
+            for (int spin = 0;
+                 spin < kMaxWaitSpins && inflight.load(std::memory_order_acquire) > 1; ++spin) {
+                sched_yield();
+            }
+            if (inflight.load(std::memory_order_acquire) > 1) {
+                LOGW("keep libzygisk.so mapped: sibling thread still inside unloader hook");
+                g_hook->should_unmap = false;
+            }
+        }
+        if (g_hook->start_addr == nullptr || g_hook->block_size == 0) {
+            LOGW("keep libzygisk.so mapped: invalid unmap range (%p, %zu)", g_hook->start_addr,
+                 g_hook->block_size);
+            g_hook->should_unmap = false;
+        }
         if (!g_hook->linker_trace_cleaned) {
             // Unmapping libzygisk.so while its soinfo is still linked in the linker's
             // solist leaves a dangling dlpi_phdr pointer, crashing dl_iterate_phdr callers.
@@ -435,11 +481,9 @@ static int new_pthread_attr_setstacksize(void *target, size_t size) {
         if (!g_hook->should_unmap && g_hook->anonymous_memory_enabled) {
             // Anonymize our own mappings regardless of should_spoof_maps: we stay
             // resident, so the libzygisk.so path would otherwise remain in maps.
-            // Hold the image lock so resident modules cannot write our .data
-            // (g_images) mid copy-and-mremap. Our .data/.bss must stay writable.
-            modloader::WithImagesLocked(
-                [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
-                nullptr);
+            // Hold hook locks + image lock so resident modules cannot write our .data/.bss
+            // mid copy-and-mremap. Our .data/.bss must stay writable.
+            spoof_self_library_maps_locked();
         }
         if (g_hook->should_unmap) {
             void *start_addr = g_hook->start_addr;
@@ -454,28 +498,36 @@ static int new_pthread_attr_setstacksize(void *target, size_t size) {
             // the munmap and only on the path that actually unmaps: clearing pre-fork would
             // leave zygote64 / resident processes with kCfiInvalidShadow (0) while the
             // library is still mapped, and no resident path re-registers it.
-            clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(start_addr), block_size);
+            clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(start_addr), block_size,
+                                       /*allow_page_fold=*/true);
             // Because both `pthread_attr_setstacksize` and `munmap` have the same function
             // signature, we can use `musttail` to let the compiler reuse our stack frame and thus
             // `munmap` will directly return to the caller of `pthread_attr_setstacksize`.
             LOGV("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
+            inflight.fetch_sub(1, std::memory_order_acq_rel);
             [[clang::musttail]] return munmap(start_addr, block_size);
         }
-        delete g_hook;
-        g_hook = nullptr;
+        if (!g_hook->zygote_text_hooked && !g_hook->natives_stuck && g_hook->plt_backup.empty()) {
+            delete g_hook;
+            g_hook = nullptr;
+        } else {
+            g_hook->teardown_armed = false;
+        }
     }
 
+    inflight.fetch_sub(1, std::memory_order_acq_rel);
     return res;
 }
 
 #undef DCL_HOOK_FUNC
 
 bool trigger_zygote_hooks() {
+    if (g_hook == nullptr) return false;
     LOGI("triggering zygote hook sequence");
     free(new_strdup(kZygoteInit));
     char buf[92];
     new_property_get("ro.product.cpu.abi", buf, "0");
-    return g_hook->skip_hooking_unloader;
+    return g_hook != nullptr && g_hook->zygote_jni_hooked && g_hook->skip_hooking_unloader;
 }
 
 // -----------------------------------------------------------------
@@ -508,6 +560,9 @@ ZygiskContext::~ZygiskContext() {
     // This also disables most plt hooked functions.
     g_ctx = nullptr;
 
+    wipe_buffer(process_buf);
+    process = nullptr;
+
     {
         mutex_guard lock(hook_info_lock);
         for (auto &reg : register_info) regfree(&reg.regex);
@@ -535,13 +590,18 @@ ZygiskContext::~ZygiskContext() {
     g_hook->teardown_armed = true;
     g_hook->should_unmap = true;
     g_hook->restore_zygote_hook(env);
+    // Unhook all libandroid_runtime.so PLT hooks unconditionally while single-threaded,
+    // leaving only libart.so:pthread_attr_setstacksize armed for the child unmap path.
+    g_hook->restore_android_runtime_plt_hooks();
 
     // Child zygotes (app_zygote / webview_zygote) stay single-threaded and invoke
     // untrusted ZygotePreload.doPreload() without starting ART daemon threads, so
     // pthread_attr_setstacksize never fires in them. Perform early teardown now.
     if (has_flag(IS_CHILD_ZYGOTE)) {
-        const bool must_stay_resident = !g_hook->linker_trace_cleaned || !g_hook->unloader_hooked ||
-                                        modloader::HasLoadedImages() || zn::hasResidentState();
+        const bool must_stay_resident = !g_hook->should_unmap || g_hook->zygote_text_hooked ||
+                                        g_hook->natives_stuck || !g_hook->linker_trace_cleaned ||
+                                        !g_hook->unloader_hooked || modloader::HasLoadedImages() ||
+                                        zn::hasResidentState();
         if (must_stay_resident) {
             g_hook->should_unmap = false;
             g_hook->restore_plt_hook();
@@ -549,30 +609,28 @@ ZygiskContext::~ZygiskContext() {
                 spoof_module_maps(true);
             }
             if (g_hook->anonymous_memory_enabled) {
-                modloader::WithImagesLocked(
-                    [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
-                    nullptr);
+                spoof_self_library_maps_locked();
             }
-            // Only free g_hook if .text is no longer detoured into our JNI hook lambdas.
-            if (!g_hook->zygote_text_hooked) {
+            // Only free g_hook if no .text detour, JNI native hook, or PLT hook still references it.
+            if (!g_hook->zygote_text_hooked && !g_hook->natives_stuck &&
+                g_hook->plt_backup.empty()) {
                 delete g_hook;
                 g_hook = nullptr;
+            } else {
+                g_hook->teardown_armed = false;
             }
         } else {
-            // Unhook all libandroid_runtime.so PLT hooks immediately while keeping
+            // libandroid_runtime.so PLT hooks were already unhooked above while keeping
             // libart.so:pthread_attr_setstacksize armed (should_unmap == true) so
             // isolated children forked later still cleanly musttail munmap when their
             // ART threads start.
-            g_hook->restore_android_runtime_plt_hooks();
             if (g_hook->should_spoof_maps && g_hook->anonymous_memory_enabled) {
                 spoof_module_maps(true);
                 g_hook->should_spoof_maps = false;
             }
             if (g_hook->anonymous_memory_enabled) {
                 // Anonymizes in-place (preserving [start_addr, start_addr + block_size)).
-                modloader::WithImagesLocked(
-                    [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
-                    nullptr);
+                spoof_self_library_maps_locked();
             }
         }
     }
@@ -602,6 +660,9 @@ HookContext::~HookContext() {
     zygote_text_hooked = false;
     zygote_text_hook_used = false;
     zygote_text_patch_count = 0;
+    zygote_jni_hooked = false;
+    natives_stuck = false;
+    mount_ns_post_preload_checked = false;
     teardown_armed = false;
     start_addr = nullptr;
     block_size = 0;
@@ -640,6 +701,113 @@ void HookContext::register_hook(dev_t dev, ino_t inode, const char *symbol, void
 
 #define PLT_HOOK_REGISTER(DEV, INODE, NAME) PLT_HOOK_REGISTER_SYM(DEV, INODE, #NAME, NAME)
 
+namespace {
+
+std::string_view strip_deleted_suffix(std::string_view path) noexcept {
+    constexpr std::string_view kDeleted = " (deleted)";
+    if (path.ends_with(kDeleted)) {
+        path.remove_suffix(kDeleted.size());
+    }
+    return path;
+}
+
+bool is_libart_path(std::string_view path) noexcept {
+    path = strip_deleted_suffix(path);
+    return path == "libart.so" || path.ends_with("/libart.so");
+}
+
+// Stack-buffered /proc/self/maps scan for hook_unloader() that preserves both
+// libandroid_runtime.so and all segments of the resolved libart.so (matched via
+// dl_iterate_phdr base address or exact basename stripping " (deleted)") plus their
+// writable anonymous continuations, without leaking unrelated map paths onto the heap.
+std::vector<lsplt::MapInfo> scan_unloader_map_infos(uintptr_t art_base, dev_t *out_art_dev,
+                                                    ino_t *out_art_inode) {
+    std::vector<lsplt::MapInfo> result;
+    if (out_art_dev != nullptr) *out_art_dev = 0;
+    if (out_art_inode != nullptr) *out_art_inode = 0;
+
+    std::array<char, 4096> io_buf{};
+    ScopedWipe wipe_io(io_buf);
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (!f) return result;
+    setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+
+    std::array<char, 1024> line{};
+    ScopedWipe wipe_line(line);
+    std::array<char, 512> mpath{};
+    ScopedWipe wipe_mpath(mpath);
+
+    dev_t art_dev = 0;
+    uint64_t art_inode64 = 0;
+    uintptr_t cont_end = 0;
+    while (fgets(line.data(), static_cast<int>(line.size()), f) != nullptr) {
+        if (strchr(line.data(), '\n') == nullptr) {
+            int ch = 0;
+            while ((ch = fgetc(f)) != '\n' && ch != EOF) {
+            }
+        }
+        maps_parse::Fields fields{};
+        char perms[8] = {};
+        const int n = maps_parse::parse_line(line.data(), fields, perms, mpath.data());
+        const uintptr_t start = fields.start, end = fields.end, offset = fields.offset;
+        const unsigned int devmaj = fields.dev_major, devmin = fields.dev_minor;
+        const uint64_t inode = fields.inode;
+        if (n < 7) {
+            cont_end = 0;
+            continue;
+        }
+        const bool is_private = (perms[3] == 'p');
+        uint8_t prot = 0;
+        if (perms[0] == 'r') prot |= PROT_READ;
+        if (perms[1] == 'w') prot |= PROT_WRITE;
+        if (perms[2] == 'x') prot |= PROT_EXEC;
+
+        const dev_t dev = static_cast<dev_t>(makedev(devmaj, devmin));
+        std::string_view path_sv = (n >= 8) ? std::string_view(mpath.data()) : std::string_view{};
+        const bool is_anon = path_sv.empty() || path_sv[0] == '[';
+
+        if (!is_anon && art_inode64 == 0 && inode != 0) {
+            if ((art_base != 0 && art_base >= start && art_base < end) ||
+                (art_base == 0 && is_libart_path(path_sv))) {
+                art_dev = dev;
+                art_inode64 = inode;
+            }
+        }
+
+        if (!is_private || !(prot & PROT_READ)) {
+            cont_end = 0;
+            continue;
+        }
+        if (is_anon) {
+            if (cont_end != 0 && (prot & PROT_WRITE) && start == cont_end) {
+                result.push_back(lsplt::MapInfo{start, end, prot, is_private, offset, dev,
+                                                static_cast<ino_t>(inode), std::string(path_sv)});
+                cont_end = end;
+            } else {
+                cont_end = 0;
+            }
+            continue;
+        }
+
+        const bool is_art = (art_inode64 != 0 && dev == art_dev && inode == art_inode64);
+        const bool is_runtime = strip_deleted_suffix(path_sv).ends_with("/libandroid_runtime.so");
+        if (is_art || is_runtime) {
+            result.push_back(lsplt::MapInfo{start, end, prot, is_private, offset, dev,
+                                            static_cast<ino_t>(inode), std::string(path_sv)});
+            cont_end = (prot & PROT_WRITE) ? end : 0;
+        } else {
+            cont_end = 0;
+        }
+    }
+    fclose(f);
+
+    if (out_art_dev != nullptr) *out_art_dev = art_dev;
+    if (out_art_inode != nullptr) *out_art_inode = static_cast<ino_t>(art_inode64);
+    return result;
+}
+
+}  // namespace
+
 bool HookContext::hook_plt() {
     ino_t android_runtime_inode = 0;
     dev_t android_runtime_dev = 0;
@@ -657,34 +825,69 @@ bool HookContext::hook_plt() {
     if (!android_runtime_inode) return false;
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, fork);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, unshare);
-    PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, setresgid);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, strdup);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, property_get);
 
     const bool committed = lsplt::CommitHook(cached_map_infos);
     if (!committed) LOGE("HookContext::hook_plt failed");
 
+    // Soft-required fallback hooks for isolated / webview_zygote / MOUNT_EXTERNAL_NONE
+    // processes that drop privileges without calling unshare(CLONE_NEWNS). Committed
+    // separately so a missing PLT entry never causes `committed` above to fail.
+    if (committed) {
+        PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, setresgid);
+        PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, setresuid);
+        static_cast<void>(lsplt::CommitHook(cached_map_infos));
+    }
+
     // Remove unhooked methods
     std::erase_if(plt_backup, [](const auto &t) { return *std::get<3>(t) == nullptr; });
     if (!old_setresgid) {
-        LOGW("HookContext::hook_plt: setresgid PLT entry not found; relying on unshare hook only");
+        LOGW("HookContext::hook_plt: setresgid PLT entry not found; relying on unshare/setresuid hooks");
+    }
+    if (!old_setresuid) {
+        LOGW("HookContext::hook_plt: setresuid PLT entry not found; relying on unshare/setresgid hooks");
     }
     return committed && old_fork && old_unshare && old_strdup && old_property_get;
 }
 
 bool HookContext::hook_unloader() {
     if (unloader_attempted) return unloader_hooked;
-    ino_t art_inode = 0;
-    dev_t art_dev = 0;
 
+    uintptr_t art_base = 0;
+    dl_iterate_phdr(
+        [](struct dl_phdr_info *info, size_t, void *data) -> int {
+            if (info == nullptr || info->dlpi_name == nullptr) return 0;
+            if (!is_libart_path(info->dlpi_name)) return 0;
+            uintptr_t min_load = UINTPTR_MAX;
+            if (info->dlpi_phdr != nullptr) {
+                for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+                    const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+                    if (ph.p_type != PT_LOAD) continue;
+                    const uintptr_t seg_start =
+                        static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+                    if (seg_start < min_load) min_load = seg_start;
+                }
+            }
+            const uintptr_t base = (min_load != UINTPTR_MAX)
+                                       ? min_load
+                                       : static_cast<uintptr_t>(info->dlpi_addr);
+            if (base != 0) {
+                *static_cast<uintptr_t *>(data) = base;
+                return 1;
+            }
+            return 0;
+        },
+        &art_base);
+
+    dev_t art_dev = 0;
+    ino_t art_inode = 0;
     wipe_map_infos(cached_map_infos);
-    cached_map_infos = scan_target_map_infos({"/libandroid_runtime.so", "/libart.so"});
-    for (auto &map : cached_map_infos) {
-        if (map.path.ends_with("/libart.so")) {
-            art_inode = map.inode;
-            art_dev = map.dev;
-            break;
-        }
+    cached_map_infos = scan_unloader_map_infos(art_base, &art_dev, &art_inode);
+    if (!art_inode && art_base != 0) {
+        // Fallback to exact-basename path matching if dl_iterate_phdr base did not match.
+        wipe_map_infos(cached_map_infos);
+        cached_map_infos = scan_unloader_map_infos(0, &art_dev, &art_inode);
     }
 
     if (!art_inode) return false;
@@ -692,25 +895,32 @@ bool HookContext::hook_unloader() {
     PLT_HOOK_REGISTER(art_dev, art_inode, pthread_attr_setstacksize);
     if (!lsplt::CommitHook(cached_map_infos)) {
         LOGE("HookContext::hook_unloader failed");
+        std::erase_if(plt_backup, [](const auto &t) { return *std::get<3>(t) == nullptr; });
         return false;
     }
+    std::erase_if(plt_backup, [](const auto &t) { return *std::get<3>(t) == nullptr; });
     unloader_hooked = old_pthread_attr_setstacksize != nullptr;
+    if (unloader_hooked) {
+        skip_hooking_unloader = true;
+    }
     return unloader_hooked;
 }
 
 void HookContext::restore_plt_hook() {
     if (plt_backup.empty()) return;
     // Unhook plt_hook
+    bool all_registered = true;
     for (const auto &[dev, inode, sym, old_func] : plt_backup) {
         if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
             LOGE("failed to register plt_hook [%s]", sym);
             should_unmap = false;
+            all_registered = false;
         }
     }
     if (!lsplt::CommitHook(cached_map_infos, true)) {
         LOGE("failed to restore plt_hook");
         should_unmap = false;
-    } else {
+    } else if (all_registered) {
         plt_backup.clear();
     }
 }
@@ -718,11 +928,13 @@ void HookContext::restore_plt_hook() {
 void HookContext::restore_android_runtime_plt_hooks() {
     auto *unloader_slot = reinterpret_cast<void **>(&old_pthread_attr_setstacksize);
     bool registered_any = false;
+    bool all_registered = true;
     for (const auto &[dev, inode, sym, old_func] : plt_backup) {
         if (old_func == unloader_slot) continue;
         if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
             LOGE("failed to register plt_hook [%s]", sym);
             should_unmap = false;
+            all_registered = false;
         } else {
             registered_any = true;
         }
@@ -733,9 +945,11 @@ void HookContext::restore_android_runtime_plt_hooks() {
         should_unmap = false;
         return;
     }
-    std::erase_if(plt_backup, [unloader_slot](const auto &entry) {
-        return std::get<3>(entry) != unloader_slot;
-    });
+    if (all_registered) {
+        std::erase_if(plt_backup, [unloader_slot](const auto &entry) {
+            return std::get<3>(entry) != unloader_slot;
+        });
+    }
 }
 
 // -----------------------------------------------------------------
@@ -1039,11 +1253,44 @@ static bool is_aarch64_position_independent(uint32_t insn) noexcept {
     return true;
 }
 
+static bool is_process_single_threaded() noexcept {
+    std::array<char, 4096> io_buf{};
+    ScopedWipe wipe_io(io_buf);
+    FILE *f = fopen("/proc/self/status", "re");
+    if (f == nullptr) return false;
+    setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+
+    std::array<char, 256> line{};
+    ScopedWipe wipe_line(line);
+    bool single_threaded = false;
+    while (fgets(line.data(), static_cast<int>(line.size()), f) != nullptr) {
+        if (strchr(line.data(), '\n') == nullptr) {
+            int ch = 0;
+            while ((ch = fgetc(f)) != '\n' && ch != EOF) {
+            }
+        }
+        if (strncmp(line.data(), "Threads:", 8) == 0) {
+            unsigned long threads = 0;
+            if (sscanf(line.data() + 8, "%lu", &threads) == 1 && threads == 1) {
+                single_threaded = true;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return single_threaded;
+}
+
 static bool install_zygote_text_hooks(HookContext *ctx, JNIMethods methods,
                                       const vector<JNINativeMethod> &hooks,
                                       const vector<PendingJniHook> &pending) {
     if (ctx == nullptr || ctx->zygote_text_hooked || pending.empty() ||
         pending.size() != hooks.size() || pending.size() > ctx->zygote_text_patch_addrs.size()) {
+        return false;
+    }
+
+    if (!is_process_single_threaded()) {
+        LOGW("P1 text hook: process is not single-threaded; falling back to RegisterNatives");
         return false;
     }
 
@@ -1289,7 +1536,8 @@ bool HookContext::restore_zygote_text_hook() noexcept {
 }
 
 static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods methods,
-                                  HookContext *text_hook_ctx = nullptr) {
+                                  HookContext *text_hook_ctx = nullptr,
+                                  bool prefer_static = false) {
     if (env == nullptr || clz == nullptr || methods.empty()) return;
     if (!ensure_jni_hook_initialized(env)) {
         for (auto &method : methods) {
@@ -1331,12 +1579,23 @@ static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods metho
             continue;
         }
 
-        auto method_id = env->GetMethodID(clazz, native_method.name, native_method.signature);
-        bool is_static = false;
-        if (method_id == nullptr) {
-            env->ExceptionClear();
+        jmethodID method_id = nullptr;
+        bool is_static = prefer_static;
+        if (prefer_static) {
             method_id = env->GetStaticMethodID(clazz, native_method.name, native_method.signature);
-            is_static = true;
+            if (method_id == nullptr) {
+                env->ExceptionClear();
+                method_id = env->GetMethodID(clazz, native_method.name, native_method.signature);
+                is_static = false;
+            }
+        } else {
+            method_id = env->GetMethodID(clazz, native_method.name, native_method.signature);
+            if (method_id == nullptr) {
+                env->ExceptionClear();
+                method_id =
+                    env->GetStaticMethodID(clazz, native_method.name, native_method.signature);
+                is_static = true;
+            }
         }
         if (method_id == nullptr) {
             env->ExceptionClear();
@@ -1399,7 +1658,8 @@ void HookContext::hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods meth
     hook_jni_methods_impl(env, clz, methods);
 }
 
-void HookContext::hook_zygote_jni() {
+bool HookContext::hook_zygote_jni() {
+    zygote_jni_hooked = false;
     auto get_created_java_vms = reinterpret_cast<jint (*)(JavaVM **, jsize, jsize *)>(
         dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
     if (!get_created_java_vms) {
@@ -1419,24 +1679,25 @@ void HookContext::hook_zygote_jni() {
         wipe_map_infos(nativehelper_maps);
         if (!get_created_java_vms) {
             LOGW("JNI_GetCreatedJavaVMs not found");
-            return;
+            return false;
         }
     }
     JavaVM *vm = nullptr;
     jsize num = 0;
     jint res = get_created_java_vms(&vm, 1, &num);
-    if (res != JNI_OK || vm == nullptr) return;
+    if (res != JNI_OK || vm == nullptr) return false;
     JNIEnv *env = nullptr;
     res = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
-    if (res != JNI_OK || env == nullptr) return;
+    if (res != JNI_OK || env == nullptr) return false;
 
-    if (!ensure_jni_hook_initialized(env)) return;
-    hook_jni_methods_impl(env, kZygote, zygote_methods, this);
+    if (!ensure_jni_hook_initialized(env)) return false;
+    hook_jni_methods_impl(env, kZygote, zygote_methods, this, /*prefer_static=*/true);
 
     // Each Zygote entrypoint has several version variants in the table and only one
     // resolves per device. If none of a method's variants resolves (e.g. a new OS
     // changed its native signature), that entrypoint is left unhooked and injection
     // silently breaks for the affected process class. Fail loudly instead.
+    bool matched_fas = false;
     const int api_level = android_get_device_api_level();
     for (const char *name :
          {"nativeForkAndSpecialize", "nativeSpecializeAppProcess", "nativeForkSystemServer"}) {
@@ -1447,6 +1708,9 @@ void HookContext::hook_zygote_jni() {
                 hooked = true;
                 break;
             }
+        }
+        if (hooked && strcmp(name, "nativeForkAndSpecialize") == 0) {
+            matched_fas = true;
         }
         if (!hooked)
             LOGE("no matching signature for %s; injection will not work on this build", name);
@@ -1464,6 +1728,9 @@ void HookContext::hook_zygote_jni() {
     if (!init_mount_hooked) {
         LOGW("no matching signature for zygote mount-init hook; cross-zygote unshare will not be serialized");
     }
+
+    zygote_jni_hooked = matched_fas;
+    return zygote_jni_hooked;
 }
 
 void HookContext::restore_zygote_hook(JNIEnv *env) {
@@ -1474,7 +1741,55 @@ void HookContext::restore_zygote_hook(JNIEnv *env) {
         }
         return;
     }
-    hook_jni_methods(env, kZygote, zygote_methods);
+
+    std::array<JNINativeMethod, std::tuple_size_v<decltype(zygote_methods)>> restore{};
+    size_t count = 0;
+    for (const auto &method : zygote_methods) {
+        if (method.fnPtr != nullptr && method.name != nullptr && method.signature != nullptr) {
+            restore[count++] = method;
+        }
+    }
+    if (count == 0) return;
+
+    if (env == nullptr) {
+        LOGE("restore_zygote_hook: null JNIEnv with %zu active hook(s)", count);
+        should_unmap = false;
+        natives_stuck = true;
+        return;
+    }
+
+    // Preserve any pre-existing pending JNI exception across FindClass/RegisterNatives
+    // so CheckJNI never aborts and genuine Java exceptions survive teardown.
+    jthrowable saved_exc = nullptr;
+    if (env->ExceptionCheck()) {
+        saved_exc = env->ExceptionOccurred();
+        env->ExceptionClear();
+    }
+
+    jclass clazz = env->FindClass(kZygote);
+    if (clazz == nullptr || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (clazz != nullptr) env->DeleteLocalRef(clazz);
+        LOGE("restore_zygote_hook: FindClass(%s) failed", kZygote);
+        should_unmap = false;
+        natives_stuck = true;
+    } else {
+        const jint rc = env->RegisterNatives(clazz, restore.data(), static_cast<jint>(count));
+        const bool has_exc = env->ExceptionCheck();
+        if (rc != JNI_OK || has_exc) {
+            if (has_exc) env->ExceptionClear();
+            LOGE("restore_zygote_hook: RegisterNatives failed (rc=%d, exc=%d)", rc,
+                 has_exc ? 1 : 0);
+            should_unmap = false;
+            natives_stuck = true;
+        }
+        env->DeleteLocalRef(clazz);
+    }
+
+    if (saved_exc != nullptr) {
+        env->Throw(saved_exc);
+        env->DeleteLocalRef(saved_exc);
+    }
 }
 
 // -----------------------------------------------------------------

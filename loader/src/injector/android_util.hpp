@@ -455,7 +455,7 @@ public:
      * @return True on success, false on failure.
      */
     static bool Init(JNIEnv* env) {
-        if (art_method_field_id_) return true;  // Already initialized
+        if (art_method_size != 0) return true;  // Already initialized
 
         auto executable_class = jni::FindClass(env, "java/lang/reflect/Executable");
         if (!executable_class) {
@@ -475,8 +475,16 @@ public:
             return false;
         }
         auto class_class = jni::FindClass(env, "java/lang/Class");
+        if (!class_class) {
+            LOGE("could not find java.lang.Class");
+            return false;
+        }
         jmethodID get_constructors_method = jni::GetMethodID(
             env, class_class, "getDeclaredConstructors", "()[Ljava/lang/reflect/Constructor;");
+        if (!get_constructors_method) {
+            LOGE("could not find Class.getDeclaredConstructors");
+            return false;
+        }
         auto constructors_array = jni::Cast<jobjectArray>(
             jni::CallObjectMethod(env, throwable_class, get_constructors_method));
 
@@ -487,8 +495,22 @@ public:
 
         auto first_ctor = jni::ScopedLocalRef<jobject>(
             env, env->GetObjectArrayElement(constructors_array.get(), 0));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            LOGE("failed to get first Throwable constructor.");
+            return false;
+        }
         auto second_ctor = jni::ScopedLocalRef<jobject>(
             env, env->GetObjectArrayElement(constructors_array.get(), 1));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            LOGE("failed to get second Throwable constructor.");
+            return false;
+        }
+        if (!first_ctor || !second_ctor) {
+            LOGE("Throwable constructor element is null.");
+            return false;
+        }
 
         auto* first = FromReflectedMethod(env, first_ctor.get());
         auto* second = FromReflectedMethod(env, second_ctor.get());

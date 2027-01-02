@@ -211,7 +211,23 @@ MountArgv MountArgv::find(char* search_from, char* search_to) {
 
     const size_t pg = system_page_size();
     const uintptr_t raw_start = reinterpret_cast<uintptr_t>(search_from);
-    const uintptr_t raw_end = reinterpret_cast<uintptr_t>(search_to);
+    const uintptr_t orig_end = reinterpret_cast<uintptr_t>(search_to);
+    uintptr_t raw_end = orig_end;
+
+    // Never scan at or above our own stack pointer: live stack frames and bionic_tls
+    // (including mntent_strings populated by scrub_bionic_mntbuf) sit above SP and
+    // would otherwise be matched and zeroed by cleanMemory().
+    volatile char stack_probe = 0;
+    const uintptr_t sp = reinterpret_cast<uintptr_t>(&stack_probe);
+    const bool sp_in_range = (sp >= raw_start && sp <= raw_end);
+    if (sp_in_range) {
+        const uintptr_t sp_limit = (sp > 64) ? (sp - 64) : raw_start;
+        raw_end = std::min(raw_end, sp_limit);
+    }
+    if (raw_start >= raw_end) {
+        return MountArgv(nullptr, nullptr);
+    }
+
     const uintptr_t aligned_start = raw_start & ~(static_cast<uintptr_t>(pg) - 1);
     const size_t aligned_len = static_cast<size_t>(raw_end - aligned_start);
     const size_t num_pages = (aligned_len + pg - 1) / pg;
@@ -242,19 +258,21 @@ MountArgv MountArgv::find(char* search_from, char* search_to) {
         return MountArgv(nullptr, nullptr);
     }
 
-    // Fallback if mincore() fails: scan [max(start, page_down(sp) - 256 KiB), end).
-    volatile char stack_probe = 0;
-    const uintptr_t sp = reinterpret_cast<uintptr_t>(&stack_probe);
+    // Fallback if mincore() fails: scan [max(start, page_down(sp) - 256 KiB), raw_end).
     const uintptr_t sp_page = sp & ~(static_cast<uintptr_t>(pg) - 1);
     const uintptr_t sp_window =
         (sp_page > kFallbackStackWindowBytes) ? (sp_page - kFallbackStackWindowBytes) : 0;
     const uintptr_t fallback_start =
-        (sp >= raw_start && sp <= raw_end)
+        sp_in_range
             ? std::max(raw_start, sp_window)
             : ((raw_end > kFallbackStackWindowBytes)
                    ? std::max(raw_start, raw_end - kFallbackStackWindowBytes)
                    : raw_start);
-    return scan_resident_run(reinterpret_cast<char*>(fallback_start), search_to);
+    if (fallback_start >= raw_end) {
+        return MountArgv(nullptr, nullptr);
+    }
+    return scan_resident_run(reinterpret_cast<char*>(fallback_start),
+                             reinterpret_cast<char*>(raw_end));
 }
 
 void MountArgv::writeToMemory() const {

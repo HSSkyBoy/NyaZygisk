@@ -17,8 +17,10 @@
 #include <lsplt.hpp>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <string_view>
+#include <type_traits>
 
 #include "daemon.hpp"
 #include "dl.hpp"
@@ -31,6 +33,69 @@
 #include "zygisk.hpp"
 #include "zn_api.hpp"
 #include "zn_hook.hpp"
+
+// Compile-time ABI parity checks against the public Zygisk API (loader/src/include/api.hpp).
+static_assert(sizeof(AppSpecializeArgs_v5) == sizeof(zygisk::AppSpecializeArgs));
+static_assert(alignof(AppSpecializeArgs_v5) == alignof(zygisk::AppSpecializeArgs));
+static_assert(sizeof(AppSpecializeArgs_v3) + sizeof(void *) == sizeof(AppSpecializeArgs_v5));
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+static_assert(sizeof(AppSpecializeArgs_v3) ==
+              offsetof(zygisk::AppSpecializeArgs, mount_sysprop_overrides));
+static_assert(offsetof(AppSpecializeArgs_v3, fds_to_ignore) ==
+              offsetof(zygisk::AppSpecializeArgs, fds_to_ignore));
+static_assert(offsetof(AppSpecializeArgs_v3, is_child_zygote) ==
+              offsetof(zygisk::AppSpecializeArgs, is_child_zygote));
+static_assert(offsetof(AppSpecializeArgs_v3, is_top_app) ==
+              offsetof(zygisk::AppSpecializeArgs, is_top_app));
+static_assert(offsetof(AppSpecializeArgs_v3, pkg_data_info_list) ==
+              offsetof(zygisk::AppSpecializeArgs, pkg_data_info_list));
+static_assert(offsetof(AppSpecializeArgs_v3, whitelisted_data_info_list) ==
+              offsetof(zygisk::AppSpecializeArgs, whitelisted_data_info_list));
+static_assert(offsetof(AppSpecializeArgs_v3, mount_data_dirs) ==
+              offsetof(zygisk::AppSpecializeArgs, mount_data_dirs));
+static_assert(offsetof(AppSpecializeArgs_v3, mount_storage_dirs) ==
+              offsetof(zygisk::AppSpecializeArgs, mount_storage_dirs));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+static_assert(sizeof(ServerSpecializeArgs_v1) == sizeof(zygisk::ServerSpecializeArgs));
+static_assert(alignof(ServerSpecializeArgs_v1) == alignof(zygisk::ServerSpecializeArgs));
+
+static_assert(std::is_standard_layout_v<module_abi_v1>);
+static_assert(std::is_standard_layout_v<zygisk::internal::module_abi>);
+static_assert(sizeof(module_abi_v1) == sizeof(zygisk::internal::module_abi));
+static_assert(offsetof(module_abi_v1, api_version) ==
+              offsetof(zygisk::internal::module_abi, api_version));
+static_assert(offsetof(module_abi_v1, impl) ==
+              offsetof(zygisk::internal::module_abi, impl));
+static_assert(offsetof(module_abi_v1, preAppSpecialize) ==
+              offsetof(zygisk::internal::module_abi, preAppSpecialize));
+static_assert(offsetof(module_abi_v1, postAppSpecialize) ==
+              offsetof(zygisk::internal::module_abi, postAppSpecialize));
+static_assert(offsetof(module_abi_v1, preServerSpecialize) ==
+              offsetof(zygisk::internal::module_abi, preServerSpecialize));
+static_assert(offsetof(module_abi_v1, postServerSpecialize) ==
+              offsetof(zygisk::internal::module_abi, postServerSpecialize));
+
+static_assert(std::is_standard_layout_v<api_abi_base>);
+static_assert(std::is_standard_layout_v<zygisk::internal::api_table>);
+static_assert(sizeof(api_abi_v4) == sizeof(zygisk::internal::api_table));
+static_assert(alignof(api_abi_v4) == alignof(zygisk::internal::api_table));
+static_assert(offsetof(api_abi_base, impl) ==
+              offsetof(zygisk::internal::api_table, impl));
+static_assert(offsetof(api_abi_base, registerModule) ==
+              offsetof(zygisk::internal::api_table, registerModule));
+static_assert(sizeof(api_abi_base) ==
+              offsetof(zygisk::internal::api_table, hookJniNativeMethods));
 
 // Weak-linked Bionic fdsan API (introduced in Android 10 / API 29).
 // Using `int` matches the C ABI of `enum android_fdsan_error_level` (0 = DISABLED)
@@ -88,11 +153,13 @@ bool ZygiskModule::RegisterModuleImpl(ApiTable *api, long *module) {
             if (g_ctx) g_ctx->plt_hook_exclude(a, b);
         };
         api->v1.pltHookCommit = []() { return g_ctx && g_ctx->plt_hook_commit(); };
-        api->v1.connectCompanion = [](ZygiskModule *m) { return m->connectCompanion(); };
-        api->v1.setOption = [](ZygiskModule *m, auto opt) { m->setOption(opt); };
+        api->v1.connectCompanion = [](ZygiskModule *m) { return m ? m->connectCompanion() : -1; };
+        api->v1.setOption = [](ZygiskModule *m, auto opt) {
+            if (m) m->setOption(opt);
+        };
     }
     if (api_version >= 2) {
-        api->v2.getModuleDir = [](ZygiskModule *m) { return m->getModuleDir(); };
+        api->v2.getModuleDir = [](ZygiskModule *m) { return m ? m->getModuleDir() : -1; };
         api->v2.getFlags = [](auto) { return ZygiskModule::getFlags(); };
     }
     if (api_version >= 4) {
@@ -289,36 +356,84 @@ void ZygiskContext::sanitize_fds() {
     }
 
     if (can_exempt_fd() && !exempted_fds.empty()) {
-        auto update_fd_array = [&](int old_len) -> jintArray {
-            jintArray array = env->NewIntArray(static_cast<int>(old_len + exempted_fds.size()));
-            if (array == nullptr) return nullptr;
+        auto mark_allowed = [&](int fd) {
+            if (fd < 0 || fd >= 65536) return;
+            if (static_cast<size_t>(fd) >= allowed_fds.size()) {
+                allowed_fds.resize(static_cast<size_t>(fd) + 1, false);
+            }
+            allowed_fds[static_cast<size_t>(fd)] = true;
+        };
 
-            env->SetIntArrayRegion(array, old_len, static_cast<int>(exempted_fds.size()),
-                                   exempted_fds.data());
-            for (int fd : exempted_fds) {
-                if (fd >= 0 && static_cast<size_t>(fd) < allowed_fds.size()) {
-                    allowed_fds[fd] = true;
+        auto clear_jni_exception = [&]() {
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        };
+
+        auto build_fd_array = [&](const jint *old_arr, int old_len) -> jintArray {
+            if (old_len < 0) return nullptr;
+            if (exempted_fds.size() > static_cast<size_t>(INT_MAX - old_len)) {
+                LOGW("exempted_fds overflow: old_len=%d exempted=%zu", old_len,
+                     exempted_fds.size());
+                return nullptr;
+            }
+            const int total_len = old_len + static_cast<int>(exempted_fds.size());
+            jintArray array = env->NewIntArray(total_len);
+            if (array == nullptr) {
+                clear_jni_exception();
+                return nullptr;
+            }
+            if (old_arr != nullptr && old_len > 0) {
+                env->SetIntArrayRegion(array, 0, old_len, old_arr);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    env->DeleteLocalRef(array);
+                    return nullptr;
                 }
             }
-            *args.app->fds_to_ignore = array;
+            env->SetIntArrayRegion(array, old_len, static_cast<int>(exempted_fds.size()),
+                                   exempted_fds.data());
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                env->DeleteLocalRef(array);
+                return nullptr;
+            }
             return array;
         };
 
+        jintArray new_fd_list = nullptr;
         if (jintArray fdsToIgnore = *args.app->fds_to_ignore) {
-            int *arr = env->GetIntArrayElements(fdsToIgnore, nullptr);
-            int len = env->GetArrayLength(fdsToIgnore);
-            for (int i = 0; i < len; ++i) {
-                int fd = arr[i];
-                if (fd >= 0 && static_cast<size_t>(fd) < allowed_fds.size()) {
-                    allowed_fds[fd] = true;
+            const int len = env->GetArrayLength(fdsToIgnore);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else if (len == 0) {
+                new_fd_list = build_fd_array(nullptr, 0);
+            } else if (len > 0) {
+                jint *arr = env->GetIntArrayElements(fdsToIgnore, nullptr);
+                if (arr != nullptr) {
+                    for (int i = 0; i < len; ++i) {
+                        mark_allowed(arr[i]);
+                    }
+                    new_fd_list = build_fd_array(arr, len);
+                    env->ReleaseIntArrayElements(fdsToIgnore, arr, JNI_ABORT);
+                } else {
+                    clear_jni_exception();
                 }
             }
-            if (jintArray newFdList = update_fd_array(len)) {
-                env->SetIntArrayRegion(newFdList, 0, len, arr);
-            }
-            env->ReleaseIntArrayElements(fdsToIgnore, arr, JNI_ABORT);
         } else {
-            update_fd_array(0);
+            new_fd_list = build_fd_array(nullptr, 0);
+        }
+
+        if (new_fd_list != nullptr && !env->ExceptionCheck()) {
+            for (int fd : exempted_fds) {
+                mark_allowed(fd);
+            }
+            *args.app->fds_to_ignore = new_fd_list;
+        } else {
+            clear_jni_exception();
+            if (new_fd_list != nullptr) {
+                env->DeleteLocalRef(new_fd_list);
+            }
         }
     }
 
@@ -352,7 +467,9 @@ void ZygiskContext::sanitize_fds() {
             }
         }
         close(fd_dir);
-        LOGD("sanitized fds of [%s]: %d closed, %d kept", process ? process : "system_server", closed, kept);
+        LOGD("sanitized fds of [%s]: %d closed, %d kept",
+             process ? process : (has_flag(SERVER_FORK_AND_SPECIALIZE) ? "system_server" : "(null)"),
+             closed, kept);
     }
     restore_fdsan();
 }
@@ -483,8 +600,15 @@ void ZygiskContext::run_modules_pre() {
         modules.emplace_back(i, handle, entry);
     }
 
+    auto clear_pending_exception = [&]() {
+        if (env != nullptr && env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    };
+
     for (auto it = modules.begin(); it != modules.end();) {
         it->onLoad(env);
+        clear_pending_exception();
         if (!it->valid()) {
             bool by_system = it->loadedBySystem();
             it->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
@@ -501,6 +625,7 @@ void ZygiskContext::run_modules_pre() {
         } else if (has_flag(SERVER_FORK_AND_SPECIALIZE)) {
             it->preServerSpecialize(args.server);
         }
+        clear_pending_exception();
         ++it;
     }
 }
@@ -514,6 +639,9 @@ void ZygiskContext::run_modules_post() {
             m.postAppSpecialize(args.app);
         } else if (has_flag(SERVER_FORK_AND_SPECIALIZE)) {
             m.postServerSpecialize(args.server);
+        }
+        if (env != nullptr && env->ExceptionCheck()) {
+            env->ExceptionClear();
         }
     }
 
@@ -552,6 +680,24 @@ void ZygiskContext::run_modules_post() {
     }
 }
 
+void ZygiskContext::capture_process_name() {
+    process = nullptr;
+    process_buf[0] = '\0';
+    if (env == nullptr || args.app == nullptr) return;
+    jstring orig_jstr = args.app->nice_name;
+    if (orig_jstr == nullptr) return;
+    const char *utf = env->GetStringUTFChars(orig_jstr, nullptr);
+    if (utf == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
+    const size_t len = strnlen(utf, sizeof(process_buf) - 1);
+    memcpy(process_buf, utf, len);
+    process_buf[len] = '\0';
+    env->ReleaseStringUTFChars(orig_jstr, utf);
+    process = process_buf;
+}
+
 void ZygiskContext::app_specialize_pre() {
     constexpr uid_t kAidUserOffset = 100000;
     constexpr uid_t kAidWebviewZygote = 1053;
@@ -561,7 +707,8 @@ void ZygiskContext::app_specialize_pre() {
     const bool is_isolated_aid =
         (app_id >= AID_ISOLATED_START && app_id <= AID_ISOLATED_END);
     if (is_isolated_aid && args.app->app_data_dir) {
-        const char *data_dir = env->GetStringUTFChars(args.app->app_data_dir, nullptr);
+        jstring data_dir_jstr = args.app->app_data_dir;
+        const char *data_dir = env->GetStringUTFChars(data_dir_jstr, nullptr);
         if (data_dir != nullptr) {
             struct stat st{};
             if (stat(data_dir, &st) != -1) {
@@ -569,7 +716,9 @@ void ZygiskContext::app_specialize_pre() {
                 uid = st.st_uid;
             }
             LOGV("Found isolated/app-zygote process [uid:%d, data_dir:%s]", uid, data_dir);
-            env->ReleaseStringUTFChars(args.app->app_data_dir, data_dir);
+            env->ReleaseStringUTFChars(data_dir_jstr, data_dir);
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
         }
     }
 
@@ -588,7 +737,7 @@ void ZygiskContext::app_specialize_pre() {
     zygiskd::UnmapSharedMemory();
 
     if ((info_flags & UNMOUNT_MASK) == UNMOUNT_MASK) {
-        LOGV("[%s] is on the denylist", process);
+        LOGV("[%s] is on the denylist", process ? process : "(null)");
         flags |= DO_REVERT_UNMOUNT;
     }
 
@@ -635,8 +784,8 @@ void ZygiskContext::app_specialize_pre() {
     const bool excluded =
         is_unresolved_isolated || (info_flags & PROCESS_EXCLUDED) == PROCESS_EXCLUDED;
     if (excluded) {
-        LOGV("[%s] is excluded from loading modules (unresolved_isolated=%d)", process,
-             is_unresolved_isolated ? 1 : 0);
+        LOGV("[%s] is excluded from loading modules (unresolved_isolated=%d)",
+             process ? process : "(null)", is_unresolved_isolated ? 1 : 0);
     }
 
     flags |= APP_SPECIALIZE;
@@ -650,18 +799,17 @@ void ZygiskContext::app_specialize_post() {
         LOGI("current uid %d is manager!", args.app->uid);
         setenv("ZYGISK_ENABLED", "1", 1);
     }
-
-    // Cleanups
-    env->ReleaseStringUTFChars(args.app->nice_name, process);
 }
 
 void ZygiskContext::server_specialize_pre() {
     zygiskd::UnmapSharedMemory();
     run_modules_pre();
-    zygiskd::SystemServerStarted();
 }
 
-void ZygiskContext::server_specialize_post() { run_modules_post(); }
+void ZygiskContext::server_specialize_post() {
+    run_modules_post();
+    zygiskd::SystemServerStarted();
+}
 
 // -----------------------------------------------------------------
 
@@ -674,8 +822,11 @@ void ZygiskContext::nativeSpecializeAppProcess_pre() {
     if (g_hook != nullptr && g_hook->zygote_text_hooked) {
         static_cast<void>(g_hook->restore_zygote_text_hook());
     }
-    process = env->GetStringUTFChars(args.app->nice_name, nullptr);
-    LOGV("pre specialize [%s]", process);
+    if (g_hook != nullptr && !g_hook->unloader_hooked) {
+        g_hook->hook_unloader();
+    }
+    capture_process_name();
+    LOGV("pre specialize [%s]", process ? process : "(null)");
     if (g_hook != nullptr) {
         g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
     }
@@ -698,7 +849,7 @@ void ZygiskContext::nativeSpecializeAppProcess_pre() {
 }
 
 void ZygiskContext::nativeSpecializeAppProcess_post() {
-    LOGV("post specialize [%s]", process);
+    LOGV("post specialize [%s]", process ? process : "(null)");
     zygiskd::UnmapSharedMemory();
     app_specialize_post();
 }
@@ -721,7 +872,13 @@ void ZygiskContext::nativeForkSystemServer_pre() {
                                 reinterpret_cast<char *>(stack_end), "ref_profiles");
         }
 
-        static_cast<void>(g_hook->cache_clean_mount_namespace(/*force_recheck=*/true));
+        if (g_hook->cache_clean_mount_namespace(/*force_recheck=*/true)) {
+            g_hook->mount_ns_post_preload_checked = true;
+        }
+        if (!g_hook->cfi_shadow_cached) {
+            cache_cfi_shadow_for_unmap();
+            g_hook->cfi_shadow_cached = true;
+        }
     }
 
     fork_pre();
@@ -817,19 +974,26 @@ bool HookContext::cache_clean_mount_namespace(bool force_recheck) {
 }
 
 void ZygiskContext::nativeForkAndSpecialize_pre() {
-    process = env->GetStringUTFChars(args.app->nice_name, nullptr);
-    LOGV("pre forkAndSpecialize [%s]", process);
     if (g_hook != nullptr) {
         g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
+        if (!g_hook->unloader_hooked) {
+            g_hook->hook_unloader();
+        }
+        const bool force_recheck = !g_hook->mount_ns_post_preload_checked;
+        if (g_hook->cache_clean_mount_namespace(force_recheck) && force_recheck) {
+            g_hook->mount_ns_post_preload_checked = true;
+        }
+        if (!g_hook->cfi_shadow_cached) {
+            cache_cfi_shadow_for_unmap();
+            g_hook->cfi_shadow_cached = true;
+        }
     }
     flags |= APP_FORK_AND_SPECIALIZE;
 
-    if (g_hook != nullptr) {
-        static_cast<void>(g_hook->cache_clean_mount_namespace());
-    }
-
     fork_pre();
     if (is_child()) {
+        capture_process_name();
+        LOGV("pre forkAndSpecialize [%s]", process ? process : "(null)");
         app_specialize_pre();
     }
 
@@ -838,7 +1002,7 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
 
 void ZygiskContext::nativeForkAndSpecialize_post() {
     if (is_child()) {
-        LOGV("post forkAndSpecialize [%s]", process);
+        LOGV("post forkAndSpecialize [%s]", process ? process : "(null)");
         zygiskd::UnmapSharedMemory();
         app_specialize_post();
     }

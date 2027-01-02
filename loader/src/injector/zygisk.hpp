@@ -48,10 +48,16 @@ void register_cfi_unchecked(uintptr_t base, size_t size);
 // once its refcount reaches 0 and no other executable mapping shares that granule.
 void unregister_cfi_unchecked(uintptr_t base, size_t size);
 
+// Snapshot parent-zygote CFI shadow layout (post-preload) so single-threaded forked
+// children can clear/fold an exclusive shadow page (or skip on non-CFI builds) with
+// zero /proc/self/maps reads.
+void cache_cfi_shadow_for_unmap();
+
 // Clear orphaned kCfiUncheckedShadow slots covering [base, base+size) right before
 // unmapping libzygisk.so, skipping any 256 KiB granule shared with another live
-// executable VMA or still refcounted in the CFI granule table.
-void clear_cfi_shadow_for_unmap(uintptr_t base, size_t size);
+// executable VMA or still refcounted in the CFI granule table. `allow_page_fold` must
+// only be true on the single-threaded child unmap path (never in multi-threaded callers).
+void clear_cfi_shadow_for_unmap(uintptr_t base, size_t size, bool allow_page_fold = false);
 
 int spoof_virtual_maps(const char *path_substr, bool private_only = true,
                        bool clear_write_permission = false);

@@ -19,6 +19,7 @@ constexpr uint32_t kEntryConfigAnonMem = 1u << 0;
 constexpr uint32_t kEntryConfigCustomLinker = 1u << 1;
 constexpr uint32_t kEntryConfigPltShift = 2;
 constexpr uint32_t kEntryConfigPltMask = 0x3u;
+constexpr uint32_t kEntryConfigClearPtraceMsg = 1u << 4;
 // Shared with the ZN_OTHER bootstrap header and zn::hook::PltEngine's declaration order.
 constexpr uint32_t kPltEngineYuki = 0;
 constexpr uint32_t kPltEngineByteHook = 1;
